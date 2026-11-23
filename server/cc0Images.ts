@@ -1,4 +1,4 @@
-import type { Cc0ImageCandidate } from '../src/types/studio';
+import type { Cc0ImageCandidate } from '../src/types/studio.ts';
 
 const REQUEST_TIMEOUT_MS = 8500;
 const USER_AGENT = 'AICourseStudio/1.0 (Educational CC0 Presentation Studio)';

@@ -1,10 +1,10 @@
-export * from './document';
+export * from './document.ts';
 
 import type {
   SyllabusExtractedData,
   TextbookGeneratedData,
   TqfExtractedData,
-} from './document';
+} from './document.ts';
 
 export type StageNumber = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
 

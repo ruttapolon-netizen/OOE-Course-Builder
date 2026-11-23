@@ -1,4 +1,4 @@
-import type { SyllabusExtractedData, SyllabusScheduleItem, TqfWeeklyPlanItem } from '../types/document';
+import type { SyllabusExtractedData, SyllabusScheduleItem, TqfWeeklyPlanItem } from '../types/document.ts';
 
 function toArabicDigits(text: string): string {
   const thaiDigits = '๐๑๒๓๔๕๖๗๘๙';
