@@ -1,0 +1,6 @@
+{
+  "name": "TQF & Syllabus Extractor — ระบบสกัดข้อมูล มคอ. และคอร์สซิลลาบัส",
+  "description": "ระบบอัปโหลดและสกัดข้อมูลจากไฟล์ PDF ของ มคอ. และคอร์สซิลลาบัสออกมาอย่างครบถ้วน ชัดเจน และเป็นโครงสร้างพร้อมตรวจสอบและส่งออก",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

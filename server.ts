@@ -1,0 +1,973 @@
+import crypto from 'crypto';
+import dotenv from 'dotenv';
+import express from 'express';
+import multer from 'multer';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { analyzeCloLoSloAlignment } from './server/cloLoSloAnalyzer.ts';
+import { extractSyllabusDocument, extractTqfDocument } from './server/extractors.ts';
+import {
+  generateSingleIllustration,
+  generateTextbookBlueprint,
+  generateTextbookChapter,
+  generateWeeklyObeAnalysis,
+} from './server/textbookGenerator.ts';
+import {
+  generateStage3CloLoSloMapping,
+  generateStage4CourseOutline,
+  generateStage6Slides,
+  generateStage7LessonPlan,
+  generateStage8PrePostTest,
+  generateStage9ActiveActivity,
+  generateStage10VideoPackage,
+  parseStage6CustomDocumentWeeks,
+  reviseStageContentWithAI,
+} from './server/studioGenerator.ts';
+import { fetchSafeImageAsDataUrl, searchCc0Images } from './server/cc0Images.ts';
+import type {
+  SlideDesignConfig,
+  Stage3MappingData,
+  Stage4CourseOutlineData,
+  Stage6SlidesData,
+  StageNumber,
+  SyllabusExtractedData,
+  TextbookBlueprintData,
+  TextbookGeneratedData,
+  TextbookInputConfig,
+  TqfExtractedData,
+  TqfWeeklyPlanItem,
+} from './src/types/studio.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT =
+  process.env.NODE_ENV === 'production' ? Number(process.env.PORT) || 3000 : 3000;
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 31 * 1024 * 1024, // Just under nginx 32M limit
+  },
+});
+
+interface ExtractionJob {
+  jobId: string;
+  kind: 'tqf' | 'syllabus' | 'textbook' | 'alignment';
+  status: 'processing' | 'completed' | 'error';
+  stage: string;
+  fileName: string;
+  fileSize: number;
+  createdAt: number;
+  extractedAt?: string;
+  data?: unknown;
+  error?: string;
+}
+
+const jobs = new Map<string, ExtractionJob>();
+
+function cleanupOldJobs() {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, job] of jobs.entries()) {
+    if (job.createdAt < cutoff) {
+      jobs.delete(id);
+    }
+  }
+}
+
+app.use(express.json({ limit: '31mb' }));
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, hasApiKey: Boolean(process.env.GEMINI_API_KEY) });
+});
+
+app.get('/api/jobs/:jobId', (req, res) => {
+  const job = jobs.get(req.params.jobId);
+  if (!job) {
+    res.status(404).json({ error: 'ไม่พบรายการประมวลผลนี้ (อาจหมดอายุแล้ว กรุณาอัปโหลดใหม่อีกครั้ง)' });
+    return;
+  }
+  res.json(job);
+});
+
+app.post('/api/extract/tqf', upload.single('file'), (req, res) => {
+  cleanupOldJobs();
+  if (!req.file) {
+    res.status(400).json({ error: 'กรุณาอัปโหลดไฟล์ PDF ของ มคอ.' });
+    return;
+  }
+
+  const originalName = /[^\u0000-\u00ff]/.test(req.file.originalname)
+    ? req.file.originalname
+    : Buffer.from(req.file.originalname, 'latin1').toString('utf8');
+  const lowerName = originalName.toLowerCase();
+  const isPdfOrDocx =
+    req.file.mimetype === 'application/pdf' ||
+    req.file.mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    lowerName.endsWith('.pdf') ||
+    lowerName.endsWith('.docx');
+
+  if (!isPdfOrDocx) {
+    res.status(400).json({ error: 'เอกสาร มคอ. รองรับไฟล์ PDF (.pdf) หรือ Word (.docx) เท่านั้น' });
+    return;
+  }
+
+  const jobId = crypto.randomUUID();
+  const fileBuffer = req.file.buffer;
+  const mimeType = req.file.mimetype;
+  const fileSize = req.file.size;
+
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'tqf',
+    status: 'processing',
+    stage: 'รับไฟล์สำเร็จ กำลังเริ่มสกัดข้อมูล มคอ....',
+    fileName: originalName,
+    fileSize,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  // Run extraction asynchronously so HTTP upload returns immediately (prevents proxy 502/504 timeouts)
+  void extractTqfDocument(fileBuffer, mimeType, originalName, (stage) => {
+    const current = jobs.get(jobId);
+    if (current && current.status === 'processing') {
+      current.stage = stage;
+    }
+  })
+    .then((data) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = 'สกัดข้อมูลเสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = data;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error = err instanceof Error ? err.message : 'เกิดข้อผิดพลาดระหว่างการดึงข้อมูล มคอ.';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+    fileName: originalName,
+    fileSize,
+  });
+});
+
+app.post('/api/extract/syllabus', upload.single('file'), (req, res) => {
+  cleanupOldJobs();
+  if (!req.file) {
+    res.status(400).json({ error: 'กรุณาอัปโหลดไฟล์คอร์สซิลลาบัส' });
+    return;
+  }
+
+  const originalName = /[^\u0000-\u00ff]/.test(req.file.originalname)
+    ? req.file.originalname
+    : Buffer.from(req.file.originalname, 'latin1').toString('utf8');
+  const jobId = crypto.randomUUID();
+  const fileBuffer = req.file.buffer;
+  const mimeType = req.file.mimetype;
+  const fileSize = req.file.size;
+
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'syllabus',
+    status: 'processing',
+    stage: 'รับไฟล์สำเร็จ กำลังเริ่มสกัดข้อมูลคอร์สซิลลาบัส...',
+    fileName: originalName,
+    fileSize,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  let tqfWeeklyPlan: TqfWeeklyPlanItem[] | undefined;
+  const rawTqfWeekly = typeof req.body?.tqfWeeklyPlan === 'string' ? req.body.tqfWeeklyPlan : '';
+  if (rawTqfWeekly.trim()) {
+    try {
+      const parsed = JSON.parse(rawTqfWeekly);
+      if (Array.isArray(parsed)) {
+        tqfWeeklyPlan = parsed as TqfWeeklyPlanItem[];
+      }
+    } catch {
+      // Ignore malformed optional reference payload
+    }
+  }
+
+  void extractSyllabusDocument(
+    fileBuffer,
+    mimeType,
+    originalName,
+    (stage) => {
+      const current = jobs.get(jobId);
+      if (current && current.status === 'processing') {
+        current.stage = stage;
+      }
+    },
+    tqfWeeklyPlan
+  )
+    .then((data) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = 'สกัดข้อมูลเสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = data;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error = err instanceof Error ? err.message : 'เกิดข้อผิดพลาดระหว่างการดึงข้อมูลคอร์สซิลลาบัส';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+    fileName: originalName,
+    fileSize,
+  });
+});
+
+app.post('/api/analyze/clo-lo-slo', (req, res) => {
+  cleanupOldJobs();
+  const body = req.body as {
+    rawInputText?: string;
+    customDefinitions?: string;
+    customScaleCriteria?: string;
+  };
+
+  if (!body?.rawInputText || !body.rawInputText.trim()) {
+    res.status(400).json({
+      error: 'กรุณากรอกหรือวางข้อมูล CLO, LO และ SLO ก่อนเริ่มการวิเคราะห์',
+    });
+    return;
+  }
+
+  const jobId = crypto.randomUUID();
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'alignment',
+    status: 'processing',
+    stage: 'กำลังตรวจสอบนิยามและรายการ CLO, LO และ SLO...',
+    fileName: 'clo_lo_slo_alignment.json',
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void analyzeCloLoSloAlignment(
+    {
+      rawInputText: body.rawInputText,
+      customDefinitions: body.customDefinitions,
+      customScaleCriteria: body.customScaleCriteria,
+    },
+    (stage) => {
+      const current = jobs.get(jobId);
+      if (current && current.status === 'processing') {
+        current.stage = stage;
+      }
+    }
+  )
+    .then((data) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = 'วิเคราะห์ตารางความสัมพันธ์ CLO, LO และ SLO เสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = data;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error =
+          err instanceof Error
+            ? err.message
+            : 'เกิดข้อผิดพลาดระหว่างวิเคราะห์ความสัมพันธ์ CLO, LO และ SLO';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+  });
+});
+
+app.post('/api/generate/textbook/obe-analysis', (req, res) => {
+  cleanupOldJobs();
+  const body = req.body as {
+    tqfData?: TqfExtractedData;
+    syllabusData?: SyllabusExtractedData;
+  };
+
+  if (!body?.tqfData || !body?.syllabusData) {
+    res.status(400).json({
+      error: 'ข้อมูลไม่ครบถ้วนสำหรับวิเคราะห์ตาราง CLO, LO, SLO และวิธีการประเมินผล (ต้องมีข้อมูล มคอ.3 และ Course Schedule)',
+    });
+    return;
+  }
+
+  const jobId = crypto.randomUUID();
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'textbook',
+    status: 'processing',
+    stage: 'ขั้นตอนที่ 1 (OBE): กำลังวิเคราะห์ CLO, LO, SLO ตาม Bloom\'s Taxonomy และวิธีการประเมินผลรายข้อ...',
+    fileName: 'obe_analysis.json',
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void generateWeeklyObeAnalysis(body.tqfData, body.syllabusData, (stage) => {
+    const current = jobs.get(jobId);
+    if (current && current.status === 'processing') {
+      current.stage = stage;
+    }
+  })
+    .then((data) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = 'วิเคราะห์ตาราง CLO / LO / SLO และวิธีการประเมินผลรายข้อเสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = data;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error =
+          err instanceof Error
+            ? err.message
+            : 'เกิดข้อผิดพลาดระหว่างวิเคราะห์ตาราง CLO / LO / SLO แบบ OBE';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+  });
+});
+
+app.post('/api/generate/textbook/blueprint', (req, res) => {
+  cleanupOldJobs();
+  const body = req.body as {
+    config?: TextbookInputConfig;
+    tqfData?: TqfExtractedData;
+    syllabusData?: SyllabusExtractedData;
+  };
+
+  if (!body?.config || !body?.tqfData || !body?.syllabusData) {
+    res.status(400).json({ error: 'ข้อมูลไม่ครบถ้วนสำหรับวางโครงร่างเอกสารคำสอน (ต้องมีข้อมูล มคอ. ซิลลาบัส และสัปดาห์ที่เลือก)' });
+    return;
+  }
+
+  const jobId = crypto.randomUUID();
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'textbook',
+    status: 'processing',
+    stage: 'ขั้นตอนที่ 2 (OBE Blueprint): กำลังจัดทำ Alignment Matrix, แผนการสอน 90 นาที และโครงร่าง ≥ 20 หน้า A4...',
+    fileName: body.config.weekLabel || 'blueprint.md',
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void generateTextbookBlueprint(body.config, body.tqfData, body.syllabusData, (stage) => {
+    const current = jobs.get(jobId);
+    if (current && current.status === 'processing') {
+      current.stage = stage;
+    }
+  })
+    .then((data) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = 'วางโครงร่างเฟสที่ 1 เสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = data;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error = err instanceof Error ? err.message : 'เกิดข้อผิดพลาดระหว่างการวางโครงร่างเอกสารคำสอน';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+  });
+});
+
+app.post('/api/generate/textbook/chapter', (req, res) => {
+  cleanupOldJobs();
+  const body = req.body as {
+    config?: TextbookInputConfig;
+    blueprint?: TextbookBlueprintData;
+    chapterNumber?: number;
+    previousChaptersSummary?: string;
+    tqfData?: TqfExtractedData;
+    syllabusData?: SyllabusExtractedData;
+  };
+
+  if (
+    !body?.config ||
+    !body?.blueprint ||
+    typeof body?.chapterNumber !== 'number' ||
+    !body?.tqfData ||
+    !body?.syllabusData
+  ) {
+    res.status(400).json({ error: 'ข้อมูลไม่ครบถ้วนสำหรับการเขียนเนื้อหาบทเรียนในเฟสที่ 2' });
+    return;
+  }
+
+  const jobId = crypto.randomUUID();
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'textbook',
+    status: 'processing',
+    stage: `เฟสที่ 2: กำลังเริ่มเขียนเนื้อหาฉบับเต็มบทที่ ${body.chapterNumber}...`,
+    fileName: `chapter_${body.chapterNumber}.md`,
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void generateTextbookChapter(
+    body.config,
+    body.blueprint,
+    body.chapterNumber,
+    body.previousChaptersSummary || '',
+    body.tqfData,
+    body.syllabusData,
+    (stage) => {
+      const current = jobs.get(jobId);
+      if (current && current.status === 'processing') {
+        current.stage = stage;
+      }
+    }
+  )
+    .then((data) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = `เขียนเนื้อหาบทที่ ${body.chapterNumber} เสร็จสมบูรณ์`;
+        current.extractedAt = new Date().toISOString();
+        current.data = data;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error = err instanceof Error ? err.message : `เกิดข้อผิดพลาดระหว่างการเขียนบทที่ ${body.chapterNumber}`;
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+  });
+});
+
+app.post('/api/generate/textbook/illustration', (req, res) => {
+  cleanupOldJobs();
+  const body = req.body as {
+    figureId?: string;
+    title?: string;
+    caption?: string;
+    cc0Keywords?: string;
+    cc0Source?: string;
+    aiImagePrompt?: string;
+    courseLabel?: string;
+    weekLabel?: string;
+    subtopicTitle?: string;
+    chapterTitle?: string;
+  };
+
+  if (!body?.figureId || !body?.title) {
+    res.status(400).json({ error: 'ข้อมูลภาพประกอบไม่ครบถ้วน (ต้องระบุ figureId และ title)' });
+    return;
+  }
+
+  const jobId = crypto.randomUUID();
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'textbook',
+    status: 'processing',
+    stage: `กำลังสร้างภาพประกอบวิชาการ ภาพที่ ${body.figureId}...`,
+    fileName: `figure_${body.figureId}.svg`,
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void generateSingleIllustration({
+    figureId: body.figureId,
+    title: body.title,
+    caption: body.caption || body.title,
+    cc0Keywords: body.cc0Keywords,
+    cc0Source: body.cc0Source,
+    aiImagePrompt: body.aiImagePrompt,
+    courseLabel: body.courseLabel || '',
+    weekLabel: body.weekLabel || '',
+    subtopicTitle: body.subtopicTitle || '',
+    chapterTitle: body.chapterTitle || '',
+    onStage: (stage) => {
+      const current = jobs.get(jobId);
+      if (current && current.status === 'processing') {
+        current.stage = stage;
+      }
+    },
+  })
+    .then((data) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = `สร้างภาพที่ ${body.figureId} เสร็จสมบูรณ์`;
+        current.extractedAt = new Date().toISOString();
+        current.data = data;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error = err instanceof Error ? err.message : 'เกิดข้อผิดพลาดระหว่างสร้างภาพประกอบ';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+  });
+});
+
+// ============================================================
+// 10-STAGE AI COURSE & INSTRUCTIONAL MEDIA PRODUCTION STUDIO
+// ============================================================
+
+function startStudioAsyncJob<T>(
+  res: express.Response,
+  fileName: string,
+  initialStage: string,
+  runner: (onStage: (stage: string) => void) => Promise<T>,
+  fallbackError: string
+) {
+  cleanupOldJobs();
+  const jobId = crypto.randomUUID();
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'textbook',
+    status: 'processing',
+    stage: initialStage,
+    fileName,
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void runner((stage) => {
+    const current = jobs.get(jobId);
+    if (current && current.status === 'processing') {
+      current.stage = stage;
+    }
+  })
+    .then((data) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = 'ดำเนินการเสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = data;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error = err instanceof Error ? err.message : fallbackError;
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+  });
+}
+
+app.post('/api/studio/stage3-mapping', (req, res) => {
+  const body = req.body as { tqfData?: TqfExtractedData; syllabusData?: SyllabusExtractedData | null };
+  if (!body?.tqfData) {
+    res.status(400).json({ error: 'ต้องมีข้อมูล มคอ. จากขั้นตอนที่ 1 ก่อนสร้างตาราง CLO / LO / SLO Mapping' });
+    return;
+  }
+  startStudioAsyncJob(
+    res,
+    'stage3_clo_lo_slo_mapping.json',
+    'กำลังวิเคราะห์และสร้างตาราง CLO, LO, SLO และ Mapping ครบ 15 สัปดาห์...',
+    (onStage) => generateStage3CloLoSloMapping(body.tqfData!, body.syllabusData ?? null, onStage),
+    'เกิดข้อผิดพลาดในการสร้างตาราง CLO / LO / SLO Mapping'
+  );
+});
+
+app.post('/api/studio/stage4-outline', (req, res) => {
+  const body = req.body as {
+    tqfData?: TqfExtractedData;
+    syllabusData?: SyllabusExtractedData | null;
+    stage3Mapping?: Stage3MappingData | null;
+  };
+  if (!body?.tqfData) {
+    res.status(400).json({ error: 'ต้องมีข้อมูล มคอ. ก่อนสร้างโครงสร้างเนื้อหาภาพรวมทั้งรายวิชา' });
+    return;
+  }
+  startStudioAsyncJob(
+    res,
+    'stage4_course_outline.json',
+    'กำลังสังเคราะห์โครงสร้างเนื้อหาการสอนภาพรวมทั้งรายวิชา...',
+    (onStage) =>
+      generateStage4CourseOutline(
+        body.tqfData!,
+        body.syllabusData ?? null,
+        body.stage3Mapping ?? null,
+        onStage
+      ),
+    'เกิดข้อผิดพลาดในการสร้างโครงสร้างเนื้อหาภาพรวมทั้งรายวิชา'
+  );
+});
+
+app.post('/api/studio/stage6-parse-source', upload.single('file'), (req, res) => {
+  const pastedText = typeof req.body?.pastedText === 'string' ? req.body.pastedText : '';
+  const hasFile = Boolean(req.file && req.file.buffer.length > 0);
+  if (!hasFile && !pastedText.trim()) {
+    res.status(400).json({
+      error: 'กรุณาอัปโหลดไฟล์ มคอ.3 / Syllabus (PDF, DOCX, TXT) หรือวางข้อความก่อนเริ่มวิเคราะห์',
+    });
+    return;
+  }
+
+  let originalName = 'pasted_syllabus.txt';
+  if (req.file) {
+    originalName = /[^\u0000-\u00ff]/.test(req.file.originalname)
+      ? req.file.originalname
+      : Buffer.from(req.file.originalname, 'latin1').toString('utf8');
+  }
+
+  startStudioAsyncJob(
+    res,
+    originalName,
+    'กำลังวิเคราะห์เอกสาร มคอ.3 / Course Syllabus เพื่อดึงรายการสัปดาห์ที่ 1–15...',
+    (onStage) =>
+      parseStage6CustomDocumentWeeks({
+        rawText: pastedText,
+        fileBuffer: req.file?.buffer,
+        mimeType: req.file?.mimetype,
+        fileName: req.file ? originalName : undefined,
+        onStage,
+      }),
+    'เกิดข้อผิดพลาดระหว่างวิเคราะห์เอกสาร มคอ.3 / Syllabus'
+  );
+});
+
+app.get('/api/studio/stage6-cc0-search', async (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const limit = Math.min(16, Math.max(1, Number(req.query.limit) || 12));
+  if (!q) {
+    res.json({ images: [] });
+    return;
+  }
+  try {
+    const images = await searchCc0Images(q, limit);
+    res.json({ images });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'ไม่สามารถค้นหารูปภาพ CC0 ได้',
+      images: [],
+    });
+  }
+});
+
+app.get('/api/studio/stage6-image-proxy', async (req, res) => {
+  const url = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  if (!url) {
+    res.status(400).json({ error: 'กรุณาระบุ URL รูปภาพ' });
+    return;
+  }
+  try {
+    const result = await fetchSafeImageAsDataUrl(url);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'ไม่สามารถโหลดรูปภาพสำหรับฝังลงไฟล์ PowerPoint ได้',
+    });
+  }
+});
+
+app.post('/api/studio/stage6-slides', (req, res) => {
+  const body = req.body as {
+    tqfData?: TqfExtractedData | null;
+    syllabusData?: SyllabusExtractedData | null;
+    stage3Mapping?: Stage3MappingData | null;
+    stage4Outline?: Stage4CourseOutlineData | null;
+    stage5Textbook?: TextbookGeneratedData | null;
+    weekNumber?: number;
+    targetSlideCount?: number;
+    designConfig?: SlideDesignConfig;
+    customWeekTitle?: string;
+    customSubtopics?: string[];
+    customSourceText?: string;
+  };
+  const hasSource = Boolean(body?.tqfData || body?.customSourceText?.trim());
+  if (!hasSource || !body?.weekNumber) {
+    res.status(400).json({
+      error: 'กรุณามีข้อมูล มคอ.3 หรือวาง/อัปโหลดเอกสารในขั้นตอนที่ 6 และเลือกสัปดาห์ที่ต้องการก่อนสร้างสไลด์',
+    });
+    return;
+  }
+  const slideCount = Math.min(
+    45,
+    Math.max(12, Number(body.designConfig?.targetSlideCount || body.targetSlideCount) || 26)
+  );
+  startStudioAsyncJob(
+    res,
+    `week_${body.weekNumber}_slides.json`,
+    `กำลังออกแบบสไลด์ 16:9 จำนวน ${slideCount} แผ่น พร้อมภาพ CC0 สำหรับสัปดาห์ที่ ${body.weekNumber}...`,
+    (onStage) =>
+      generateStage6Slides({
+        tqf: body.tqfData ?? null,
+        syllabus: body.syllabusData ?? null,
+        stage3: body.stage3Mapping ?? null,
+        stage4: body.stage4Outline ?? null,
+        stage5Textbook: body.stage5Textbook ?? null,
+        weekNumber: body.weekNumber!,
+        targetSlideCount: slideCount,
+        designConfig: body.designConfig,
+        customWeekTitle: body.customWeekTitle,
+        customSubtopics: body.customSubtopics,
+        customSourceText: body.customSourceText,
+        onStage,
+      }),
+    'เกิดข้อผิดพลาดในการสร้างสไลด์เนื้อหาประจำสัปดาห์'
+  );
+});
+
+app.post('/api/studio/stage7-lesson-plan', (req, res) => {
+  const body = req.body as {
+    tqfData?: TqfExtractedData;
+    syllabusData?: SyllabusExtractedData | null;
+    stage3Mapping?: Stage3MappingData | null;
+    stage5Textbook?: TextbookGeneratedData | null;
+    stage6Slides?: Stage6SlidesData | null;
+    weekNumber?: number;
+  };
+  if (!body?.tqfData || !body?.weekNumber) {
+    res.status(400).json({ error: 'ข้อมูลไม่ครบถ้วนสำหรับสร้างแผนการสอนประจำสัปดาห์' });
+    return;
+  }
+  startStudioAsyncJob(
+    res,
+    `week_${body.weekNumber}_lesson_plan.json`,
+    `กำลังสร้างแผนการสอน 90 นาที สำหรับสัปดาห์ที่ ${body.weekNumber}...`,
+    (onStage) =>
+      generateStage7LessonPlan({
+        tqf: body.tqfData!,
+        syllabus: body.syllabusData ?? null,
+        stage3: body.stage3Mapping ?? null,
+        stage5Textbook: body.stage5Textbook ?? null,
+        stage6Slides: body.stage6Slides ?? null,
+        weekNumber: body.weekNumber!,
+        onStage,
+      }),
+    'เกิดข้อผิดพลาดในการสร้างแผนการสอนประจำสัปดาห์'
+  );
+});
+
+app.post('/api/studio/stage8-assessment', (req, res) => {
+  const body = req.body as {
+    tqfData?: TqfExtractedData;
+    syllabusData?: SyllabusExtractedData | null;
+    stage3Mapping?: Stage3MappingData | null;
+    stage5Textbook?: TextbookGeneratedData | null;
+    weekNumber?: number;
+  };
+  if (!body?.tqfData || !body?.weekNumber) {
+    res.status(400).json({ error: 'ข้อมูลไม่ครบถ้วนสำหรับสร้างชุดข้อสอบ Pre-test และ Post-test' });
+    return;
+  }
+  startStudioAsyncJob(
+    res,
+    `week_${body.weekNumber}_pre_post_test.json`,
+    `กำลังสร้างข้อสอบ Pre-test และ Post-test พร้อมเฉลย สำหรับสัปดาห์ที่ ${body.weekNumber}...`,
+    (onStage) =>
+      generateStage8PrePostTest({
+        tqf: body.tqfData!,
+        syllabus: body.syllabusData ?? null,
+        stage3: body.stage3Mapping ?? null,
+        stage5Textbook: body.stage5Textbook ?? null,
+        weekNumber: body.weekNumber!,
+        onStage,
+      }),
+    'เกิดข้อผิดพลาดในการสร้างชุดข้อสอบ Pre-test และ Post-test'
+  );
+});
+
+app.post('/api/studio/stage9-activity', (req, res) => {
+  const body = req.body as {
+    tqfData?: TqfExtractedData;
+    syllabusData?: SyllabusExtractedData | null;
+    stage3Mapping?: Stage3MappingData | null;
+    stage5Textbook?: TextbookGeneratedData | null;
+    weekNumber?: number;
+  };
+  if (!body?.tqfData || !body?.weekNumber) {
+    res.status(400).json({ error: 'ข้อมูลไม่ครบถ้วนสำหรับสร้างกิจกรรมรายสัปดาห์และรูบริก' });
+    return;
+  }
+  startStudioAsyncJob(
+    res,
+    `week_${body.weekNumber}_activity_rubric.json`,
+    `กำลังออกแบบกิจกรรม Active Learning ใบงาน และ Rubric สำหรับสัปดาห์ที่ ${body.weekNumber}...`,
+    (onStage) =>
+      generateStage9ActiveActivity({
+        tqf: body.tqfData!,
+        syllabus: body.syllabusData ?? null,
+        stage3: body.stage3Mapping ?? null,
+        stage5Textbook: body.stage5Textbook ?? null,
+        weekNumber: body.weekNumber!,
+        onStage,
+      }),
+    'เกิดข้อผิดพลาดในการสร้างกิจกรรมรายสัปดาห์'
+  );
+});
+
+app.post('/api/studio/stage10-video', (req, res) => {
+  const body = req.body as {
+    tqfData?: TqfExtractedData;
+    syllabusData?: SyllabusExtractedData | null;
+    stage5Textbook?: TextbookGeneratedData | null;
+    stage6Slides?: Stage6SlidesData | null;
+    weekNumber?: number;
+  };
+  if (!body?.tqfData || !body?.weekNumber) {
+    res.status(400).json({ error: 'ข้อมูลไม่ครบถ้วนสำหรับสร้างชุดผลิตวิดีโอการสอน' });
+    return;
+  }
+  startStudioAsyncJob(
+    res,
+    `week_${body.weekNumber}_video_package.json`,
+    `กำลังเขียนบทพูด Micro-learning และ Storyboard สำหรับสัปดาห์ที่ ${body.weekNumber}...`,
+    (onStage) =>
+      generateStage10VideoPackage({
+        tqf: body.tqfData!,
+        syllabus: body.syllabusData ?? null,
+        stage5Textbook: body.stage5Textbook ?? null,
+        stage6Slides: body.stage6Slides ?? null,
+        weekNumber: body.weekNumber!,
+        onStage,
+      }),
+    'เกิดข้อผิดพลาดในการสร้างชุดผลิตวิดีโอการสอน'
+  );
+});
+
+app.post('/api/studio/revise', (req, res) => {
+  const body = req.body as {
+    stageNumber?: StageNumber;
+    currentData?: unknown;
+    feedbackPrompt?: string;
+    contextSummary?: string;
+  };
+  if (!body?.stageNumber || !body?.currentData || !body?.feedbackPrompt?.trim()) {
+    res.status(400).json({ error: 'กรุณาระบุรายละเอียดจุดที่ต้องการให้ AI แก้ไข' });
+    return;
+  }
+  startStudioAsyncJob(
+    res,
+    `stage_${body.stageNumber}_revised.json`,
+    `กำลังปรับปรุงข้อมูลขั้นตอนที่ ${body.stageNumber} ตามคำสั่งแก้ไขของคุณ...`,
+    (onStage) =>
+      reviseStageContentWithAI({
+        stageNumber: body.stageNumber!,
+        currentData: body.currentData,
+        feedbackPrompt: body.feedbackPrompt!,
+        contextSummary: body.contextSummary,
+        onStage,
+      }),
+    `เกิดข้อผิดพลาดระหว่างปรับปรุงข้อมูลขั้นตอนที่ ${body.stageNumber}`
+  );
+});
+
+// Ensure unmatched /api/* routes always return JSON, never fall through to HTML SPA fallback
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'ไม่พบ API endpoint ที่ร้องขอ' });
+});
+
+// Global JSON error handler for /api/* and upload errors
+app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      res.status(413).json({ error: 'ไฟล์มีขนาดใหญ่เกิน 31 MB' });
+      return;
+    }
+    res.status(400).json({ error: `ข้อผิดพลาดในการอัปโหลดไฟล์: ${err.message}` });
+    return;
+  }
+  if (req.path.startsWith('/api')) {
+    const message = err instanceof Error ? err.message : 'เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์';
+    res.status(500).json({ error: message });
+    return;
+  }
+  next(err);
+});
+
+async function startServer() {
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

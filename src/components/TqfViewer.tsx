@@ -1,0 +1,1587 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  FileCode2,
+  FileSpreadsheet,
+  LayoutList,
+  ListOrdered,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  Undo2,
+  X,
+} from 'lucide-react';
+import type { TqfExtractedData, TqfWeeklyPlanItem } from '../types/document';
+import { downloadTextFile, tqfToMarkdown, tqfWeeklyToCsv } from '../utils/exportHelpers';
+import {
+  type EditableTqfSection,
+  Section1Editor,
+  Section2Editor,
+  Section3Editor,
+  Section4Editor,
+  Section5AssessmentEditor,
+  Section6Editor,
+  Section7Editor,
+} from './TqfSectionEditors';
+
+interface TqfViewerProps {
+  data: TqfExtractedData;
+  fileName: string;
+  isStepConfirmed?: boolean;
+  onUpdateData: (updated: TqfExtractedData) => void;
+  onProceedToSyllabus?: () => void;
+}
+
+const FieldRow: React.FC<{ label: string; value: string | string[] | undefined }> = ({ label, value }) => {
+  const display = Array.isArray(value) ? value.filter(Boolean).join(', ') : value;
+  return (
+    <div className="py-3 grid grid-cols-1 sm:grid-cols-12 gap-1 sm:gap-4 border-b border-slate-100 last:border-b-0">
+      <dt className="sm:col-span-4 text-xs font-medium text-slate-500 leading-relaxed">{label}</dt>
+      <dd className="sm:col-span-8 text-sm text-slate-900 leading-relaxed whitespace-pre-line">
+        {display && display.trim() !== '' ? display : <span className="text-slate-400">ไม่ระบุในเอกสาร</span>}
+      </dd>
+    </div>
+  );
+};
+
+export const TqfViewer: React.FC<TqfViewerProps> = ({
+  data,
+  fileName,
+  isStepConfirmed = false,
+  onUpdateData,
+  onProceedToSyllabus,
+}) => {
+  const [viewMode, setViewMode] = useState<'structured' | 'json'>('structured');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [copiedJson, setCopiedJson] = useState(false);
+
+  // Weekly edit & add state
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [draftWeek, setDraftWeek] = useState<TqfWeeklyPlanItem | null>(null);
+  const [customLoInput, setCustomLoInput] = useState('');
+  const [isAddingWeek, setIsAddingWeek] = useState(false);
+  const [newWeekDraft, setNewWeekDraft] = useState<TqfWeeklyPlanItem | null>(null);
+  const [newWeekLoInput, setNewWeekLoInput] = useState('');
+  const [lastDeleted, setLastDeleted] = useState<{ index: number; item: TqfWeeklyPlanItem } | null>(null);
+
+  // Inline editing for all 7 มคอ.3 sections
+  const [editingSection, setEditingSection] = useState<EditableTqfSection | null>(null);
+
+  const handleSaveSection = (updated: TqfExtractedData) => {
+    onUpdateData(updated);
+    setEditingSection(null);
+  };
+
+  const sectionCompleteness = useMemo(() => {
+    const g = data.generalInfo;
+    const sec1Fields = [
+      g.courseCode,
+      g.courseTitleTh || g.courseTitleEn,
+      g.credits,
+      g.curriculumAndType,
+      g.responsibleInstructors.length > 0 ? 'ok' : '',
+      g.lecturers.length > 0 ? 'ok' : '',
+      g.semesterAndYear,
+      g.location,
+    ].filter((v) => v && v.trim() !== '').length;
+
+    const a = data.aimsAndObjectives;
+    const sec2HasData =
+      Boolean(a.courseDescriptionTh || a.courseDescriptionEn) ||
+      a.courseAims.length > 0 ||
+      Boolean(a.developmentObjectives) ||
+      a.clos.length > 0;
+
+    const n = data.natureAndOperation;
+    const sec3Count = [
+      n.lectureHours,
+      n.tutorialHours,
+      n.labOrFieldHours,
+      n.selfStudyHours,
+      n.consultationHoursPerWeek,
+    ].filter((v) => v && v.trim() !== '').length;
+
+    const sec4Count = data.learningOutcomesDevelopment.domains.length;
+
+    const wCount = data.teachingAndAssessmentPlan.weeklyPlan.length;
+    const assessCount = data.teachingAndAssessmentPlan.assessmentPlan.length;
+
+    const r = data.learningResources;
+    const sec6Count =
+      r.requiredTextbooks.length + r.importantDocuments.length + r.recommendedResources.length;
+
+    const ev = data.evaluationAndImprovement;
+    const sec7SubCount = [
+      ev.studentEvaluationStrategies.length > 0,
+      ev.teachingEvaluationStrategies.length > 0,
+      ev.teachingImprovement.length > 0,
+      ev.achievementVerification.length > 0,
+      ev.reviewAndPlanning.length > 0,
+    ].filter(Boolean).length;
+
+    return [
+      {
+        num: 'หมวด 1',
+        title: 'ข้อมูลทั่วไป',
+        href: '#tqf-sec-1',
+        ok: sec1Fields >= 3,
+        detail: `${sec1Fields}/8 หัวข้อหลัก`,
+      },
+      {
+        num: 'หมวด 2',
+        title: 'จุดมุ่งหมายและวัตถุประสงค์',
+        href: '#tqf-sec-2',
+        ok: sec2HasData,
+        detail: `${a.courseAims.length} จุดมุ่งหมาย · ${a.clos.length} CLO`,
+      },
+      {
+        num: 'หมวด 3',
+        title: 'ลักษณะและการดำเนินการ',
+        href: '#tqf-sec-3',
+        ok: sec3Count >= 2 || Boolean(a.courseDescriptionTh),
+        detail: `${sec3Count}/5 รายการชั่วโมง`,
+      },
+      {
+        num: 'หมวด 4',
+        title: 'การพัฒนาผลการเรียนรู้',
+        href: '#tqf-sec-4',
+        ok: sec4Count > 0,
+        detail: `${sec4Count} ด้าน`,
+      },
+      {
+        num: 'หมวด 5',
+        title: 'แผนการสอนและประเมินผล',
+        href: '#tqf-weekly-lo',
+        ok: wCount > 0 && assessCount > 0,
+        detail: `${wCount} สัปดาห์ · ${assessCount} ประเมิน`,
+      },
+      {
+        num: 'หมวด 6',
+        title: 'ทรัพยากรประกอบการเรียน',
+        href: '#tqf-sec-6',
+        ok: sec6Count > 0,
+        detail: `${sec6Count} รายการ`,
+      },
+      {
+        num: 'หมวด 7',
+        title: 'การประเมินและปรับปรุง',
+        href: '#tqf-sec-7',
+        ok: sec7SubCount > 0,
+        detail: `${sec7SubCount}/5 หัวข้อย่อย`,
+      },
+    ];
+  }, [data]);
+
+  const query = searchQuery.trim().toLowerCase();
+
+  const matchesQuery = (text: unknown): boolean => {
+    if (!query) return true;
+    return JSON.stringify(text).toLowerCase().includes(query);
+  };
+
+  const totalAssessmentPct = useMemo(() => {
+    return data.teachingAndAssessmentPlan.assessmentPlan.reduce((sum, item) => {
+      return sum + (typeof item.percentage === 'number' && !Number.isNaN(item.percentage) ? item.percentage : 0);
+    }, 0);
+  }, [data.teachingAndAssessmentPlan.assessmentPlan]);
+
+  const weeklyRowsWithIndex = useMemo(() => {
+    return data.teachingAndAssessmentPlan.weeklyPlan
+      .map((item, idx) => ({ item, idx }))
+      .filter(({ item }) => !query || matchesQuery(item));
+  }, [data.teachingAndAssessmentPlan.weeklyPlan, query]);
+
+  const filteredClos = useMemo(() => {
+    if (!query) return data.aimsAndObjectives.clos;
+    return data.aimsAndObjectives.clos.filter((c) => matchesQuery(c));
+  }, [data.aimsAndObjectives.clos, query]);
+
+  const filteredAssessment = useMemo(() => {
+    if (!query) return data.teachingAndAssessmentPlan.assessmentPlan;
+    return data.teachingAndAssessmentPlan.assessmentPlan.filter((a) => matchesQuery(a));
+  }, [data.teachingAndAssessmentPlan.assessmentPlan, query]);
+
+  const cloOptions = useMemo(() => {
+    return data.aimsAndObjectives.clos.map((c, idx) => {
+      const code = c.code?.trim() || `CLO ${idx + 1}`;
+      const desc = c.description?.trim() || '';
+      return desc ? `${code}: ${desc}` : code;
+    });
+  }, [data.aimsAndObjectives.clos]);
+
+  const handleCopyJson = async () => {
+    await navigator.clipboard.writeText(JSON.stringify(data, null, 2));
+    setCopiedJson(true);
+    setTimeout(() => setCopiedJson(false), 1800);
+  };
+
+  const startEditWeek = (idx: number) => {
+    const target = data.teachingAndAssessmentPlan.weeklyPlan[idx];
+    if (!target) return;
+    setIsAddingWeek(false);
+    setNewWeekDraft(null);
+    setNewWeekLoInput('');
+    setEditingIndex(idx);
+    setDraftWeek({
+      ...target,
+      learningOutcomes: [...(target.learningOutcomes || [])],
+    });
+    setCustomLoInput('');
+  };
+
+  const cancelEditWeek = () => {
+    setEditingIndex(null);
+    setDraftWeek(null);
+    setCustomLoInput('');
+  };
+
+  const saveEditWeek = () => {
+    if (editingIndex === null || !draftWeek) return;
+    const pendingLo = customLoInput.trim();
+    const combinedLos = pendingLo && !draftWeek.learningOutcomes.includes(pendingLo)
+      ? [...draftWeek.learningOutcomes, pendingLo]
+      : draftWeek.learningOutcomes;
+
+    const nextPlan = [...data.teachingAndAssessmentPlan.weeklyPlan];
+    nextPlan[editingIndex] = {
+      ...draftWeek,
+      week: draftWeek.week.trim() || `สัปดาห์ที่ ${editingIndex + 1}`,
+      topic: draftWeek.topic.trim(),
+      learningOutcomes: combinedLos.map((l) => l.trim()).filter(Boolean),
+    };
+    onUpdateData({
+      ...data,
+      teachingAndAssessmentPlan: {
+        ...data.teachingAndAssessmentPlan,
+        weeklyPlan: nextPlan,
+      },
+    });
+    setEditingIndex(null);
+    setDraftWeek(null);
+    setCustomLoInput('');
+  };
+
+  const openAddWeekForm = () => {
+    cancelEditWeek();
+    const nextNumber = data.teachingAndAssessmentPlan.weeklyPlan.length + 1;
+    setNewWeekDraft({
+      id: `week-${Date.now()}-${nextNumber}`,
+      week: `สัปดาห์ที่ ${nextNumber}`,
+      topic: '',
+      learningOutcomes: [],
+      hours: '3',
+      activitiesAndMedia: '',
+      instructor: data.generalInfo.lecturers[0] || data.generalInfo.responsibleInstructors[0] || '',
+    });
+    setNewWeekLoInput('');
+    setIsAddingWeek(true);
+  };
+
+  const cancelAddWeekForm = () => {
+    setIsAddingWeek(false);
+    setNewWeekDraft(null);
+    setNewWeekLoInput('');
+  };
+
+  const saveNewWeek = () => {
+    if (!newWeekDraft) return;
+    const pendingLo = newWeekLoInput.trim();
+    const combinedLos = pendingLo && !newWeekDraft.learningOutcomes.includes(pendingLo)
+      ? [...newWeekDraft.learningOutcomes, pendingLo]
+      : newWeekDraft.learningOutcomes;
+
+    const nextNumber = data.teachingAndAssessmentPlan.weeklyPlan.length + 1;
+    const created: TqfWeeklyPlanItem = {
+      ...newWeekDraft,
+      id: newWeekDraft.id || `week-${Date.now()}-${nextNumber}`,
+      week: newWeekDraft.week.trim() || `สัปดาห์ที่ ${nextNumber}`,
+      topic: newWeekDraft.topic.trim(),
+      learningOutcomes: combinedLos.map((l) => l.trim()).filter(Boolean),
+      hours: newWeekDraft.hours.trim(),
+      activitiesAndMedia: newWeekDraft.activitiesAndMedia.trim(),
+      instructor: newWeekDraft.instructor.trim(),
+    };
+
+    onUpdateData({
+      ...data,
+      teachingAndAssessmentPlan: {
+        ...data.teachingAndAssessmentPlan,
+        weeklyPlan: [...data.teachingAndAssessmentPlan.weeklyPlan, created],
+      },
+    });
+    setSearchQuery('');
+    cancelAddWeekForm();
+  };
+
+  const toggleNewWeekLo = (loText: string) => {
+    if (!newWeekDraft) return;
+    const exists = newWeekDraft.learningOutcomes.includes(loText);
+    setNewWeekDraft({
+      ...newWeekDraft,
+      learningOutcomes: exists
+        ? newWeekDraft.learningOutcomes.filter((x) => x !== loText)
+        : [...newWeekDraft.learningOutcomes, loText],
+    });
+  };
+
+  const addCustomLoToNewWeek = () => {
+    const trimmed = newWeekLoInput.trim();
+    if (!trimmed || !newWeekDraft) return;
+    if (!newWeekDraft.learningOutcomes.includes(trimmed)) {
+      setNewWeekDraft({
+        ...newWeekDraft,
+        learningOutcomes: [...newWeekDraft.learningOutcomes, trimmed],
+      });
+    }
+    setNewWeekLoInput('');
+  };
+
+  const handleRenumberWeeks = () => {
+    const nextPlan = data.teachingAndAssessmentPlan.weeklyPlan.map((item, idx) => ({
+      ...item,
+      week: `สัปดาห์ที่ ${idx + 1}`,
+    }));
+    onUpdateData({
+      ...data,
+      teachingAndAssessmentPlan: {
+        ...data.teachingAndAssessmentPlan,
+        weeklyPlan: nextPlan,
+      },
+    });
+  };
+
+  const handleDeleteWeek = (idx: number) => {
+    const removed = data.teachingAndAssessmentPlan.weeklyPlan[idx];
+    if (!removed) return;
+    const nextPlan = data.teachingAndAssessmentPlan.weeklyPlan.filter((_, i) => i !== idx);
+    onUpdateData({
+      ...data,
+      teachingAndAssessmentPlan: {
+        ...data.teachingAndAssessmentPlan,
+        weeklyPlan: nextPlan,
+      },
+    });
+    setLastDeleted({ index: idx, item: removed });
+    if (editingIndex === idx) {
+      cancelEditWeek();
+    } else if (editingIndex !== null && editingIndex > idx) {
+      setEditingIndex(editingIndex - 1);
+    }
+  };
+
+  const handleUndoDelete = () => {
+    if (!lastDeleted) return;
+    const nextPlan = [...data.teachingAndAssessmentPlan.weeklyPlan];
+    const insertAt = Math.min(lastDeleted.index, nextPlan.length);
+    nextPlan.splice(insertAt, 0, lastDeleted.item);
+    onUpdateData({
+      ...data,
+      teachingAndAssessmentPlan: {
+        ...data.teachingAndAssessmentPlan,
+        weeklyPlan: nextPlan,
+      },
+    });
+    setLastDeleted(null);
+  };
+
+  const toggleDraftLo = (loText: string) => {
+    if (!draftWeek) return;
+    const exists = draftWeek.learningOutcomes.includes(loText);
+    setDraftWeek({
+      ...draftWeek,
+      learningOutcomes: exists
+        ? draftWeek.learningOutcomes.filter((x) => x !== loText)
+        : [...draftWeek.learningOutcomes, loText],
+    });
+  };
+
+  const addCustomLoToDraft = () => {
+    const trimmed = customLoInput.trim();
+    if (!trimmed || !draftWeek) return;
+    if (!draftWeek.learningOutcomes.includes(trimmed)) {
+      setDraftWeek({
+        ...draftWeek,
+        learningOutcomes: [...draftWeek.learningOutcomes, trimmed],
+      });
+    }
+    setCustomLoInput('');
+  };
+
+  const baseName = fileName.replace(/\.[^/.]+$/, '') || 'tqf_extracted';
+  const weeksWithLoCount = data.teachingAndAssessmentPlan.weeklyPlan.filter(
+    (w) => (w.learningOutcomes || []).length > 0
+  ).length;
+
+  return (
+    <section aria-label="ข้อมูลที่สกัดจากเอกสาร มคอ." className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      {/* Header Toolbar */}
+      <div className="px-6 py-5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+        <div className="min-w-0">
+          <div className="text-xs font-medium text-slate-500 flex items-center gap-2 flex-wrap">
+            <span>{data.documentType || 'เอกสาร มคอ.'}</span>
+            {data.institution && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{data.institution}</span>
+              </>
+            )}
+            {data.campusOrFaculty && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{data.campusOrFaculty}</span>
+              </>
+            )}
+          </div>
+          <h2 className="mt-1 text-xl font-semibold text-slate-900 leading-snug">
+            {data.generalInfo.courseCode ? (
+              <span className="font-mono tabular-nums mr-2 text-blue-800">{data.generalInfo.courseCode}</span>
+            ) : null}
+            <span>{data.generalInfo.courseTitleTh || data.generalInfo.courseTitleEn || fileName}</span>
+          </h2>
+          {data.generalInfo.courseTitleEn && data.generalInfo.courseTitleTh && (
+            <p className="mt-0.5 text-sm text-slate-600">{data.generalInfo.courseTitleEn}</p>
+          )}
+          {data.extractionSummary && (
+            <p className="mt-2 text-xs text-slate-600 leading-relaxed max-w-3xl">{data.extractionSummary}</p>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center p-1 bg-slate-100 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setViewMode('structured')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewMode === 'structured' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <LayoutList className="w-3.5 h-3.5" />
+              <span>ตารางรายสัปดาห์ & หมวดหมู่</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('json')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewMode === 'json' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <FileCode2 className="w-3.5 h-3.5" />
+              <span>โครงสร้าง JSON</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleCopyJson}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {copiedJson ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+            <span>{copiedJson ? 'คัดลอกแล้ว' : 'คัดลอก JSON'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => downloadTextFile(JSON.stringify(data, null, 2), `${baseName}_tqf.json`, 'application/json')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>JSON</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => downloadTextFile(tqfToMarkdown(data), `${baseName}_tqf.md`, 'text/markdown;charset=utf-8')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Markdown</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => downloadTextFile(tqfWeeklyToCsv(data), `${baseName}_weekly_lo.csv`, 'text/csv;charset=utf-8')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            <span>CSV รายสัปดาห์ & LO</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Sub-navigation & Search */}
+      {viewMode === 'structured' && (
+        <div className="px-6 py-3 bg-slate-50/70 border-b border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <nav className="flex items-center gap-4 overflow-x-auto text-xs font-medium text-slate-600 py-1">
+            <a href="#tqf-weekly-lo" className="text-blue-800 font-semibold hover:text-blue-900 whitespace-nowrap shrink-0">
+              แผนรายสัปดาห์ & LO
+            </a>
+            <a href="#tqf-sec-1" className="hover:text-blue-800 whitespace-nowrap shrink-0">หมวด 1 ข้อมูลทั่วไป</a>
+            <a href="#tqf-sec-2" className="hover:text-blue-800 whitespace-nowrap shrink-0">หมวด 2 จุดมุ่งหมาย & CLO</a>
+            <a href="#tqf-sec-3" className="hover:text-blue-800 whitespace-nowrap shrink-0">หมวด 3 ลักษณะดำเนินการ</a>
+            <a href="#tqf-sec-4" className="hover:text-blue-800 whitespace-nowrap shrink-0">หมวด 4 ผลการเรียนรู้</a>
+            <a href="#tqf-sec-5-assessment" className="hover:text-blue-800 whitespace-nowrap shrink-0">หมวด 5.2 ประเมินผล</a>
+            <a href="#tqf-sec-6" className="hover:text-blue-800 whitespace-nowrap shrink-0">หมวด 6 ทรัพยากร</a>
+            <a href="#tqf-sec-7" className="hover:text-blue-800 whitespace-nowrap shrink-0">หมวด 7 การปรับปรุง</a>
+          </nav>
+
+          <div className="relative w-full md:w-72 shrink-0">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="ค้นหาสัปดาห์ หัวข้อ หรือ LO..."
+              className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-200 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+            />
+          </div>
+        </div>
+      )}
+
+      {viewMode === 'json' ? (
+        <div className="p-6 bg-slate-950 text-slate-100 overflow-x-auto">
+          <pre className="text-xs font-mono leading-relaxed">{JSON.stringify(data, null, 2)}</pre>
+        </div>
+      ) : (
+        <div className="p-6 md:p-8 space-y-10">
+          {/* Quick numeric summary strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pb-6 border-b border-slate-200">
+            <div>
+              <div className="text-xs text-slate-500">หน่วยกิต</div>
+              <div className="mt-1 text-base font-semibold text-slate-900 tabular-nums">
+                {data.generalInfo.credits || '-'}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500">จำนวน CLOs ทั้งหมด</div>
+              <div className="mt-1 text-base font-semibold text-slate-900 tabular-nums">
+                {data.aimsAndObjectives.clos.length} ข้อ
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500">แผนรายสัปดาห์ (ระบุ LO แล้ว)</div>
+              <div className="mt-1 text-base font-semibold text-slate-900 tabular-nums">
+                {data.teachingAndAssessmentPlan.weeklyPlan.length} สัปดาห์ ({weeksWithLoCount}/{data.teachingAndAssessmentPlan.weeklyPlan.length})
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500">น้ำหนักคะแนนรวม</div>
+              <div className="mt-1 text-base font-semibold text-slate-900 tabular-nums">
+                {data.teachingAndAssessmentPlan.assessmentPlan.length > 0 ? `${totalAssessmentPct}%` : '-'}
+              </div>
+            </div>
+          </div>
+
+          {/* 7-Section Completeness Overview Strip */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="text-xs font-semibold text-slate-700">
+                ความครบถ้วนของข้อมูล มคอ.3 ทั้ง 7 หมวด
+              </div>
+              <div className="text-xs text-slate-500 tabular-nums">
+                สกัดข้อมูลได้แล้ว{' '}
+                <span className="font-semibold text-slate-900">
+                  {sectionCompleteness.filter((s) => s.ok).length}/7 หมวด
+                </span>{' '}
+                (คลิกเพื่อข้ามไปยังหมวดหรือกดแก้ไขได้ทุกหมวด)
+              </div>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+              {sectionCompleteness.map((sec) => (
+                <a
+                  key={sec.num}
+                  href={sec.href}
+                  className={`block p-2.5 rounded-lg border transition-colors ${
+                    sec.ok
+                      ? 'bg-white border-slate-200 hover:border-blue-300 hover:bg-blue-50/20'
+                      : 'bg-amber-50/40 border-amber-200 hover:border-amber-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[11px] font-semibold text-slate-900">{sec.num}</span>
+                    {sec.ok ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    )}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-600 truncate" title={sec.title}>
+                    {sec.title}
+                  </div>
+                  <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 truncate">
+                    {sec.detail}
+                  </div>
+                </a>
+              ))}
+            </div>
+          </div>
+
+          {/* Primary Focus: Weekly Breakdown & LO Editor (หมวดที่ 5.1) */}
+          <div id="tqf-weekly-lo" className="scroll-mt-24 pt-6 border-t border-slate-200 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-semibold text-slate-900">
+                  หมวดที่ 5.1 แผนการสอนรายสัปดาห์และผลลัพธ์การเรียนรู้ (LO)
+                </h3>
+                <p className="mt-0.5 text-sm text-slate-600">
+                  ตรวจสอบ แก้ไข เพิ่ม หรือลบข้อมูลแต่ละสัปดาห์และปรับรายการ LO ประจำสัปดาห์ให้ถูกต้องก่อนไปขั้นตอนถัดไป
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {data.teachingAndAssessmentPlan.weeklyPlan.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleRenumberWeeks}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    title="จัดเลขลำดับสัปดาห์ที่ 1 ถึงสัปดาห์สุดท้ายใหม่"
+                  >
+                    <ListOrdered className="w-3.5 h-3.5" />
+                    <span>เรียงเลขสัปดาห์ 1–{data.teachingAndAssessmentPlan.weeklyPlan.length}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={openAddWeekForm}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-800 hover:bg-blue-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>เพิ่มสัปดาห์</span>
+                </button>
+              </div>
+            </div>
+
+            {isAddingWeek && newWeekDraft && (
+              <div className="border border-blue-300 bg-blue-50/35 rounded-xl p-5 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <h4 className="text-sm font-semibold text-slate-900">เพิ่มข้อมูลรายสัปดาห์ใหม่</h4>
+                  <button
+                    type="button"
+                    onClick={cancelAddWeekForm}
+                    className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                    aria-label="ปิดฟอร์มเพิ่มสัปดาห์"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+                  <div className="md:col-span-3 space-y-1">
+                    <label className="block text-xs font-medium text-slate-600">สัปดาห์ที่</label>
+                    <input
+                      type="text"
+                      value={newWeekDraft.week}
+                      onChange={(e) => setNewWeekDraft({ ...newWeekDraft, week: e.target.value })}
+                      className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                      placeholder="เช่น สัปดาห์ที่ 16"
+                    />
+                  </div>
+                  <div className="md:col-span-2 space-y-1">
+                    <label className="block text-xs font-medium text-slate-600">จำนวนชั่วโมง</label>
+                    <input
+                      type="text"
+                      value={newWeekDraft.hours}
+                      onChange={(e) => setNewWeekDraft({ ...newWeekDraft, hours: e.target.value })}
+                      className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                      placeholder="3"
+                    />
+                  </div>
+                  <div className="md:col-span-7 space-y-1">
+                    <label className="block text-xs font-medium text-slate-600">ผู้สอนประจำสัปดาห์</label>
+                    <input
+                      type="text"
+                      value={newWeekDraft.instructor}
+                      onChange={(e) => setNewWeekDraft({ ...newWeekDraft, instructor: e.target.value })}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                      placeholder="ชื่ออาจารย์ผู้สอน"
+                    />
+                  </div>
+
+                  <div className="md:col-span-6 space-y-1">
+                    <label className="block text-xs font-medium text-slate-600">หัวข้อ / รายละเอียดการสอน</label>
+                    <textarea
+                      rows={3}
+                      value={newWeekDraft.topic}
+                      onChange={(e) => setNewWeekDraft({ ...newWeekDraft, topic: e.target.value })}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
+                      placeholder="ระบุหัวข้อหรือเนื้อหาที่สอนในสัปดาห์นี้..."
+                    />
+                  </div>
+
+                  <div className="md:col-span-6 space-y-1">
+                    <label className="block text-xs font-medium text-slate-600">กิจกรรมการเรียนการสอนและสื่อ</label>
+                    <textarea
+                      rows={3}
+                      value={newWeekDraft.activitiesAndMedia}
+                      onChange={(e) => setNewWeekDraft({ ...newWeekDraft, activitiesAndMedia: e.target.value })}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
+                      placeholder="บรรยาย / กรณีศึกษา / แบบฝึกหัด..."
+                    />
+                  </div>
+
+                  <div className="md:col-span-12 space-y-2">
+                    <label className="block text-xs font-medium text-slate-600">LO ประจำสัปดาห์</label>
+                    {newWeekDraft.learningOutcomes.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {newWeekDraft.learningOutcomes.map((lo, loIdx) => (
+                          <div
+                            key={loIdx}
+                            className="inline-flex items-center gap-1.5 bg-white border border-slate-200 rounded-md px-2.5 py-1 text-xs text-slate-800"
+                          >
+                            <span>{lo}</span>
+                            <button
+                              type="button"
+                              onClick={() => toggleNewWeekLo(lo)}
+                              className="text-slate-400 hover:text-red-600 cursor-pointer"
+                              aria-label="ลบ LO นี้"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {cloOptions.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-medium text-slate-500 mr-1">เลือกจาก CLO:</span>
+                        {cloOptions.map((opt, optIdx) => {
+                          const selected = newWeekDraft.learningOutcomes.includes(opt);
+                          const shortCode = data.aimsAndObjectives.clos[optIdx]?.code || `CLO ${optIdx + 1}`;
+                          return (
+                            <button
+                              key={optIdx}
+                              type="button"
+                              onClick={() => toggleNewWeekLo(opt)}
+                              title={opt}
+                              className={`px-2 py-1 text-[11px] font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                                selected
+                                  ? 'bg-blue-800 text-white border-blue-800'
+                                  : 'bg-white text-slate-700 border-slate-300 hover:border-blue-700'
+                              }`}
+                            >
+                              {selected ? '✓ ' : '+ '}
+                              {shortCode}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2 max-w-lg">
+                      <input
+                        type="text"
+                        value={newWeekLoInput}
+                        onChange={(e) => setNewWeekLoInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            addCustomLoToNewWeek();
+                          }
+                        }}
+                        placeholder="พิมพ์ LO เฉพาะสัปดาห์แล้วกดเพิ่ม..."
+                        className="flex-1 min-w-0 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={addCustomLoToNewWeek}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 shrink-0 cursor-pointer"
+                      >
+                        เพิ่ม LO
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-blue-200/70">
+                  <button
+                    type="button"
+                    onClick={cancelAddWeekForm}
+                    className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                  >
+                    ยกเลิก
+                  </button>
+                  <button
+                    type="button"
+                    onClick={saveNewWeek}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>บันทึกสัปดาห์ใหม่</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {lastDeleted && (
+              <div className="px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-3 text-xs text-slate-700">
+                <span>
+                  ลบรายการ <strong className="font-semibold text-slate-900">{lastDeleted.item.week}</strong> ออกแล้ว
+                </span>
+                <div className="flex items-center gap-3 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleUndoDelete}
+                    className="inline-flex items-center gap-1 font-medium text-blue-800 hover:text-blue-900 cursor-pointer whitespace-nowrap"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                    <span>กู้คืนสัปดาห์นี้</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLastDeleted(null)}
+                    className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                    aria-label="ปิดการแจ้งเตือน"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {weeklyRowsWithIndex.length === 0 ? (
+              <div className="border border-slate-200 rounded-lg p-8 text-center">
+                <p className="text-sm text-slate-600">
+                  {query ? 'ไม่พบสัปดาห์ที่ตรงกับคำค้นหา' : 'ยังไม่มีรายการแผนการสอนรายสัปดาห์'}
+                </p>
+                {!query && (
+                  <button
+                    type="button"
+                    onClick={openAddWeekForm}
+                    className="mt-3 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>เพิ่มสัปดาห์แรก</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                <table className="w-full text-left border-collapse text-sm">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-600">
+                      <th className="py-3 px-3 w-28 whitespace-nowrap">สัปดาห์ที่</th>
+                      <th className="py-3 px-3 min-w-[220px]">หัวข้อ / รายละเอียดการสอน</th>
+                      <th className="py-3 px-3 min-w-[240px]">LO ประจำสัปดาห์</th>
+                      <th className="py-3 px-3 w-20 text-right whitespace-nowrap">ชั่วโมง</th>
+                      <th className="py-3 px-3 min-w-[180px]">กิจกรรมและสื่อ</th>
+                      <th className="py-3 px-3 w-36">ผู้สอน</th>
+                      <th className="py-3 px-3 w-28 text-right whitespace-nowrap">จัดการ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {weeklyRowsWithIndex.map(({ item, idx }) => {
+                      const isEditing = editingIndex === idx && draftWeek !== null;
+
+                      if (isEditing && draftWeek) {
+                        return (
+                          <tr key={item.id || idx} className="bg-blue-50/35 align-top">
+                            <td className="p-3">
+                              <input
+                                type="text"
+                                value={draftWeek.week}
+                                onChange={(e) => setDraftWeek({ ...draftWeek, week: e.target.value })}
+                                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                placeholder="สัปดาห์ที่ 1"
+                              />
+                            </td>
+                            <td className="p-3">
+                              <textarea
+                                rows={3}
+                                value={draftWeek.topic}
+                                onChange={(e) => setDraftWeek({ ...draftWeek, topic: e.target.value })}
+                                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
+                                placeholder="ระบุหัวข้อหรือเนื้อหาการสอน..."
+                              />
+                            </td>
+                            <td className="p-3 space-y-2">
+                              {draftWeek.learningOutcomes.length > 0 && (
+                                <div className="space-y-1">
+                                  {draftWeek.learningOutcomes.map((lo, loIdx) => (
+                                    <div
+                                      key={loIdx}
+                                      className="flex items-start justify-between gap-2 bg-white border border-slate-200 rounded-md px-2 py-1 text-xs text-slate-800"
+                                    >
+                                      <span className="leading-snug">{lo}</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleDraftLo(lo)}
+                                        className="text-slate-400 hover:text-red-600 shrink-0 cursor-pointer"
+                                        aria-label="ลบ LO นี้"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {cloOptions.length > 0 && (
+                                <div className="space-y-1">
+                                  <div className="text-[11px] font-medium text-slate-500">เลือกจาก CLO ของรายวิชา:</div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {cloOptions.map((opt, optIdx) => {
+                                      const selected = draftWeek.learningOutcomes.includes(opt);
+                                      const shortCode = data.aimsAndObjectives.clos[optIdx]?.code || `CLO ${optIdx + 1}`;
+                                      return (
+                                        <button
+                                          key={optIdx}
+                                          type="button"
+                                          onClick={() => toggleDraftLo(opt)}
+                                          title={opt}
+                                          className={`px-2 py-1 text-[11px] font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                                            selected
+                                              ? 'bg-blue-800 text-white border-blue-800'
+                                              : 'bg-white text-slate-700 border-slate-300 hover:border-blue-700'
+                                          }`}
+                                        >
+                                          {selected ? '✓ ' : '+ '}
+                                          {shortCode}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={customLoInput}
+                                  onChange={(e) => setCustomLoInput(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      addCustomLoToDraft();
+                                    }
+                                  }}
+                                  placeholder="เพิ่ม LO เฉพาะสัปดาห์..."
+                                  className="flex-1 min-w-0 px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={addCustomLoToDraft}
+                                  className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 shrink-0 cursor-pointer"
+                                >
+                                  เพิ่ม
+                                </button>
+                              </div>
+                            </td>
+                            <td className="p-3">
+                              <input
+                                type="text"
+                                value={draftWeek.hours}
+                                onChange={(e) => setDraftWeek({ ...draftWeek, hours: e.target.value })}
+                                className="w-full px-2 py-1.5 text-xs font-mono text-right bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                placeholder="3"
+                              />
+                            </td>
+                            <td className="p-3">
+                              <textarea
+                                rows={3}
+                                value={draftWeek.activitiesAndMedia}
+                                onChange={(e) => setDraftWeek({ ...draftWeek, activitiesAndMedia: e.target.value })}
+                                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
+                                placeholder="บรรยาย / กรณีศึกษา..."
+                              />
+                            </td>
+                            <td className="p-3">
+                              <input
+                                type="text"
+                                value={draftWeek.instructor}
+                                onChange={(e) => setDraftWeek({ ...draftWeek, instructor: e.target.value })}
+                                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                placeholder="ชื่อผู้สอน"
+                              />
+                            </td>
+                            <td className="p-3 text-right">
+                              <div className="flex flex-col gap-1.5 items-end">
+                                <button
+                                  type="button"
+                                  onClick={saveEditWeek}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-blue-800 rounded-md hover:bg-blue-900 whitespace-nowrap cursor-pointer"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  <span>บันทึก</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={cancelEditWeek}
+                                  className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                                >
+                                  ยกเลิก
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      }
+
+                      const rowLos = item.learningOutcomes || [];
+
+                      return (
+                        <tr key={item.id || idx} className="hover:bg-slate-50/60 align-top">
+                          <td className="py-3 px-3 font-mono text-xs font-semibold text-slate-800 tabular-nums whitespace-nowrap">
+                            {item.week}
+                          </td>
+                          <td className="py-3 px-3 text-slate-900 leading-relaxed whitespace-pre-line">
+                            {item.topic || <span className="text-slate-400">ยังไม่ได้ระบุหัวข้อ</span>}
+                          </td>
+                          <td className="py-3 px-3">
+                            {rowLos.length > 0 ? (
+                              <ul className="space-y-1 text-xs text-slate-800 leading-relaxed">
+                                {rowLos.map((lo, loIdx) => (
+                                  <li key={loIdx} className="flex items-start gap-1.5">
+                                    <span className="text-blue-800 font-mono shrink-0">•</span>
+                                    <span>{lo}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <span className="text-xs text-amber-700">ยังไม่ได้ระบุ LO (กดแก้ไขเพื่อระบุ)</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
+                            {item.hours || '-'}
+                          </td>
+                          <td className="py-3 px-3 text-slate-700 text-xs leading-relaxed whitespace-pre-line">
+                            {item.activitiesAndMedia || '-'}
+                          </td>
+                          <td className="py-3 px-3 text-slate-700 text-xs leading-relaxed">{item.instructor || '-'}</td>
+                          <td className="py-3 px-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => startEditWeek(idx)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
+                                title="แก้ไขสัปดาห์และ LO"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                <span>แก้ไข</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteWeek(idx)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-red-700 bg-white border border-slate-200 rounded-md hover:bg-red-50 hover:border-red-200 transition-colors cursor-pointer"
+                                title="ลบสัปดาห์นี้"
+                                aria-label={`ลบ ${item.week}`}
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>ลบ</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {weeklyRowsWithIndex.length > 0 && !isAddingWeek && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={openAddWeekForm}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>เพิ่มสัปดาห์ใหม่ต่อท้าย</span>
+                </button>
+              </div>
+            )}
+
+            {/* Step progression bar right below the weekly review table */}
+            {onProceedToSyllabus && (
+              <div className="pt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-t border-slate-200">
+                <div className="text-xs text-slate-600">
+                  {isStepConfirmed ? (
+                    <span className="text-emerald-700 font-medium">
+                      ตรวจทานข้อมูล มคอ. และแผนรายสัปดาห์เรียบร้อยแล้ว (สามารถแก้ไขเพิ่มเติมหรือไปขั้นตอนถัดไปได้ตลอด)
+                    </span>
+                  ) : (
+                    <span>
+                      เมื่อตรวจสอบข้อมูลรายสัปดาห์และ LO ครบถ้วนแล้ว คลิกเพื่อเข้าสู่ขั้นตอนอัปโหลดคอร์สซิลลาบัส
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={onProceedToSyllabus}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                >
+                  <span>ตรวจทาน มคอ. เสร็จสิ้น · ไปอัปโหลดคอร์สซิลลาบัส</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* หมวดที่ 1 */}
+          <div id="tqf-sec-1" className="scroll-mt-24 pt-8 border-t border-slate-200">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <h3 className="text-base font-semibold text-slate-900">หมวดที่ 1 ข้อมูลทั่วไป</h3>
+              {editingSection !== 'sec1' && (
+                <button
+                  type="button"
+                  onClick={() => setEditingSection('sec1')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>แก้ไขหมวดที่ 1</span>
+                </button>
+              )}
+            </div>
+            {editingSection === 'sec1' ? (
+              <Section1Editor
+                data={data}
+                onSave={handleSaveSection}
+                onCancel={() => setEditingSection(null)}
+              />
+            ) : (
+              <dl className="mt-3 border-t border-slate-200">
+                <FieldRow label="สถาบัน / คณะ / ภาควิชา" value={[data.institution, data.campusOrFaculty].filter(Boolean).join(' · ')} />
+                <FieldRow label="หลักสูตร" value={data.programName} />
+                <FieldRow label="รหัสวิชา" value={data.generalInfo.courseCode} />
+                <FieldRow label="ชื่อวิชา (ภาษาไทย)" value={data.generalInfo.courseTitleTh} />
+                <FieldRow label="ชื่อวิชา (ภาษาอังกฤษ)" value={data.generalInfo.courseTitleEn} />
+                <FieldRow label="จำนวนหน่วยกิต" value={data.generalInfo.credits} />
+                <FieldRow label="หลักสูตรและประเภทของรายวิชา" value={data.generalInfo.curriculumAndType} />
+                <FieldRow label="อาจารย์ผู้รับผิดชอบรายวิชา" value={data.generalInfo.responsibleInstructors} />
+                <FieldRow label="อาจารย์ผู้สอน" value={data.generalInfo.lecturers} />
+                <FieldRow label="ภาคการศึกษา / ชั้นปีที่เรียน" value={data.generalInfo.semesterAndYear} />
+                <FieldRow label="รายวิชาที่ต้องเรียนมาก่อน (Pre-requisite)" value={data.generalInfo.prerequisites} />
+                <FieldRow label="รายวิชาที่ต้องเรียนพร้อมกัน (Co-requisite)" value={data.generalInfo.corequisites} />
+                <FieldRow label="สถานที่เรียน" value={data.generalInfo.location} />
+                <FieldRow label="วันที่จัดทำหรือปรับปรุงล่าสุด" value={data.generalInfo.lastUpdatedDate} />
+              </dl>
+            )}
+          </div>
+
+          {/* หมวดที่ 2 */}
+          <div id="tqf-sec-2" className="scroll-mt-24 pt-8 border-t border-slate-200">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <h3 className="text-base font-semibold text-slate-900">หมวดที่ 2 จุดมุ่งหมายและวัตถุประสงค์</h3>
+              {editingSection !== 'sec2' && (
+                <button
+                  type="button"
+                  onClick={() => setEditingSection('sec2')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>แก้ไขหมวดที่ 2</span>
+                </button>
+              )}
+            </div>
+            {editingSection === 'sec2' ? (
+              <Section2Editor
+                data={data}
+                onSave={handleSaveSection}
+                onCancel={() => setEditingSection(null)}
+              />
+            ) : (
+              <>
+                <dl className="mt-3 border-t border-slate-200">
+                  <FieldRow label="คำอธิบายรายวิชา (ภาษาไทย)" value={data.aimsAndObjectives.courseDescriptionTh} />
+                  <FieldRow label="คำอธิบายรายวิชา (ภาษาอังกฤษ)" value={data.aimsAndObjectives.courseDescriptionEn} />
+                  <FieldRow label="วัตถุประสงค์ในการพัฒนา/ปรับปรุงรายวิชา" value={data.aimsAndObjectives.developmentObjectives} />
+                </dl>
+
+                <div className="mt-5">
+                  <h4 className="text-sm font-semibold text-slate-800">จุดมุ่งหมายของรายวิชา</h4>
+                  {data.aimsAndObjectives.courseAims.length > 0 ? (
+                    <ol className="mt-2 space-y-1.5 list-decimal list-inside text-sm text-slate-800 leading-relaxed">
+                      {data.aimsAndObjectives.courseAims.map((aim, idx) => (
+                        <li key={idx}>{aim}</li>
+                      ))}
+                    </ol>
+                  ) : (
+                    <p className="mt-2 text-sm text-slate-400">ไม่ระบุในเอกสาร (กด &ldquo;แก้ไขหมวดที่ 2&rdquo; เพื่อเพิ่มเติม)</p>
+                  )}
+                </div>
+
+                <div className="mt-6">
+                  <h4 className="text-sm font-semibold text-slate-800">
+                    ผลลัพธ์การเรียนรู้ที่คาดหวังของรายวิชา (CLOs)
+                  </h4>
+                  {filteredClos.length === 0 ? (
+                    <p className="mt-2 text-sm text-slate-500">ไม่พบรายการ CLO ในเอกสาร หรือไม่ตรงกับคำค้นหา</p>
+                  ) : (
+                    <div className="mt-3 overflow-x-auto border border-slate-200 rounded-lg">
+                      <table className="w-full text-left border-collapse text-sm">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-600">
+                            <th className="py-2.5 px-3 w-24 whitespace-nowrap">รหัส CLO</th>
+                            <th className="py-2.5 px-3">รายละเอียดผลลัพธ์การเรียนรู้</th>
+                            <th className="py-2.5 px-3 w-44">ความเชื่อมโยง PLO</th>
+                            <th className="py-2.5 px-3 w-44">ด้าน / ระดับการเรียนรู้</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {filteredClos.map((clo, idx) => (
+                            <tr key={idx} className="hover:bg-slate-50/60 align-top">
+                              <td className="py-2.5 px-3 font-mono text-xs font-medium text-blue-800 tabular-nums whitespace-nowrap">
+                                {clo.code || `CLO ${idx + 1}`}
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-900 leading-relaxed">{clo.description}</td>
+                              <td className="py-2.5 px-3 text-slate-600 text-xs leading-relaxed">{clo.ploMapping || '-'}</td>
+                              <td className="py-2.5 px-3 text-slate-600 text-xs leading-relaxed">{clo.domainOrLevel || '-'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* หมวดที่ 3 */}
+          <div id="tqf-sec-3" className="scroll-mt-24 pt-8 border-t border-slate-200">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <h3 className="text-base font-semibold text-slate-900">หมวดที่ 3 ลักษณะและการดำเนินการ</h3>
+              {editingSection !== 'sec3' && (
+                <button
+                  type="button"
+                  onClick={() => setEditingSection('sec3')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>แก้ไขหมวดที่ 3</span>
+                </button>
+              )}
+            </div>
+            {editingSection === 'sec3' ? (
+              <Section3Editor
+                data={data}
+                onSave={handleSaveSection}
+                onCancel={() => setEditingSection(null)}
+              />
+            ) : (
+              <>
+                <dl className="mt-3 border-t border-slate-200">
+                  <FieldRow label="3.1 คำอธิบายรายวิชา (ภาษาไทย)" value={data.aimsAndObjectives.courseDescriptionTh} />
+                  {data.aimsAndObjectives.courseDescriptionEn && (
+                    <FieldRow label="3.1 คำอธิบายรายวิชา (ภาษาอังกฤษ)" value={data.aimsAndObjectives.courseDescriptionEn} />
+                  )}
+                </dl>
+                <div className="mt-4">
+                  <div className="text-xs font-medium text-slate-500 mb-2">3.2 จำนวนชั่วโมงที่ใช้ต่อภาคการศึกษา</div>
+                  <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                    <table className="w-full text-left border-collapse text-sm">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-600">
+                          <th className="py-2.5 px-3">บรรยาย</th>
+                          <th className="py-2.5 px-3">สอนเสริม</th>
+                          <th className="py-2.5 px-3">ฝึกปฏิบัติ / งานภาคสนาม / สหกิจ</th>
+                          <th className="py-2.5 px-3">การศึกษาด้วยตนเอง</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr className="tabular-nums text-slate-900">
+                          <td className="py-3 px-3">{data.natureAndOperation.lectureHours || '-'}</td>
+                          <td className="py-3 px-3">{data.natureAndOperation.tutorialHours || '-'}</td>
+                          <td className="py-3 px-3">{data.natureAndOperation.labOrFieldHours || '-'}</td>
+                          <td className="py-3 px-3">{data.natureAndOperation.selfStudyHours || '-'}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+                <dl className="mt-3">
+                  <FieldRow label="สรุปชั่วโมงรวมต่อภาคการศึกษา" value={data.natureAndOperation.totalHoursText} />
+                  <FieldRow
+                    label="3.3 จำนวนชั่วโมงต่อสัปดาห์ที่ให้คำปรึกษาแก่นักศึกษาเป็นรายบุคคล"
+                    value={data.natureAndOperation.consultationHoursPerWeek}
+                  />
+                </dl>
+              </>
+            )}
+          </div>
+
+          {/* หมวดที่ 4 */}
+          <div id="tqf-sec-4" className="scroll-mt-24 pt-8 border-t border-slate-200">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <h3 className="text-base font-semibold text-slate-900">หมวดที่ 4 การพัฒนาผลการเรียนรู้ของนักศึกษา</h3>
+              {editingSection !== 'sec4' && (
+                <button
+                  type="button"
+                  onClick={() => setEditingSection('sec4')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>แก้ไขหมวดที่ 4</span>
+                </button>
+              )}
+            </div>
+            {editingSection === 'sec4' ? (
+              <Section4Editor
+                data={data}
+                onSave={handleSaveSection}
+                onCancel={() => setEditingSection(null)}
+              />
+            ) : data.learningOutcomesDevelopment.domains.length === 0 ? (
+              <p className="mt-3 text-sm text-slate-500">
+                ไม่พบรายละเอียดด้านการพัฒนาผลการเรียนรู้ในเอกสาร (กด &ldquo;แก้ไขหมวดที่ 4&rdquo; เพื่อเพิ่มข้อมูล)
+              </p>
+            ) : (
+              <div className="mt-4 space-y-6">
+                {data.learningOutcomesDevelopment.domains
+                  .filter((d) => matchesQuery(d))
+                  .map((domain, idx) => (
+                    <div key={idx} className="border border-slate-200 rounded-lg overflow-hidden">
+                      <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-sm font-semibold text-slate-900">
+                        {domain.domainName}
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-200">
+                        <div className="p-4">
+                          <div className="text-xs font-medium text-slate-500 mb-2">ผลการเรียนรู้</div>
+                          {domain.outcomes.length > 0 ? (
+                            <ul className="space-y-1.5 text-sm text-slate-800 leading-relaxed list-disc list-inside">
+                              {domain.outcomes.map((item, i) => (
+                                <li key={i}>{item}</li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <p className="text-xs text-slate-400">ไม่ระบุ</p>
+                          )}
+                        </div>
+                        <div className="p-4">
+                          <div className="text-xs font-medium text-slate-500 mb-2">วิธีการสอน</div>
+                          {domain.teachingMethods.length > 0 ? (
+                            <ul className="space-y-1.5 text-sm text-slate-800 leading-relaxed list-disc list-inside">
+                              {domain.teachingMethods.map((item, i) => (
+                                <li key={i}>{item}</li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <p className="text-xs text-slate-400">ไม่ระบุ</p>
+                          )}
+                        </div>
+                        <div className="p-4">
+                          <div className="text-xs font-medium text-slate-500 mb-2">วิธีการประเมินผล</div>
+                          {domain.assessmentMethods.length > 0 ? (
+                            <ul className="space-y-1.5 text-sm text-slate-800 leading-relaxed list-disc list-inside">
+                              {domain.assessmentMethods.map((item, i) => (
+                                <li key={i}>{item}</li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <p className="text-xs text-slate-400">ไม่ระบุ</p>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            )}
+          </div>
+
+          {/* หมวดที่ 5.2 แผนการประเมินผล */}
+          <div id="tqf-sec-5-assessment" className="scroll-mt-24 pt-8 border-t border-slate-200 space-y-4">
+            <div className="flex items-center justify-between gap-4 flex-wrap">
+              <div className="flex items-center gap-3 flex-wrap">
+                <h3 className="text-base font-semibold text-slate-900">หมวดที่ 5.2 แผนการประเมินผลการเรียนรู้</h3>
+                {data.teachingAndAssessmentPlan.assessmentPlan.length > 0 && (
+                  <span className="text-xs font-medium text-slate-600 tabular-nums">
+                    รวมสัดส่วนคะแนน: {totalAssessmentPct}%
+                  </span>
+                )}
+              </div>
+              {editingSection !== 'sec5_2' && (
+                <button
+                  type="button"
+                  onClick={() => setEditingSection('sec5_2')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>แก้ไขหมวดที่ 5.2</span>
+                </button>
+              )}
+            </div>
+            {editingSection === 'sec5_2' ? (
+              <Section5AssessmentEditor
+                data={data}
+                onSave={handleSaveSection}
+                onCancel={() => setEditingSection(null)}
+              />
+            ) : (
+              <>
+                {filteredAssessment.length === 0 ? (
+                  <p className="text-sm text-slate-500">ไม่พบตารางแผนการประเมินผล</p>
+                ) : (
+                  <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                    <table className="w-full text-left border-collapse text-sm">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-600">
+                          <th className="py-2.5 px-3">ผลการเรียนรู้ที่วัด</th>
+                          <th className="py-2.5 px-3">วิธีการประเมิน</th>
+                          <th className="py-2.5 px-3 w-36">สัปดาห์ที่ประเมิน</th>
+                          <th className="py-2.5 px-3 w-28 text-right whitespace-nowrap">สัดส่วน (%)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredAssessment.map((item, idx) => (
+                          <tr key={idx} className="hover:bg-slate-50/60 align-top">
+                            <td className="py-2.5 px-3 text-slate-700 leading-relaxed">{item.learningOutcome || '-'}</td>
+                            <td className="py-2.5 px-3 text-slate-900 leading-relaxed">{item.assessmentMethod}</td>
+                            <td className="py-2.5 px-3 text-slate-700 text-xs tabular-nums">{item.assessmentWeek || '-'}</td>
+                            <td className="py-2.5 px-3 text-right font-mono text-xs font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                              {item.percentageText || (item.percentage !== null ? `${item.percentage}%` : '-')}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {data.teachingAndAssessmentPlan.gradingCriteria && (
+                  <div>
+                    <div className="text-xs font-medium text-slate-500">เกณฑ์การประเมินผล / การตัดเกรด</div>
+                    <p className="mt-1 text-sm text-slate-800 whitespace-pre-line leading-relaxed">
+                      {data.teachingAndAssessmentPlan.gradingCriteria}
+                    </p>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* หมวดที่ 6 */}
+          <div id="tqf-sec-6" className="scroll-mt-24 pt-8 border-t border-slate-200">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <h3 className="text-base font-semibold text-slate-900">หมวดที่ 6 ทรัพยากรประกอบการเรียนการสอน</h3>
+              {editingSection !== 'sec6' && (
+                <button
+                  type="button"
+                  onClick={() => setEditingSection('sec6')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>แก้ไขหมวดที่ 6</span>
+                </button>
+              )}
+            </div>
+            {editingSection === 'sec6' ? (
+              <Section6Editor
+                data={data}
+                onSave={handleSaveSection}
+                onCancel={() => setEditingSection(null)}
+              />
+            ) : (
+              <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-6">
+                <div>
+                  <h4 className="text-xs font-medium text-slate-500 mb-2">6.1 ตำราและเอกสารหลัก</h4>
+                  {data.learningResources.requiredTextbooks.length > 0 ? (
+                    <ul className="space-y-1.5 text-sm text-slate-800 list-disc list-inside leading-relaxed">
+                      {data.learningResources.requiredTextbooks.map((t, i) => (
+                        <li key={i}>{t}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-sm text-slate-400">ไม่ระบุ</p>
+                  )}
+                </div>
+                <div>
+                  <h4 className="text-xs font-medium text-slate-500 mb-2">6.2 เอกสารและข้อมูลสำคัญ</h4>
+                  {data.learningResources.importantDocuments.length > 0 ? (
+                    <ul className="space-y-1.5 text-sm text-slate-800 list-disc list-inside leading-relaxed">
+                      {data.learningResources.importantDocuments.map((t, i) => (
+                        <li key={i}>{t}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-sm text-slate-400">ไม่ระบุ</p>
+                  )}
+                </div>
+                <div>
+                  <h4 className="text-xs font-medium text-slate-500 mb-2">6.3 เอกสารและข้อมูลแนะนำ</h4>
+                  {data.learningResources.recommendedResources.length > 0 ? (
+                    <ul className="space-y-1.5 text-sm text-slate-800 list-disc list-inside leading-relaxed">
+                      {data.learningResources.recommendedResources.map((t, i) => (
+                        <li key={i}>{t}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-sm text-slate-400">ไม่ระบุ</p>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* หมวดที่ 7 */}
+          <div id="tqf-sec-7" className="scroll-mt-24 pt-8 border-t border-slate-200">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <h3 className="text-base font-semibold text-slate-900">หมวดที่ 7 การประเมินและปรับปรุงการดำเนินการของรายวิชา</h3>
+              {editingSection !== 'sec7' && (
+                <button
+                  type="button"
+                  onClick={() => setEditingSection('sec7')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>แก้ไขหมวดที่ 7</span>
+                </button>
+              )}
+            </div>
+            {editingSection === 'sec7' ? (
+              <Section7Editor
+                data={data}
+                onSave={handleSaveSection}
+                onCancel={() => setEditingSection(null)}
+              />
+            ) : (
+              <dl className="mt-3 border-t border-slate-200">
+                <FieldRow
+                  label="7.1 กลยุทธ์การประเมินประสิทธิผลของรายวิชาโดยนักศึกษา"
+                  value={data.evaluationAndImprovement.studentEvaluationStrategies.join('\n')}
+                />
+                <FieldRow
+                  label="7.2 กลยุทธ์การประเมินการสอน"
+                  value={data.evaluationAndImprovement.teachingEvaluationStrategies.join('\n')}
+                />
+                <FieldRow
+                  label="7.3 การปรับปรุงการสอน"
+                  value={data.evaluationAndImprovement.teachingImprovement.join('\n')}
+                />
+                <FieldRow
+                  label="7.4 การทวนสอบมาตรฐานผลสัมฤทธิ์ของนักศึกษา"
+                  value={data.evaluationAndImprovement.achievementVerification.join('\n')}
+                />
+                <FieldRow
+                  label="7.5 การดำเนินการทบทวนและวางแผนปรับปรุง"
+                  value={data.evaluationAndImprovement.reviewAndPlanning.join('\n')}
+                />
+              </dl>
+            )}
+          </div>
+
+          {/* ข้อมูลเพิ่มเติม */}
+          {data.additionalSections.length > 0 && (
+            <div id="tqf-sec-extra" className="scroll-mt-24 pt-8 border-t border-slate-200">
+              <h3 className="text-base font-semibold text-slate-900">ข้อมูลเพิ่มเติมอื่น ๆ ที่พบในเอกสาร มคอ.</h3>
+              <div className="mt-4 space-y-5">
+                {data.additionalSections
+                  .filter((sec) => matchesQuery(sec))
+                  .map((sec, idx) => (
+                    <div key={idx} className="border-t border-slate-100 pt-4 first:border-t-0 first:pt-0">
+                      <h4 className="text-sm font-semibold text-slate-800">{sec.sectionTitle}</h4>
+                      <p className="mt-1.5 text-sm text-slate-700 whitespace-pre-line leading-relaxed">{sec.content}</p>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+};

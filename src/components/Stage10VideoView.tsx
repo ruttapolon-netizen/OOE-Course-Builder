@@ -1,0 +1,615 @@
+import React, { useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Clapperboard,
+  Copy,
+  ExternalLink,
+  Film,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+  Video,
+} from 'lucide-react';
+import type {
+  DriveSavedRecord,
+  Stage10VideoPackageData,
+  StageNumber,
+  StageStatus,
+  StoryboardScene,
+  VideoClip,
+} from '../types/studio';
+
+interface DeliverableSummaryItem {
+  stage: StageNumber;
+  label: string;
+  status: StageStatus;
+  hasData: boolean;
+  driveLinks: DriveSavedRecord[];
+}
+
+interface Stage10VideoViewProps {
+  weekNumber: number;
+  weekTopic: string;
+  data: Stage10VideoPackageData | null;
+  stage10Status: StageStatus;
+  isGenerating: boolean;
+  stageMessage: string;
+  error: string | null;
+  isManualEditing: boolean;
+  onGenerate: () => void;
+  onChange: (updated: Stage10VideoPackageData) => void;
+  summaryDeliverables: DeliverableSummaryItem[];
+  onJumpToStage: (stage: StageNumber) => void;
+}
+
+const SHOT_TYPES: StoryboardScene['shotType'][] = [
+  'Presenter',
+  'Slide',
+  'Split-Screen',
+  'B-Roll',
+  'Demo',
+];
+
+export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
+  weekNumber,
+  weekTopic,
+  data,
+  stage10Status,
+  isGenerating,
+  stageMessage,
+  error,
+  isManualEditing,
+  onGenerate,
+  onChange,
+  summaryDeliverables,
+  onJumpToStage,
+}) => {
+  const [activeClipIndex, setActiveClipIndex] = useState(0);
+  const [copiedClipId, setCopiedClipId] = useState<string | null>(null);
+
+  const isCompleted = stage10Status === 'approved' || stage10Status === 'saved_to_drive';
+  const safeClipIdx = data && data.clips.length > 0 ? Math.min(activeClipIndex, data.clips.length - 1) : 0;
+  const activeClip = data?.clips[safeClipIdx] ?? null;
+
+  const updateClip = (clipIndex: number, patch: Partial<VideoClip>) => {
+    if (!data) return;
+    const next = [...data.clips];
+    next[clipIndex] = { ...next[clipIndex], ...patch };
+    onChange({
+      ...data,
+      clips: next,
+      totalDurationMinutes: next.reduce((s, c) => s + (Number(c.targetDurationMinutes) || 0), 0),
+    });
+  };
+
+  const updateScene = (
+    clipIndex: number,
+    sceneIndex: number,
+    patch: Partial<StoryboardScene>
+  ) => {
+    if (!data) return;
+    const clip = data.clips[clipIndex];
+    if (!clip) return;
+    const nextScenes = [...clip.storyboard];
+    nextScenes[sceneIndex] = { ...nextScenes[sceneIndex], ...patch };
+    updateClip(clipIndex, { storyboard: nextScenes });
+  };
+
+  const addScene = (clipIndex: number) => {
+    if (!data) return;
+    const clip = data.clips[clipIndex];
+    if (!clip) return;
+    const nextNum = clip.storyboard.length + 1;
+    updateClip(clipIndex, {
+      storyboard: [
+        ...clip.storyboard,
+        {
+          id: `scene-${Date.now()}`,
+          sceneNumber: nextNum,
+          timecode: '00:00–00:30',
+          shotType: 'Split-Screen',
+          visualDescription: '',
+          onScreenText: '',
+          narrationExcerpt: '',
+        },
+      ],
+    });
+  };
+
+  const removeScene = (clipIndex: number, sceneIndex: number) => {
+    if (!data) return;
+    const clip = data.clips[clipIndex];
+    if (!clip) return;
+    const nextScenes = clip.storyboard
+      .filter((_, i) => i !== sceneIndex)
+      .map((sc, i) => ({ ...sc, sceneNumber: i + 1 }));
+    updateClip(clipIndex, { storyboard: nextScenes });
+  };
+
+  const handleCopyScript = async (clip: VideoClip) => {
+    try {
+      await navigator.clipboard.writeText(clip.narrationScript);
+      setCopiedClipId(clip.id);
+      setTimeout(() => setCopiedClipId(null), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const statusText = (st: StageStatus) => {
+    if (st === 'saved_to_drive') return 'บันทึก Google Drive แล้ว';
+    if (st === 'approved') return 'ผ่านการอนุมัติแล้ว';
+    if (st === 'in_review') return 'รอตรวจสอบ/อนุมัติ';
+    return 'ยังไม่ดำเนินการ';
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Header Card */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 text-xs font-semibold text-blue-800">
+            <Video className="w-4 h-4 text-teal-600" />
+            <span className="tabular-nums">
+              ชุดผลิตวิดีโอการสอน Micro-learning & Storyboard · สัปดาห์ที่ {weekNumber}
+            </span>
+          </div>
+          <p className="text-sm text-slate-600">
+            {weekTopic
+              ? `หัวข้อ: ${weekTopic}`
+              : 'บทพูดบรรยายธรรมชาติพร้อมใช้งานกับ AI Avatar (HeyGen / Synthesia) คู่กับตาราง Storyboard และ Cut Scenes'}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={onGenerate}
+          disabled={isGenerating}
+          className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-blue-800 hover:bg-blue-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 w-fit"
+        >
+          {isGenerating ? (
+            <>
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>กำลังเขียนบทพูดและ Storyboard...</span>
+            </>
+          ) : data ? (
+            <>
+              <RefreshCw className="w-4 h-4" />
+              <span>สร้างชุดผลิตวิดีโอใหม่ด้วย AI</span>
+            </>
+          ) : (
+            <>
+              <Sparkles className="w-4 h-4" />
+              <span>สร้างบทพูดวิดีโอ & Storyboard</span>
+            </>
+          )}
+        </button>
+      </div>
+
+      {error && (
+        <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-start gap-2.5 text-xs text-red-800">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {isGenerating && (
+        <div className="bg-white border border-slate-200 rounded-xl p-8 space-y-5">
+          <div className="flex items-center gap-3 text-sm font-medium text-slate-800">
+            <Loader2 className="w-5 h-5 animate-spin text-blue-700 shrink-0" />
+            <span>
+              {stageMessage || `กำลังเขียนสคริปต์ Micro-learning และ Storyboard สัปดาห์ที่ ${weekNumber}...`}
+            </span>
+          </div>
+          <div className="space-y-3 animate-pulse">
+            <div className="h-24 bg-slate-100 rounded-xl" />
+            <div className="h-40 bg-slate-100 rounded-xl" />
+          </div>
+        </div>
+      )}
+
+      {!isGenerating && !data && (
+        <div className="bg-white border border-dashed border-slate-300 rounded-xl p-10 text-center space-y-3">
+          <p className="text-sm font-medium text-slate-800">
+            ยังไม่ได้สร้างชุดผลิตวิดีโอการสอนสำหรับสัปดาห์ที่ {weekNumber}
+          </p>
+          <p className="text-xs text-slate-500 max-w-lg mx-auto">
+            กดปุ่มด้านบนเพื่อให้ AI แปลงเนื้อหาและสไลด์เป็นคลิป Micro-learning (5–8 นาทีต่อคลิป) พร้อมบทพูดสำหรับ AI Avatar และตาราง Storyboard
+          </p>
+        </div>
+      )}
+
+      {!isGenerating && data && (
+        <div className="space-y-5">
+          {/* Production Overview */}
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-base font-semibold text-slate-900">{data.topicTitle}</h3>
+              <span className="text-xs font-semibold text-teal-700 tabular-nums">
+                {data.clips.length} คลิป Micro-learning · เวลารวม {data.totalDurationMinutes} นาที
+              </span>
+            </div>
+            {isManualEditing ? (
+              <textarea
+                rows={3}
+                value={data.productionOverview}
+                onChange={(e) => onChange({ ...data, productionOverview: e.target.value })}
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-800"
+              />
+            ) : (
+              <p className="text-sm text-slate-700 leading-relaxed">{data.productionOverview}</p>
+            )}
+          </div>
+
+          {/* Clip Selector & Active Clip Editor/Viewer */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-6 pt-3 border-b border-slate-200 flex flex-wrap gap-1 bg-slate-50/50">
+              {data.clips.map((clip, idx) => (
+                <button
+                  key={clip.id || idx}
+                  type="button"
+                  onClick={() => setActiveClipIndex(idx)}
+                  className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer tabular-nums ${
+                    safeClipIdx === idx
+                      ? 'border-blue-800 text-blue-800 bg-white'
+                      : 'border-transparent text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  คลิปที่ {clip.clipNumber} ({clip.targetDurationMinutes} น.)
+                </button>
+              ))}
+            </div>
+
+            {activeClip && (
+              <div className="p-6 space-y-6">
+                {/* Clip Meta */}
+                <div className="space-y-2">
+                  {isManualEditing ? (
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <input
+                        value={activeClip.title}
+                        onChange={(e) => updateClip(safeClipIdx, { title: e.target.value })}
+                        placeholder="ชื่อคลิป"
+                        className="md:col-span-2 border border-slate-300 rounded-lg px-3 py-1.5 text-sm font-semibold"
+                      />
+                      <input
+                        value={activeClip.alignedSlo}
+                        onChange={(e) => updateClip(safeClipIdx, { alignedSlo: e.target.value })}
+                        placeholder="SLO"
+                        className="border border-slate-300 rounded-lg px-3 py-1.5 text-xs"
+                      />
+                      <input
+                        value={activeClip.avatarPromptNote}
+                        onChange={(e) =>
+                          updateClip(safeClipIdx, { avatarPromptNote: e.target.value })
+                        }
+                        placeholder="คำแนะนำ AI Avatar / น้ำเสียง"
+                        className="md:col-span-2 border border-slate-300 rounded-lg px-3 py-1.5 text-xs"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={30}
+                        value={activeClip.targetDurationMinutes}
+                        onChange={(e) =>
+                          updateClip(safeClipIdx, {
+                            targetDurationMinutes: Math.max(1, Number(e.target.value) || 5),
+                          })
+                        }
+                        className="border border-slate-300 rounded-lg px-3 py-1.5 text-xs"
+                      />
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="text-base font-semibold text-slate-900">
+                          คลิปที่ {activeClip.clipNumber}: {activeClip.title}
+                        </h4>
+                        <span className="text-xs font-medium text-teal-700 tabular-nums">
+                          {activeClip.targetDurationMinutes} นาที · {activeClip.alignedSlo}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600">
+                        <span className="font-semibold text-blue-800">
+                          คำแนะนำ AI Avatar / โทนเสียง:
+                        </span>{' '}
+                        {activeClip.avatarPromptNote}
+                      </p>
+                    </>
+                  )}
+                </div>
+
+                {/* Narration Script */}
+                <div className="border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                      <Film className="w-4 h-4 text-blue-800" />
+                      <span>บทพูดบรรยาย (Narration Script — พร้อมวางใน AI Avatar)</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyScript(activeClip)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap"
+                    >
+                      {copiedClipId === activeClip.id ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-teal-600" />
+                          <span>คัดลอกแล้ว</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>คัดลอกบทพูด</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <div className="p-4">
+                    {isManualEditing ? (
+                      <textarea
+                        rows={8}
+                        value={activeClip.narrationScript}
+                        onChange={(e) =>
+                          updateClip(safeClipIdx, { narrationScript: e.target.value })
+                        }
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-800 leading-relaxed"
+                      />
+                    ) : (
+                      <p className="text-sm text-slate-800 leading-relaxed whitespace-pre-line">
+                        {activeClip.narrationScript}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Storyboard & Cut Scenes Table */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                      <Clapperboard className="w-4 h-4 text-teal-600" />
+                      <span>Storyboard & Cut Scenes ({activeClip.storyboard.length} ซีน)</span>
+                    </div>
+                    {isManualEditing && (
+                      <button
+                        type="button"
+                        onClick={() => addScene(safeClipIdx)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-800 bg-blue-50 hover:bg-blue-100 rounded-lg cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>เพิ่มซีน</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 font-semibold text-slate-700">
+                          <th className="py-2.5 px-3 w-28">ซีน / เวลา</th>
+                          <th className="py-2.5 px-3 w-32">มุมภาพ (Cut)</th>
+                          <th className="py-2.5 px-3">รายละเอียดภาพ / สไลด์ / B-Roll</th>
+                          <th className="py-2.5 px-3 w-48">On-screen Text</th>
+                          <th className="py-2.5 px-3">ช่วงบทพูดกำกับ</th>
+                          {isManualEditing && <th className="py-2.5 px-2 w-10" />}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {activeClip.storyboard.map((sc, scIdx) => (
+                          <tr key={sc.id || scIdx} className="align-top hover:bg-slate-50/50">
+                            <td className="py-2.5 px-3 tabular-nums whitespace-nowrap">
+                              <div className="font-semibold text-blue-800">ซีน {sc.sceneNumber}</div>
+                              {isManualEditing ? (
+                                <input
+                                  value={sc.timecode}
+                                  onChange={(e) =>
+                                    updateScene(safeClipIdx, scIdx, { timecode: e.target.value })
+                                  }
+                                  className="mt-1 w-full border border-slate-300 rounded px-1.5 py-0.5 text-[11px]"
+                                />
+                              ) : (
+                                <div className="text-[11px] text-slate-500">{sc.timecode}</div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 font-semibold text-teal-800">
+                              {isManualEditing ? (
+                                <select
+                                  value={sc.shotType}
+                                  onChange={(e) =>
+                                    updateScene(safeClipIdx, scIdx, {
+                                      shotType: e.target.value as StoryboardScene['shotType'],
+                                    })
+                                  }
+                                  className="w-full border border-slate-300 rounded px-1.5 py-1 text-xs"
+                                >
+                                  {SHOT_TYPES.map((st) => (
+                                    <option key={st} value={st}>
+                                      {st}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                sc.shotType
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-700 leading-relaxed">
+                              {isManualEditing ? (
+                                <textarea
+                                  rows={2}
+                                  value={sc.visualDescription}
+                                  onChange={(e) =>
+                                    updateScene(safeClipIdx, scIdx, {
+                                      visualDescription: e.target.value,
+                                    })
+                                  }
+                                  className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                                />
+                              ) : (
+                                sc.visualDescription
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-900 font-medium leading-relaxed">
+                              {isManualEditing ? (
+                                <textarea
+                                  rows={2}
+                                  value={sc.onScreenText}
+                                  onChange={(e) =>
+                                    updateScene(safeClipIdx, scIdx, {
+                                      onScreenText: e.target.value,
+                                    })
+                                  }
+                                  className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                                />
+                              ) : (
+                                sc.onScreenText
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-600 leading-relaxed">
+                              {isManualEditing ? (
+                                <textarea
+                                  rows={2}
+                                  value={sc.narrationExcerpt}
+                                  onChange={(e) =>
+                                    updateScene(safeClipIdx, scIdx, {
+                                      narrationExcerpt: e.target.value,
+                                    })
+                                  }
+                                  className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                                />
+                              ) : (
+                                sc.narrationExcerpt
+                              )}
+                            </td>
+                            {isManualEditing && (
+                              <td className="py-2.5 px-2 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => removeScene(safeClipIdx, scIdx)}
+                                  className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                                  aria-label="ลบซีน"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Post-production notes */}
+          {(data.postProductionNotes || isManualEditing) && (
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1.5">
+              <div className="text-xs font-semibold text-blue-800">
+                ข้อแนะนำการตัดต่อและหลังการถ่ายทำ (Post-Production Notes)
+              </div>
+              {isManualEditing ? (
+                <textarea
+                  rows={2}
+                  value={data.postProductionNotes}
+                  onChange={(e) => onChange({ ...data, postProductionNotes: e.target.value })}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-800"
+                />
+              ) : (
+                <p className="text-xs text-slate-700 leading-relaxed">{data.postProductionNotes}</p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* END OF FLOWCHART: Summary Dashboard */}
+      {isCompleted && (
+        <section className="bg-white border border-teal-300 rounded-xl overflow-hidden">
+          <div className="px-6 py-4 bg-teal-50/70 border-b border-teal-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-5 h-5 text-teal-700 shrink-0" />
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  จบกระบวนการผลิตสื่อการสอน — สรุปผลงานทั้งหมด (สัปดาห์ที่ {weekNumber})
+                </h3>
+                <p className="text-xs text-slate-600">
+                  สรุปรายการเอกสารและสื่อการสอนทั้งหมดพร้อมสถานะการอนุมัติและลิงก์ Google Drive
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 font-semibold text-slate-700">
+                  <th className="py-3 px-4 w-24">ขั้นตอน</th>
+                  <th className="py-3 px-4">ชิ้นงาน / เอกสารการสอน</th>
+                  <th className="py-3 px-4 w-44">สถานะ</th>
+                  <th className="py-3 px-4">ลิงก์ Google Drive</th>
+                  <th className="py-3 px-4 w-28 text-right">เปิดดู</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {summaryDeliverables.map((item) => (
+                  <tr key={item.stage} className="hover:bg-slate-50/60">
+                    <td className="py-3 px-4 font-semibold text-blue-800 tabular-nums">
+                      ขั้นตอนที่ {item.stage}
+                    </td>
+                    <td className="py-3 px-4 font-medium text-slate-900">{item.label}</td>
+                    <td className="py-3 px-4">
+                      <span
+                        className={
+                          item.status === 'saved_to_drive'
+                            ? 'font-semibold text-teal-700'
+                            : item.status === 'approved'
+                              ? 'font-semibold text-emerald-700'
+                              : 'text-slate-500'
+                        }
+                      >
+                        {statusText(item.status)}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4">
+                      {item.driveLinks.length > 0 ? (
+                        <div className="space-y-1">
+                          {item.driveLinks.map((lnk) => (
+                            <a
+                              key={lnk.id}
+                              href={lnk.webViewLink}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-blue-800 hover:underline mr-3"
+                            >
+                              <span className="truncate max-w-[260px]">{lnk.name}</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </a>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-slate-400">ยังไม่ได้บันทึกลง Google Drive</span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <button
+                        type="button"
+                        onClick={() => onJumpToStage(item.stage)}
+                        className="text-blue-800 hover:underline font-medium cursor-pointer whitespace-nowrap"
+                      >
+                        ไปที่ขั้นตอนนี้
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+};

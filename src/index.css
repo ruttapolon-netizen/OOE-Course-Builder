@@ -1,0 +1,114 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "IBM Plex Sans Thai", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@page {
+  size: A4 portrait;
+  margin: 25.4mm;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    font-family: "TH Sarabun New", "Sarabun", sans-serif !important;
+    font-size: 16pt !important;
+    line-height: 1.15 !important;
+  }
+
+  .a4-print-container {
+    max-width: none !important;
+    width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    font-family: "TH Sarabun New", "Sarabun", sans-serif !important;
+  }
+
+  .academic-markdown p.academic-body-para {
+    font-family: "TH Sarabun New", "Sarabun", sans-serif !important;
+    font-size: 16pt !important;
+    line-height: 1.15 !important;
+    text-indent: 1.25cm !important;
+    margin-top: 0 !important;
+    margin-bottom: 6pt !important;
+    text-align: justify !important;
+    text-justify: inter-character !important;
+  }
+
+  .academic-markdown h1,
+  .academic-markdown h2 {
+    font-size: 20pt !important;
+    font-weight: 700 !important;
+    text-align: left !important;
+    text-indent: 0 !important;
+    line-height: 1.15 !important;
+  }
+
+  .academic-markdown h3 {
+    font-size: 18pt !important;
+    font-weight: 700 !important;
+    text-align: left !important;
+    text-indent: 0 !important;
+    line-height: 1.15 !important;
+  }
+
+  .academic-markdown h4 {
+    font-size: 16pt !important;
+    font-weight: 700 !important;
+    text-align: left !important;
+    text-indent: 0 !important;
+    line-height: 1.15 !important;
+  }
+
+  .academic-markdown ul,
+  .academic-markdown ol,
+  .academic-markdown li,
+  .academic-markdown th,
+  .academic-markdown td {
+    text-align: left !important;
+    text-indent: 0 !important;
+    font-size: 16pt !important;
+    line-height: 1.15 !important;
+  }
+
+  .a4-section-break {
+    break-before: page;
+  }
+
+  table,
+  tr,
+  blockquote {
+    break-inside: avoid;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    break-after: avoid;
+  }
+}

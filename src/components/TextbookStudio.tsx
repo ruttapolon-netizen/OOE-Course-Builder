@@ -1,0 +1,4825 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  CloudUpload,
+  Copy,
+  Download,
+  ExternalLink,
+  Eye,
+  FileText,
+  FolderOpen,
+  Globe,
+  Image as ImageIcon,
+  Layers,
+  Link2,
+  Loader2,
+  LogOut,
+  Pencil,
+  Play,
+  Plus,
+  Printer,
+  RefreshCw,
+  Save,
+  Square,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type {
+  CourseObeAnalysisData,
+  Step4SavedProjectFile,
+  SubtopicTextbookRecord,
+  SyllabusExtractedData,
+  TextbookBlueprintData,
+  TextbookGeneratedData,
+  TextbookIllustration,
+  TextbookInputConfig,
+  TextbookSection,
+  TqfExtractedData,
+  UploadedGoogleDocEntry,
+  WeekTextbookRecord,
+  WeeklyObeAnalysisRow,
+} from '../types/document';
+import { downloadTextFile } from '../utils/exportHelpers';
+import {
+  DEFAULT_DRIVE_FOLDER_ID,
+  DEFAULT_DRIVE_FOLDER_URL,
+  GoogleDriveUploadError,
+  buildDriveFolderUrl,
+  clearCachedGoogleAccessToken,
+  deleteGoogleDriveFile,
+  extractDriveFolderId,
+  getCachedGoogleAccessToken,
+  signInWithGoogleDrive,
+  signOutGoogleDrive,
+  subscribeGoogleWorkspaceAuth,
+  uploadHtmlAsGoogleDoc,
+  type GoogleAccountProfile,
+} from '../utils/googleDriveDocs';
+import { parseUploadedProjectJson, type ParsedUploadedProject } from '../utils/projectFile';
+import { normalizeThaiAcademicMarkdown } from '../utils/thaiTypography';
+import { AcademicMarkdown, type FigureRegenerateRequest } from './AcademicMarkdown';
+
+import type {
+  Stage3MappingData,
+  Stage4CourseOutlineData,
+} from '../types/studio';
+
+interface TextbookStudioProps {
+  tqf: TqfExtractedData;
+  syllabus: SyllabusExtractedData;
+  tqfFileName: string;
+  syllabusFileName: string;
+  generatedTextbook: TextbookGeneratedData | null;
+  onGenerateSuccess: (data: TextbookGeneratedData) => void;
+  onRestoreFullProject?: (parsed: ParsedUploadedProject, fileName: string) => void;
+  parseApiJson: <T>(response: Response, fallbackError: string) => Promise<T>;
+  externalSelectedWeekIndex?: number;
+  onSelectedWeekIndexChange?: (weekIdx: number) => void;
+  stage3Mapping?: Stage3MappingData | null;
+  stage4Outline?: Stage4CourseOutlineData | null;
+  onApproveAllGeneratedWeeks?: () => void;
+  approvedWeeksCount?: number;
+}
+
+interface PendingDriveUpload {
+  mode: 'all' | 'active';
+  title: string;
+  folderId: string;
+  saveToMyDriveRoot: boolean;
+  summaryText: string;
+}
+
+interface PendingProjectImport {
+  fileName: string;
+  parsed: ParsedUploadedProject;
+  data: Step4SavedProjectFile;
+  weekCount: number;
+  generatedSubtopicCount: number;
+  googleDocLinkCount: number;
+}
+
+const GoogleGLogo: React.FC<{ className?: string }> = ({ className = 'w-4 h-4 shrink-0' }) => (
+  <svg viewBox="0 0 24 24" aria-hidden="true" className={className}>
+    <path
+      fill="#EA4335"
+      d="M12 5.04c1.62 0 3.07.56 4.21 1.64l3.15-3.15C17.45 1.69 14.97.6 12 .6 7.31.6 3.25 3.29 1.28 7.21l3.66 2.84C5.8 7.45 8.65 5.04 12 5.04z"
+    />
+    <path
+      fill="#4285F4"
+      d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58l3.71 2.88c2.17-2 3.71-4.94 3.71-8.7z"
+    />
+    <path
+      fill="#FBBC05"
+      d="M4.94 14.95A6.96 6.96 0 0 1 4.58 12c0-1.03.18-2.02.36-2.95L1.28 6.21A11.4 11.4 0 0 0 .6 12c0 1.85.44 3.6 1.22 5.15l3.12-2.2z"
+    />
+    <path
+      fill="#34A853"
+      d="M12 23.4c3.24 0 5.95-1.08 7.93-2.91l-3.71-2.88c-1.08.72-2.45 1.16-4.22 1.16-3.35 0-6.2-2.41-7.06-5.56l-3.12 2.2C3.81 20.13 7.6 23.4 12 23.4z"
+    />
+  </svg>
+);
+
+const LANGUAGE_OPTIONS = [
+  'ภาษาไทยเชิงวิชาการที่อ่านง่าย (ใช้ศัพท์เทคนิคภาษาอังกฤษกำกับในวงเล็บ)',
+  'ภาษาไทยร่วมสมัย เป็นกันเองแต่ถูกต้องตามหลักวิชาการ',
+  'ภาษาไทยทางการระดับอุดมศึกษาและกฎหมาย',
+  'ภาษาอังกฤษเชิงวิชาการ (Academic English)',
+  'สองภาษา ไทย–อังกฤษ (Bilingual Academic)',
+];
+
+const AUDIENCE_OPTIONS = [
+  'ผู้เรียน Gen Z (อายุ 18–24 ปี: กระชับ ทันสมัย ยกตัวอย่างดิจิทัลและกรณีศึกษาจริง)',
+  'ผู้เรียน Gen Y / วัยทำงาน (อายุ 25–40 ปี: เน้นการประยุกต์ใช้เชิงธุรกิจและการแก้ปัญหาหน้างาน)',
+  'ผู้เรียน Gen X / ผู้บริหาร (อายุ 41+ ปี: เชิงระบบ เป็นทางการ วิเคราะห์เชิงกลยุทธ์และกฎหมาย)',
+  'ผู้เรียนหลากหลายเจเนอเรชัน (Gen X, Gen Y, Gen Z: สมดุลทั้งทฤษฎี ตัวอย่างธุรกิจ และภาษาที่เข้าใจง่าย)',
+];
+
+function countWordsClient(text: string): number {
+  const cleaned = text.replace(/[#*|`>-]/g, ' ').trim();
+  if (!cleaned) return 0;
+  try {
+    const SegmenterCtor = (Intl as unknown as {
+      Segmenter?: new (
+        locale: string,
+        opts: { granularity: 'word' }
+      ) => { segment: (input: string) => Iterable<{ isWordLike?: boolean }> };
+    }).Segmenter;
+    if (SegmenterCtor) {
+      const segmenter = new SegmenterCtor('th', { granularity: 'word' });
+      let count = 0;
+      for (const seg of segmenter.segment(cleaned)) {
+        if (seg.isWordLike) count++;
+      }
+      return count;
+    }
+  } catch {
+    // fallback below
+  }
+  return Math.round(cleaned.length / 5);
+}
+
+function buildSubtopicMarkdown(
+  blueprint: TextbookBlueprintData,
+  config: TextbookInputConfig,
+  sections: TextbookSection[]
+): string {
+  const parts: string[] = [
+    `# ${blueprint.title}`,
+    `**รายวิชา:** ${config.courseLabel}  \n**สัปดาห์:** ${config.weekLabel}  \n**หัวข้อหลักประจำสัปดาห์:** ${config.mainTopic}  \n**หัวข้อย่อย:** ${blueprint.subtopicTitle}  \n**ภาษาและกลุ่มผู้เรียน:** ${config.communicationLanguage} · ${config.learnerAudience}  \n**เป้าหมายความยาวเฉพาะหัวข้อย่อยนี้:** ไม่น้อยกว่า ${blueprint.targetPages} หน้า A4 (ฟอนต์ TH Sarabun New 16 pt)`,
+    `## โครงร่างเอกสาร แผนผังจำนวนหน้า และแผนภาพประกอบ (เฟสที่ 1)\n\n${blueprint.blueprintMarkdown}`,
+  ];
+  for (const sec of [...sections].sort((a, b) => a.number - b.number)) {
+    parts.push(`## ${sec.title}\n\n${sec.markdown}`);
+  }
+  return parts.join('\n\n---\n\n');
+}
+
+function buildAllWeeksMarkdown(weekRecords: Record<number, WeekTextbookRecord>): string {
+  const parts: string[] = [];
+  const sortedWeeks = Object.values(weekRecords).sort((a, b) => a.weekIndex - b.weekIndex);
+  for (const wk of sortedWeeks) {
+    const subRecs = Object.values(wk.subtopicRecords)
+      .filter((r) => r.blueprint || r.sections.length > 0)
+      .sort((a, b) => a.subtopicIndex - b.subtopicIndex);
+    if (subRecs.length === 0) continue;
+    parts.push(`# ${wk.weekLabel}: ${wk.mainTopic}`);
+    for (const rec of subRecs) {
+      if (rec.blueprint) {
+        parts.push(buildSubtopicMarkdown(rec.blueprint, rec.config, rec.sections));
+      }
+    }
+  }
+  return parts.join('\n\n========================================\n\n');
+}
+
+function estimateA4PagesFromRecord(record: SubtopicTextbookRecord | undefined): number {
+  if (!record || (!record.blueprint && record.sections.length === 0)) return 0;
+  const totalWords = record.sections.reduce((sum, s) => sum + (s.wordCount || 0), 0);
+  const totalImages = record.sections.reduce((sum, s) => sum + (s.illustrations?.length || 0), 0);
+  const blueprintPages = record.blueprint ? 2 : 0;
+  const contentPages = Math.ceil(totalWords / 360 + totalImages * 0.42);
+  return Math.max(blueprintPages, blueprintPages + contentPages);
+}
+
+function isSubtopicComplete(record: SubtopicTextbookRecord | undefined): boolean {
+  if (!record?.blueprint || record.blueprint.chapters.length === 0) return false;
+  return record.blueprint.chapters.every((ch) =>
+    record.sections.some((sec) => sec.number === ch.chapterNumber)
+  );
+}
+
+async function svgMarkupToPngDataUrl(svgMarkup: string, width = 1200, height = 660): Promise<string> {
+  return new Promise((resolve) => {
+    try {
+      const normalized = svgMarkup.includes('xmlns=')
+        ? svgMarkup
+        : svgMarkup.replace(/<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+      const blob = new Blob([normalized], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            URL.revokeObjectURL(url);
+            resolve(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`);
+            return;
+          }
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, width, height);
+          ctx.drawImage(img, 0, 0, width, height);
+          const png = canvas.toDataURL('image/png');
+          URL.revokeObjectURL(url);
+          resolve(png);
+        } catch {
+          URL.revokeObjectURL(url);
+          resolve(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`);
+      };
+      img.src = url;
+    } catch {
+      resolve(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`);
+    }
+  });
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function inlineMdToHtml(text: string): string {
+  return escapeHtml(text)
+    .replace(/&lt;br\s*\/?&gt;/gi, '<br />')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+}
+
+async function markdownWithIllustrationsToWordHtml(
+  markdown: string,
+  illustrations: TextbookIllustration[] = []
+): Promise<string> {
+  const normalizedMarkdown = normalizeThaiAcademicMarkdown(markdown);
+  const lines = normalizedMarkdown.replace(/\r\n/g, '\n').split('\n');
+  const htmlParts: string[] = [];
+  let i = 0;
+  let figureIdx = 0;
+
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+      htmlParts.push('<hr />');
+      i++;
+      continue;
+    }
+
+    const unquotedTrimmed = trimmed.replace(/^>\s*/, '').trim();
+    const newFigMatch = unquotedTrimmed.match(/^\*{0,2}\[ตำแหน่งวางภาพที่\s*([^\]]+)\]\*{0,2}$/);
+    const legacyFigMatch = trimmed.match(/^\[แทรกภาพที่\s*([^\]]+)\]$/);
+
+    if (newFigMatch || legacyFigMatch) {
+      let parsedId = `${figureIdx + 1}`;
+      let parsedTitle = '';
+      let caption = '';
+      let cc0Keywords = '';
+      let aiImagePrompt = '';
+
+      if (newFigMatch) {
+        const inside = newFigMatch[1].trim();
+        const idMatch = inside.match(/^(\d+(?:\.\d+)?)\s*[:：-]?\s*(.*)$/);
+        parsedId = idMatch ? idMatch[1] : `${figureIdx + 1}`;
+        parsedTitle = (idMatch ? idMatch[2] : inside).trim() || inside;
+
+        let cursor = i + 1;
+        while (cursor < lines.length) {
+          const rawNext = lines[cursor].trim();
+          if (!rawNext) break;
+          const nextClean = rawNext.replace(/^>\s*/, '').trim();
+          if (/^\*{0,2}\[ตำแหน่งวางภาพที่/.test(nextClean)) break;
+          if (/^\*{0,2}คำบรรยาย(?:ใต้)?ภาพ/i.test(nextClean)) {
+            caption = nextClean
+              .replace(/^\*{0,2}คำบรรยาย(?:ใต้)?ภาพ[^:：]*[:：]\*{0,2}\s*/i, '')
+              .replace(/^\*+|\*+$/g, '')
+              .trim();
+            cursor++;
+          } else if (/คำค้นหาภาพ\s*CC0|คำค้นหา\s*CC0/i.test(nextClean)) {
+            const kwMatch = nextClean.match(/["“`]([^"”`]+)["”`]/);
+            cc0Keywords = kwMatch
+              ? kwMatch[1].replace(/^["“]|["”]$/g, '').trim()
+              : nextClean.replace(/^[^:：]*[:：]\*{0,2}\s*/, '').replace(/[`*"“”]/g, '').trim();
+            cursor++;
+          } else if (/AI\s*Image\s*Prompt|Prompt\s*สำหรับสร้างภาพ/i.test(nextClean)) {
+            const prMatch = nextClean.match(/["“`]([^"”`]+)["”`]/);
+            aiImagePrompt = prMatch
+              ? prMatch[1].replace(/^["“]|["”]$/g, '').trim()
+              : nextClean.replace(/^[^:：]*[:：]\*{0,2}\s*/, '').replace(/[`*"“”]/g, '').trim();
+            cursor++;
+          } else {
+            break;
+          }
+        }
+        i = cursor;
+      } else if (legacyFigMatch) {
+        const parts = legacyFigMatch[1].split('|').map((p) => p.trim());
+        const firstPart = parts[0] || '';
+        const idMatch = firstPart.match(/^(\d+(?:\.\d+)?)\s*[:：-]?\s*(.*)$/);
+        parsedId = idMatch ? idMatch[1] : `${figureIdx + 1}`;
+        parsedTitle = (idMatch ? idMatch[2] : firstPart).trim() || firstPart;
+
+        let lookAhead = i + 1;
+        while (lookAhead < lines.length && lines[lookAhead].trim() === '') lookAhead++;
+        if (lookAhead < lines.length && /^\*{0,2}คำบรรยาย(?:ใต้)?ภาพ/.test(lines[lookAhead].trim())) {
+          caption = lines[lookAhead]
+            .trim()
+            .replace(/^\*{0,2}คำบรรยาย(?:ใต้)?ภาพ[^:：]*[:：]\*{0,2}\s*/, '')
+            .replace(/\*\*/g, '')
+            .trim();
+          i = lookAhead + 1;
+        } else {
+          i++;
+        }
+      }
+
+      const matched = illustrations.find((ill) => ill.figureId === parsedId) || illustrations[figureIdx];
+      figureIdx++;
+      const finalCaption = caption || matched?.caption || parsedTitle;
+      const finalCc0 = cc0Keywords || matched?.cc0Keywords || '';
+      const finalAiPrompt = aiImagePrompt || matched?.aiImagePrompt || '';
+
+      const metaLines = [
+        `<figcaption style="margin-top:6pt; font-size:14pt; text-align:left;"><strong>ตำแหน่งวางภาพที่ ${escapeHtml(parsedId)}: ${escapeHtml(parsedTitle)}</strong><br/><em>คำบรรยายใต้ภาพ:</em> ${escapeHtml(finalCaption)}</figcaption>`,
+        finalCc0
+          ? `<div style="margin-top:3pt; font-size:12pt; color:#475569; text-align:left;"><em>คำค้นหาภาพ CC0 (Wikimedia Commons / Rawpixel / PxHere):</em> "${escapeHtml(finalCc0)}"</div>`
+          : '',
+        finalAiPrompt
+          ? `<div style="margin-top:2pt; font-size:11.5pt; color:#475569; text-align:left;"><em>AI Image Prompt:</em> "${escapeHtml(finalAiPrompt)}"</div>`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('');
+
+      if (matched?.svgMarkup) {
+        const pngDataUrl = await svgMarkupToPngDataUrl(matched.svgMarkup);
+        htmlParts.push(
+          `<figure style="border:1px solid #cbd5e1; padding:8pt; margin:10pt 0; text-align:center; page-break-inside:avoid;">` +
+            `<img src="${pngDataUrl}" width="560" style="width:155mm; height:auto; display:block; margin:0 auto;" alt="${escapeHtml(finalCaption)}" />` +
+            metaLines +
+            `</figure>`
+        );
+      } else {
+        htmlParts.push(
+          `<figure style="border:1px dashed #64748b; padding:8pt; margin:10pt 0;">` +
+            metaLines +
+            `</figure>`
+        );
+      }
+      continue;
+    }
+
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      const level = Math.min(4, Math.max(1, hMatch[1].length));
+      htmlParts.push(`<h${level}>${inlineMdToHtml(hMatch[2])}</h${level}>`);
+      i++;
+      continue;
+    }
+
+    if (
+      trimmed.includes('|') &&
+      i + 1 < lines.length &&
+      /^\|?(\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$/.test(lines[i + 1].trim())
+    ) {
+      const parseRow = (row: string) =>
+        row
+          .trim()
+          .replace(/^\|/, '')
+          .replace(/\|$/, '')
+          .split('|')
+          .map((c) => c.trim());
+      const headers = parseRow(lines[i]);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes('|')) {
+        bodyRows.push(parseRow(lines[i]));
+        i++;
+      }
+      const thead = `<thead><tr>${headers.map((h) => `<th>${inlineMdToHtml(h)}</th>`).join('')}</tr></thead>`;
+      const tbody = `<tbody>${bodyRows
+        .map((r) => `<tr>${headers.map((_, idx) => `<td>${inlineMdToHtml(r[idx] ?? '')}</td>`).join('')}</tr>`)
+        .join('')}</tbody>`;
+      htmlParts.push(`<table>${thead}${tbody}</table>`);
+      continue;
+    }
+
+    if (trimmed.startsWith('>')) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i++;
+      }
+      htmlParts.push(
+        `<blockquote>${quoteLines
+          .map((ql) => `<p class="no-indent">${inlineMdToHtml(ql)}</p>`)
+          .join('')}</blockquote>`
+      );
+      continue;
+    }
+
+    if (trimmed.startsWith('```')) {
+      i++;
+      const codeLines: string[] = [];
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      htmlParts.push(`<pre>${escapeHtml(codeLines.join('\n'))}</pre>`);
+      continue;
+    }
+
+    if (/^(\[[ xX]\]|[-*•]\s+)/.test(trimmed) || /^-\s+\[[ xX]\]/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const t = lines[i].trim();
+        const checkMatch = t.match(/^(?:[-*]\s+)?\[([ xX])\]\s*(.+)$/);
+        const ulMatch = t.match(/^[-*•]\s+(.+)$/);
+        if (checkMatch) {
+          const mark = checkMatch[1].toLowerCase() === 'x' ? '☑ ' : '☐ ';
+          items.push(`${mark}${checkMatch[2]}`);
+          i++;
+        } else if (ulMatch) {
+          items.push(ulMatch[1]);
+          i++;
+        } else {
+          break;
+        }
+      }
+      htmlParts.push(`<ul>${items.map((it) => `<li>${inlineMdToHtml(it)}</li>`).join('')}</ul>`);
+      continue;
+    }
+
+    if (/^\d+[.)]\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
+        items.push(lines[i].trim().replace(/^\d+[.)]\s+/, ''));
+        i++;
+      }
+      htmlParts.push(`<ol>${items.map((it) => `<li>${inlineMdToHtml(it)}</li>`).join('')}</ol>`);
+      continue;
+    }
+
+    const para: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== '' &&
+      !/^(#{1,4}\s+|[-*•]\s+|\d+[.)]\s+|>\s?|```|---|\*\*\*|\[แทรกภาพที่|\*{0,2}\[ตำแหน่งวางภาพที่)/.test(
+        lines[i].trim()
+      ) &&
+      !(
+        lines[i].trim().includes('|') &&
+        i + 1 < lines.length &&
+        /^\|?(\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$/.test(lines[i + 1].trim())
+      )
+    ) {
+      para.push(lines[i].trim());
+      i++;
+    }
+    htmlParts.push(`<p class="body-para">${inlineMdToHtml(para.join(' '))}</p>`);
+  }
+
+  return htmlParts.join('\n');
+}
+
+function wrapWordDocumentHtml(title: string, bodyHtml: string): string {
+  return `<!DOCTYPE html>
+<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" lang="th">
+<head>
+<meta charset="utf-8" />
+<title>${escapeHtml(title)}</title>
+<!--[if gte mso 9]>
+<xml>
+  <w:WordDocument>
+    <w:View>Print</w:View>
+    <w:Zoom>100</w:Zoom>
+    <w:DoNotOptimizeForBrowser/>
+  </w:WordDocument>
+</xml>
+<![endif]-->
+<style>
+@page WordSection1 {
+  size: 210mm 297mm;
+  margin: 25.4mm 25.4mm 25.4mm 25.4mm;
+  mso-header-margin: 12.7mm;
+  mso-footer-margin: 12.7mm;
+  mso-paper-source: 0;
+}
+@page {
+  size: A4 portrait;
+  margin: 25.4mm;
+}
+div.WordSection1 {
+  page: WordSection1;
+}
+body {
+  font-family: "TH Sarabun New", "Sarabun", sans-serif;
+  font-size: 16pt;
+  line-height: 1.15;
+  color: #0f172a;
+  margin: 0;
+  padding: 0;
+}
+h1 {
+  font-family: "TH Sarabun New", "Sarabun", sans-serif;
+  font-size: 20pt;
+  font-weight: bold;
+  line-height: 1.15;
+  color: #0f172a;
+  text-align: left;
+  text-indent: 0;
+  margin-top: 16pt;
+  margin-bottom: 8pt;
+  page-break-after: avoid;
+}
+.doc-cover h1 {
+  text-align: center;
+}
+h2 {
+  font-family: "TH Sarabun New", "Sarabun", sans-serif;
+  font-size: 18pt;
+  font-weight: bold;
+  line-height: 1.15;
+  color: #0f172a;
+  text-align: left;
+  text-indent: 0;
+  margin-top: 14pt;
+  margin-bottom: 6pt;
+  page-break-after: avoid;
+}
+h3 {
+  font-family: "TH Sarabun New", "Sarabun", sans-serif;
+  font-size: 16pt;
+  font-weight: bold;
+  line-height: 1.15;
+  color: #0f172a;
+  text-align: left;
+  text-indent: 0;
+  margin-top: 10pt;
+  margin-bottom: 4pt;
+  page-break-after: avoid;
+}
+h4 {
+  font-family: "TH Sarabun New", "Sarabun", sans-serif;
+  font-size: 16pt;
+  font-weight: bold;
+  line-height: 1.15;
+  color: #1e293b;
+  text-align: left;
+  text-indent: 0;
+  margin-top: 8pt;
+  margin-bottom: 4pt;
+  page-break-after: avoid;
+}
+p, p.body-para {
+  font-family: "TH Sarabun New", "Sarabun", sans-serif;
+  font-size: 16pt;
+  font-weight: normal;
+  line-height: 1.15;
+  text-align: justify;
+  text-justify: inter-character;
+  text-indent: 1.25cm;
+  margin-top: 0;
+  margin-bottom: 6pt;
+  mso-pagination: widow-orphan;
+}
+p.no-indent, header p, .doc-cover p, blockquote p, th p, td p, figcaption p {
+  text-align: left;
+  text-indent: 0;
+}
+.doc-cover p {
+  text-align: center;
+}
+ul, ol {
+  font-family: "TH Sarabun New", "Sarabun", sans-serif;
+  font-size: 16pt;
+  line-height: 1.15;
+  margin-top: 0;
+  margin-bottom: 6pt;
+  padding-left: 1.25cm;
+  text-align: left;
+  text-indent: 0;
+}
+li {
+  font-family: "TH Sarabun New", "Sarabun", sans-serif;
+  font-size: 16pt;
+  line-height: 1.15;
+  text-align: left;
+  text-indent: 0;
+  margin-bottom: 3pt;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 10pt 0;
+  font-family: "TH Sarabun New", "Sarabun", sans-serif;
+  font-size: 15pt;
+  line-height: 1.15;
+}
+th, td {
+  border: 1px solid #64748b;
+  padding: 5pt 7pt;
+  vertical-align: top;
+  text-align: left;
+  text-indent: 0;
+  font-size: 15pt;
+  line-height: 1.15;
+}
+th {
+  background-color: #f1f5f9;
+  font-weight: bold;
+}
+figure {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  padding: 8pt 10pt;
+  margin: 12pt 0;
+  text-align: center;
+  page-break-inside: avoid;
+}
+figcaption {
+  font-size: 14pt;
+  line-height: 1.15;
+  color: #334155;
+  margin-top: 6pt;
+  text-align: left;
+  text-indent: 0;
+}
+blockquote {
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  padding: 8pt 10pt;
+  margin: 8pt 0;
+  text-align: left;
+  text-indent: 0;
+}
+pre {
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  padding: 8pt 10pt;
+  margin: 8pt 0;
+  font-family: "Consolas", "Courier New", monospace;
+  font-size: 12pt;
+  line-height: 1.25;
+  white-space: pre-wrap;
+  text-align: left;
+  text-indent: 0;
+}
+.a4-section-break {
+  page-break-before: always;
+}
+</style>
+</head>
+<body><div class="WordSection1">${bodyHtml}</div></body>
+</html>`;
+}
+
+interface SubtopicEditDraft {
+  weekIndex: number;
+  subtopicIndex: number;
+  title: string;
+  blueprintMarkdown: string;
+  sections: Array<{ number: number; title: string; markdown: string }>;
+}
+
+export const TextbookStudio: React.FC<TextbookStudioProps> = ({
+  tqf,
+  syllabus,
+  tqfFileName,
+  syllabusFileName,
+  generatedTextbook,
+  onGenerateSuccess,
+  onRestoreFullProject,
+  parseApiJson,
+  externalSelectedWeekIndex,
+  onSelectedWeekIndexChange,
+  stage3Mapping,
+  stage4Outline,
+  onApproveAllGeneratedWeeks,
+  approvedWeeksCount = 0,
+}) => {
+  const weeksList = useMemo(() => {
+    if (syllabus.weeklySchedule.length > 0) {
+      return syllabus.weeklySchedule.map((w, idx) => {
+        const extractedSubtopics = Array.isArray(w.subtopics)
+          ? w.subtopics.map((s) => s.trim()).filter(Boolean)
+          : [];
+        const fallbackSubtopics =
+          extractedSubtopics.length > 0
+            ? extractedSubtopics
+            : w.topics
+              ? [w.topics.trim()]
+              : [`หัวข้อย่อยที่ 1 ของ ${w.week || `สัปดาห์ที่ ${idx + 1}`}`];
+        const weekLabelText = w.week || `สัปดาห์ที่ ${idx + 1}`;
+        const weekNumMatch = weekLabelText.match(/\d+/);
+        const matchedTqf =
+          (weekNumMatch
+            ? tqf.teachingAndAssessmentPlan.weeklyPlan.find((tw) => {
+                const m = (tw.week || '').match(/\d+/);
+                return m && m[0] === weekNumMatch[0];
+              })
+            : undefined) || tqf.teachingAndAssessmentPlan.weeklyPlan[idx];
+        const tqfTopic = (matchedTqf?.topic || '').trim();
+        const scheduleTopic = (w.topics || '').trim();
+        const norm = (s: string) => s.toLowerCase().replace(/[\s\-–—•:,;.()\[\]]+/g, '');
+        const hasTopicMismatch =
+          Boolean(tqfTopic && scheduleTopic) &&
+          norm(tqfTopic) !== norm(scheduleTopic) &&
+          !norm(scheduleTopic).includes(norm(tqfTopic).slice(0, 14)) &&
+          !norm(tqfTopic).includes(norm(scheduleTopic).slice(0, 14));
+
+        return {
+          index: idx,
+          week: weekLabelText,
+          dateRange: w.dateRange || '',
+          label: `${weekLabelText}${w.topics ? `: ${w.topics}` : ''}`,
+          mainTopic: scheduleTopic,
+          tqfTopic,
+          hasTopicMismatch,
+          subtopics: fallbackSubtopics,
+          activities: w.activitiesOrAssignments || matchedTqf?.activitiesAndMedia || '',
+          readings: w.readings || '',
+          syllabusClos: Array.isArray(w.learningOutcomes) ? w.learningOutcomes.filter(Boolean) : [],
+          tqfClos: Array.isArray(matchedTqf?.learningOutcomes) ? matchedTqf.learningOutcomes.filter(Boolean) : [],
+        };
+      });
+    }
+    return tqf.teachingAndAssessmentPlan.weeklyPlan.map((w, idx) => ({
+      index: idx,
+      week: w.week || `สัปดาห์ที่ ${idx + 1}`,
+      dateRange: '',
+      label: `${w.week || `สัปดาห์ที่ ${idx + 1}`}${w.topic ? `: ${w.topic}` : ''}`,
+      mainTopic: w.topic || '',
+      tqfTopic: (w.topic || '').trim(),
+      hasTopicMismatch: false,
+      subtopics: w.topic ? [w.topic.trim()] : [`หัวข้อย่อยที่ 1 ของสัปดาห์ที่ ${idx + 1}`],
+      activities: w.activitiesAndMedia || '',
+      readings: '',
+      syllabusClos: Array.isArray(w.learningOutcomes) ? w.learningOutcomes.filter(Boolean) : [],
+      tqfClos: Array.isArray(w.learningOutcomes) ? w.learningOutcomes.filter(Boolean) : [],
+    }));
+  }, [syllabus.weeklySchedule, tqf.teachingAndAssessmentPlan.weeklyPlan]);
+
+  const courseDisplay = useMemo(() => {
+    const code = syllabus.courseInfo.courseCode || tqf.generalInfo.courseCode;
+    const title =
+      syllabus.courseInfo.courseTitleTh ||
+      tqf.generalInfo.courseTitleTh ||
+      syllabus.courseInfo.courseTitleEn ||
+      tqf.generalInfo.courseTitleEn;
+    return [code, title].filter(Boolean).join(' ') || syllabusFileName;
+  }, [syllabus.courseInfo, tqf.generalInfo, syllabusFileName]);
+
+  const defaultClosForWeek = (idx: number): string => {
+    const weekNum = idx + 1;
+    const stage3Row = stage3Mapping?.mappings?.find((m) => m.weekNumber === weekNum);
+    if (stage3Row) {
+      const s3Lines = [
+        ...stage3Row.cloItems.map((c) => `CLO: ${c}`),
+        ...stage3Row.loItems.map((l) => `LO: ${l}`),
+        ...stage3Row.sloItems.map((s) => `SLO: ${s}`),
+      ].filter(Boolean);
+      if (s3Lines.length > 0) return s3Lines.join('\n');
+    }
+    const sylWeek = syllabus.weeklySchedule[idx];
+    const tqfWeek = tqf.teachingAndAssessmentPlan.weeklyPlan[idx];
+    const lines: string[] = [];
+    if (sylWeek?.learningOutcomes && sylWeek.learningOutcomes.length > 0) {
+      lines.push(...sylWeek.learningOutcomes);
+    }
+    if (tqfWeek && tqfWeek.learningOutcomes.length > 0) {
+      for (const lo of tqfWeek.learningOutcomes) {
+        if (!lines.includes(lo)) lines.push(lo);
+      }
+    }
+    if (lines.length > 0) return lines.join('\n');
+    if (tqf.aimsAndObjectives.clos.length > 0) {
+      return tqf.aimsAndObjectives.clos.map((c) => `${c.code}: ${c.description}`).join('\n');
+    }
+    if (syllabus.learningOutcomes.length > 0) {
+      return syllabus.learningOutcomes.map((l) => `${l.code}: ${l.description}`).join('\n');
+    }
+    return '';
+  };
+
+  // Build initial persistent multi-week records across ALL weeks
+  const buildInitialWeekRecords = (): Record<number, WeekTextbookRecord> => {
+    const base: Record<number, WeekTextbookRecord> = {};
+    weeksList.forEach((w) => {
+      base[w.index] = {
+        weekIndex: w.index,
+        weekLabel: w.week,
+        mainTopic: w.mainTopic,
+        subtopics: [...w.subtopics],
+        closAndIndicators: defaultClosForWeek(w.index),
+        subtopicRecords: {},
+        updatedAt: new Date().toISOString(),
+      };
+    });
+
+    if (generatedTextbook?.weekRecords) {
+      Object.entries(generatedTextbook.weekRecords).forEach(([k, val]) => {
+        const idx = Number(k);
+        if (!Number.isNaN(idx)) {
+          base[idx] = {
+            ...(base[idx] || {}),
+            ...val,
+            subtopicRecords: val.subtopicRecords || {},
+          };
+        }
+      });
+    } else if (generatedTextbook?.subtopicRecords) {
+      const wIdx = generatedTextbook.selectedWeekIndex ?? 0;
+      if (base[wIdx]) {
+        base[wIdx] = {
+          ...base[wIdx],
+          mainTopic: generatedTextbook.config?.mainTopic || base[wIdx].mainTopic,
+          subtopics:
+            generatedTextbook.config?.subtopics?.length
+              ? generatedTextbook.config.subtopics
+              : base[wIdx].subtopics,
+          closAndIndicators:
+            generatedTextbook.config?.closAndIndicators || base[wIdx].closAndIndicators,
+          subtopicRecords: generatedTextbook.subtopicRecords,
+        };
+      }
+    }
+    return base;
+  };
+
+  const initialConfig = generatedTextbook?.config;
+  const initialWeekIdx = Math.min(
+    externalSelectedWeekIndex ??
+      generatedTextbook?.selectedWeekIndex ??
+      initialConfig?.selectedWeekIndex ??
+      0,
+    Math.max(0, weeksList.length - 1)
+  );
+
+  const [weekRecords, setWeekRecords] = useState<Record<number, WeekTextbookRecord>>(buildInitialWeekRecords);
+  const [selectedWeekIndex, setSelectedWeekIndex] = useState<number>(initialWeekIdx);
+  const [activeSubtopicIndex, setActiveSubtopicIndex] = useState<number>(
+    generatedTextbook?.activeSubtopicIndex ?? initialConfig?.activeSubtopicIndex ?? 0
+  );
+  const [newSubtopicInput, setNewSubtopicInput] = useState<string>('');
+
+  // Keep internal selectedWeekIndex aligned when Stage 5's top Week Selector changes
+  useEffect(() => {
+    if (
+      typeof externalSelectedWeekIndex === 'number' &&
+      externalSelectedWeekIndex >= 0 &&
+      externalSelectedWeekIndex < weeksList.length &&
+      externalSelectedWeekIndex !== selectedWeekIndex
+    ) {
+      setSelectedWeekIndex(externalSelectedWeekIndex);
+      setActiveSubtopicIndex(0);
+    }
+  }, [externalSelectedWeekIndex, weeksList.length]);
+
+  // Shared course-level generation preferences
+  const [communicationLanguage, setCommunicationLanguage] = useState<string>(
+    generatedTextbook?.preferences?.communicationLanguage ??
+      initialConfig?.communicationLanguage ??
+      LANGUAGE_OPTIONS[0]
+  );
+  const [learnerAudience, setLearnerAudience] = useState<string>(
+    generatedTextbook?.preferences?.learnerAudience ??
+      initialConfig?.learnerAudience ??
+      AUDIENCE_OPTIONS[0]
+  );
+  const [targetPages, setTargetPages] = useState<number>(
+    Math.max(
+      20,
+      generatedTextbook?.preferences?.targetPages ?? initialConfig?.targetPages ?? 20
+    )
+  );
+  const [additionalNotes, setAdditionalNotes] = useState<string>(
+    generatedTextbook?.preferences?.additionalNotes ?? initialConfig?.additionalNotes ?? ''
+  );
+  const [integrateTqfMismatch, setIntegrateTqfMismatch] = useState<boolean>(
+    generatedTextbook?.preferences?.integrateTqfMismatch ??
+      initialConfig?.integrateTqfMismatch ??
+      true
+  );
+  const [showStep1Analysis, setShowStep1Analysis] = useState<boolean>(true);
+  const [obeAnalysis, setObeAnalysis] = useState<CourseObeAnalysisData | null>(
+    generatedTextbook?.obeAnalysis ?? null
+  );
+
+  // Busy & Batch Generation Control
+  const [busyMode, setBusyMode] = useState<
+    | 'idle'
+    | 'obe-analysis'
+    | 'blueprint'
+    | 'chapter'
+    | 'subtopic'
+    | 'week-batch'
+    | 'all-weeks-batch'
+    | 'exporting'
+    | 'uploading-gdrive'
+    | 'deleting-gdrive'
+  >('idle');
+  const [activeChapterNum, setActiveChapterNum] = useState<number | null>(null);
+  const [batchProgressText, setBatchProgressText] = useState<string>('');
+  const [batchProgressPercent, setBatchProgressPercent] = useState<number>(0);
+  const [batchFailedWeeks, setBatchFailedWeeks] = useState<string[]>([]);
+  const [regeneratingFigureKey, setRegeneratingFigureKey] = useState<string | null>(null);
+  const [stageMessage, setStageMessage] = useState<string>('');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [copiedAll, setCopiedAll] = useState(false);
+
+  // Google Drive -> Google Docs state (client-side OAuth, in-memory token only)
+  const [googleUser, setGoogleUser] = useState<GoogleAccountProfile | null>(null);
+  const [hasGoogleToken, setHasGoogleToken] = useState<boolean>(Boolean(getCachedGoogleAccessToken()));
+  const [isSigningInGoogle, setIsSigningInGoogle] = useState<boolean>(false);
+  const [driveFolderInput, setDriveFolderInput] = useState<string>(
+    generatedTextbook?.preferences?.driveFolderInput || DEFAULT_DRIVE_FOLDER_URL
+  );
+  const [pendingDriveUpload, setPendingDriveUpload] = useState<PendingDriveUpload | null>(null);
+  const [uploadedGoogleDocs, setUploadedGoogleDocs] = useState<UploadedGoogleDocEntry[]>(
+    generatedTextbook?.uploadedGoogleDocs ?? []
+  );
+  const [copiedDocLinkId, setCopiedDocLinkId] = useState<string | null>(null);
+  const [pendingDriveDelete, setPendingDriveDelete] = useState<UploadedGoogleDocEntry | null>(null);
+  const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
+
+  // Save & Upload Step 4 Project (.json) state
+  const [lastSavedProjectInfo, setLastSavedProjectInfo] = useState<{
+    fileName: string;
+    savedAt: string;
+  } | null>(null);
+  const [lastUploadedProjectInfo, setLastUploadedProjectInfo] = useState<{
+    fileName: string;
+    loadedAt: string;
+  } | null>(
+    generatedTextbook?.restoredFileName
+      ? {
+          fileName: generatedTextbook.restoredFileName,
+          loadedAt: generatedTextbook.restoredAt || generatedTextbook.generatedAt,
+        }
+      : null
+  );
+  const [pendingProjectImport, setPendingProjectImport] = useState<PendingProjectImport | null>(null);
+
+  // Confirm regenerate inline (no window.confirm)
+  const [confirmRegenSubtopicIdx, setConfirmRegenSubtopicIdx] = useState<number | null>(null);
+
+  // Inline Edit Mode for a subtopic
+  const [editDraft, setEditDraft] = useState<SubtopicEditDraft | null>(null);
+  const [savedNotice, setSavedNotice] = useState<string | null>(
+    generatedTextbook?.restoredFileName
+      ? `อัปโหลดและกู้คืนงานจากไฟล์ "${generatedTextbook.restoredFileName}" เรียบร้อยแล้ว พร้อมสร้างเอกสารในขั้นตอนที่ 5 ได้ทันที`
+      : null
+  );
+
+  const stopRequestedRef = useRef<boolean>(false);
+  const a4Ref = useRef<HTMLDivElement | null>(null);
+  const previewAnchorRef = useRef<HTMLElement | null>(null);
+  const editorAnchorRef = useRef<HTMLElement | null>(null);
+  const gdocsResultRef = useRef<HTMLDivElement | null>(null);
+  const projectFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [measuredDomPages, setMeasuredDomPages] = useState<number>(0);
+
+  useEffect(() => {
+    const unsubscribe = subscribeGoogleWorkspaceAuth((profile, tokenAvailable) => {
+      setGoogleUser(profile);
+      setHasGoogleToken(tokenAvailable);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Ensure current week always has a record
+  const currentWeekRecord: WeekTextbookRecord = useMemo(() => {
+    const existing = weekRecords[selectedWeekIndex];
+    if (existing) return existing;
+    const w = weeksList[selectedWeekIndex] || weeksList[0];
+    return {
+      weekIndex: selectedWeekIndex,
+      weekLabel: w?.week || `สัปดาห์ที่ ${selectedWeekIndex + 1}`,
+      mainTopic: w?.mainTopic || '',
+      subtopics: w?.subtopics || [`หัวข้อย่อยที่ 1`],
+      closAndIndicators: defaultClosForWeek(selectedWeekIndex),
+      subtopicRecords: {},
+      updatedAt: new Date().toISOString(),
+    };
+  }, [weekRecords, selectedWeekIndex, weeksList]);
+
+  const subtopicsList = currentWeekRecord.subtopics;
+  const subtopicRecords = currentWeekRecord.subtopicRecords;
+  const safeActiveSubtopicIdx =
+    subtopicsList.length > 0 ? Math.min(activeSubtopicIndex, subtopicsList.length - 1) : 0;
+  const activeSubtopicTitle =
+    subtopicsList[safeActiveSubtopicIdx] || currentWeekRecord.mainTopic || 'หัวข้อย่อยที่ 1';
+
+  const activeRecord = subtopicRecords[safeActiveSubtopicIdx];
+  const blueprint = activeRecord?.blueprint ?? null;
+  const sections = activeRecord?.sections ?? [];
+  const activeConfig = activeRecord?.config ?? null;
+
+  const totalWordsActive = useMemo(
+    () => sections.reduce((sum, sec) => sum + (sec.wordCount || 0), 0),
+    [sections]
+  );
+
+  const totalIllustrationsActive = useMemo(
+    () => sections.reduce((sum, sec) => sum + (sec.illustrations?.length || 0), 0),
+    [sections]
+  );
+
+  // Course-wide statistics across ALL weeks
+  const courseStats = useMemo(() => {
+    let totalWeeks = weeksList.length;
+    let completedWeeks = 0;
+    let startedWeeks = 0;
+    let totalSubtopics = 0;
+    let completedSubtopics = 0;
+    let generatedSubtopics = 0;
+    let totalPages = 0;
+    let totalWords = 0;
+    let totalImages = 0;
+
+    weeksList.forEach((w) => {
+      const wRec = weekRecords[w.index];
+      const subs = wRec?.subtopics || w.subtopics;
+      totalSubtopics += subs.length;
+      let weekDoneCount = 0;
+      let weekHasAny = false;
+      subs.forEach((_, sIdx) => {
+        const sRec = wRec?.subtopicRecords?.[sIdx];
+        if (sRec && (sRec.blueprint || sRec.sections.length > 0)) {
+          generatedSubtopics++;
+          weekHasAny = true;
+          totalPages += estimateA4PagesFromRecord(sRec);
+          totalWords += sRec.sections.reduce((acc, sec) => acc + (sec.wordCount || 0), 0);
+          totalImages += sRec.sections.reduce((acc, sec) => acc + (sec.illustrations?.length || 0), 0);
+        }
+        if (isSubtopicComplete(sRec)) {
+          completedSubtopics++;
+          weekDoneCount++;
+        }
+      });
+      if (weekHasAny) startedWeeks++;
+      if (subs.length > 0 && weekDoneCount >= subs.length) completedWeeks++;
+    });
+
+    return {
+      totalWeeks,
+      completedWeeks,
+      startedWeeks,
+      totalSubtopics,
+      completedSubtopics,
+      generatedSubtopics,
+      totalPages,
+      totalWords,
+      totalImages,
+    };
+  }, [weeksList, weekRecords]);
+
+  useEffect(() => {
+    if (!a4Ref.current || (!blueprint && sections.length === 0)) {
+      setMeasuredDomPages(0);
+      return;
+    }
+    const measure = () => {
+      if (!a4Ref.current) return;
+      const heightPx = a4Ref.current.scrollHeight;
+      setMeasuredDomPages(Math.max(1, Math.ceil(heightPx / 930)));
+    };
+    const timer = setTimeout(measure, 150);
+    return () => clearTimeout(timer);
+  }, [blueprint, sections, safeActiveSubtopicIdx, selectedWeekIndex]);
+
+  const syncToParent = (
+    nextWeekRecords: Record<number, WeekTextbookRecord>,
+    focusWeekIdx: number,
+    focusSubIdx: number,
+    nextObeAnalysis?: CourseObeAnalysisData | null,
+    nextDocs?: UploadedGoogleDocEntry[]
+  ) => {
+    const wk = nextWeekRecords[focusWeekIdx];
+    const focus = wk?.subtopicRecords?.[focusSubIdx];
+    const resolvedObe = nextObeAnalysis !== undefined ? nextObeAnalysis : obeAnalysis;
+    const resolvedDocs = nextDocs !== undefined ? nextDocs : uploadedGoogleDocs;
+    onGenerateSuccess({
+      title: focus?.blueprint?.title || `ตำราประกอบการสอน ${courseDisplay}`,
+      subtitle: focus?.blueprint?.subtitle || `${courseDisplay} · ${wk?.weekLabel || ''}`,
+      weekLabel: wk?.weekLabel || `สัปดาห์ที่ ${focusWeekIdx + 1}`,
+      selectedWeekIndex: focusWeekIdx,
+      activeSubtopicIndex: focusSubIdx,
+      generatedAt: new Date().toISOString(),
+      config: focus?.config,
+      blueprint: focus?.blueprint ?? undefined,
+      sections: focus?.sections ?? [],
+      subtopicRecords: wk?.subtopicRecords || {},
+      weekRecords: nextWeekRecords,
+      obeAnalysis: resolvedObe ?? undefined,
+      preferences: {
+        communicationLanguage,
+        learnerAudience,
+        targetPages,
+        additionalNotes,
+        integrateTqfMismatch,
+        driveFolderInput,
+      },
+      uploadedGoogleDocs: resolvedDocs,
+      fullMarkdown: buildAllWeeksMarkdown(nextWeekRecords),
+    });
+  };
+
+  // Build immediate deterministic 5-column OBE rows from TQF + Syllabus, upgraded automatically when AI OBE analysis runs
+  const defaultObeWeeklyRows: WeeklyObeAnalysisRow[] = useMemo(() => {
+    const cloLookup = new Map<string, string>();
+    (tqf.aimsAndObjectives.clos || []).forEach((c) => {
+      const code = (c.code || '').trim();
+      if (code) cloLookup.set(code.toLowerCase(), `${code}: ${c.description}`);
+    });
+
+    const allLoPool: string[] = [
+      ...(tqf.aimsAndObjectives.courseAims || []).map((a, i) => `LO ${i + 1} (หมวด 2): ${a}`),
+      ...(tqf.learningOutcomesDevelopment?.domains || []).flatMap((d) =>
+        (d.outcomes || []).slice(0, 1).map((o) => `LO (${d.domainName}): ${o}`)
+      ),
+    ];
+
+    const tqfAssessments = tqf.teachingAndAssessmentPlan.assessmentPlan || [];
+
+    return weeksList.map((w, idx) => {
+      const weekNum = idx + 1;
+      const rawCloRefs = Array.from(new Set([...(w.syllabusClos || []), ...(w.tqfClos || [])]));
+      const cloItems: string[] =
+        rawCloRefs.length > 0
+          ? rawCloRefs.map((ref) => {
+              const direct = cloLookup.get(ref.trim().toLowerCase());
+              if (direct) return direct;
+              const matchedEntry = Array.from(cloLookup.entries()).find(([code]) =>
+                ref.toLowerCase().includes(code)
+              );
+              return matchedEntry ? matchedEntry[1] : ref;
+            })
+          : (tqf.aimsAndObjectives.clos || [])
+              .slice(0, 2)
+              .map((c) => `${c.code}: ${c.description}`);
+
+      const loItems: string[] =
+        allLoPool.length > 0
+          ? [
+              allLoPool[idx % allLoPool.length],
+              ...(allLoPool.length > 1 ? [allLoPool[(idx + 1) % allLoPool.length]] : []),
+            ]
+          : [`LO ${weekNum}.1: บรรลุจุดมุ่งหมายการเรียนรู้ตามกรอบ มคอ.3 ประจำ${w.week}`];
+
+      const sloItems: string[] =
+        w.subtopics.length > 0
+          ? w.subtopics.map(
+              (sub, sIdx) =>
+                `SLO ${weekNum}.${sIdx + 1}: อธิบาย วิเคราะห์ และประยุกต์ใช้แนวคิดเรื่อง "${sub}" ได้อย่างถูกต้องตามหลักวิชาการ`
+            )
+          : [
+              `SLO ${weekNum}.1: อธิบายและวิเคราะห์สาระสำคัญของหัวข้อ "${w.mainTopic || w.week}" ได้อย่างเป็นระบบ`,
+            ];
+
+      const assessmentItems: string[] = [];
+      if (w.activities && w.activities.trim()) {
+        assessmentItems.push(`Formative: ${w.activities.trim()}`);
+      } else {
+        assessmentItems.push('Formative: กิจกรรมกลุ่ม Active Learning Workshop (20 นาที) และใบงานประจำสัปดาห์');
+      }
+      assessmentItems.push('Formative: แบบทดสอบท้ายบท (Mini-Quiz) และการซักถามอภิปรายในชั้นเรียน');
+
+      const matchedTqfAssess = tqfAssessments.filter((a) => {
+        const wkStr = (a.assessmentWeek || '').toLowerCase();
+        if (!wkStr) return false;
+        const nums: string[] = wkStr.match(/\d+/g) || [];
+        return (
+          nums.includes(String(weekNum)) ||
+          wkStr.includes('ตลอด') ||
+          wkStr.includes('ทุกสัปดาห์') ||
+          wkStr.includes('1-15') ||
+          wkStr.includes('1–15')
+        );
+      });
+      matchedTqfAssess.slice(0, 2).forEach((a) => {
+        const weight = a.percentageText || (a.percentage !== null ? `${a.percentage}%` : '');
+        assessmentItems.push(
+          `Summative/TQF: ${a.assessmentMethod || 'การประเมินผล'}${weight ? ` (${weight})` : ''}${a.assessmentWeek ? ` — สัปดาห์ ${a.assessmentWeek}` : ''}`
+        );
+      });
+
+      const mismatchNote = w.hasTopicMismatch
+        ? `หัวข้อ มคอ.3 ("${w.tqfTopic}") แตกต่างจาก Course Schedule ("${w.mainTopic}") — แนะนำบูรณาการโดยใช้ Course Schedule เป็นแกนหลัก`
+        : undefined;
+
+      return {
+        weekIndex: idx,
+        weekLabel: w.week,
+        cloCount: cloItems.length,
+        cloItems,
+        loCount: loItems.length,
+        loItems,
+        sloCount: sloItems.length,
+        sloItems,
+        assessmentCount: assessmentItems.length,
+        assessmentItems,
+        mismatchNote,
+      };
+    });
+  }, [weeksList, tqf]);
+
+  const obeWeeklyTableRows: WeeklyObeAnalysisRow[] = useMemo(() => {
+    if (obeAnalysis?.weeklyRows && obeAnalysis.weeklyRows.length > 0) {
+      return weeksList.map((w, idx) => {
+        const aiRow =
+          obeAnalysis.weeklyRows.find((r) => r.weekIndex === idx) || obeAnalysis.weeklyRows[idx];
+        return aiRow || defaultObeWeeklyRows[idx];
+      });
+    }
+    return defaultObeWeeklyRows;
+  }, [obeAnalysis, weeksList, defaultObeWeeklyRows]);
+
+  const updateCurrentWeekFields = (patch: Partial<WeekTextbookRecord>) => {
+    setWeekRecords((prev) => {
+      const curr = prev[selectedWeekIndex] || currentWeekRecord;
+      const updatedWeek: WeekTextbookRecord = {
+        ...curr,
+        ...patch,
+        updatedAt: new Date().toISOString(),
+      };
+      const next = { ...prev, [selectedWeekIndex]: updatedWeek };
+      syncToParent(next, selectedWeekIndex, safeActiveSubtopicIdx);
+      return next;
+    });
+  };
+
+  const handleSelectWeek = (nextWeekIdx: number) => {
+    setSelectedWeekIndex(nextWeekIdx);
+    onSelectedWeekIndexChange?.(nextWeekIdx);
+    setActiveSubtopicIndex(0);
+    setEditDraft(null);
+    setConfirmRegenSubtopicIdx(null);
+    setErrorMessage(null);
+  };
+
+  const handleUpdateSubtopicTitle = (idx: number, nextTitle: string) => {
+    const nextSubtopics = subtopicsList.map((item, i) => (i === idx ? nextTitle : item));
+    const existingSubRec = subtopicRecords[idx];
+    const nextSubRecords = existingSubRec
+      ? {
+          ...subtopicRecords,
+          [idx]: {
+            ...existingSubRec,
+            subtopicTitle: nextTitle,
+            config: {
+              ...existingSubRec.config,
+              subtopics: nextSubtopics,
+              activeSubtopicTitle: nextTitle,
+            },
+            blueprint: existingSubRec.blueprint
+              ? { ...existingSubRec.blueprint, subtopicTitle: nextTitle }
+              : null,
+          },
+        }
+      : subtopicRecords;
+
+    updateCurrentWeekFields({
+      subtopics: nextSubtopics,
+      subtopicRecords: nextSubRecords,
+    });
+  };
+
+  const handleAddSubtopic = () => {
+    const clean = newSubtopicInput.trim();
+    if (!clean) return;
+    const nextIdx = subtopicsList.length;
+    updateCurrentWeekFields({
+      subtopics: [...subtopicsList, clean],
+    });
+    setNewSubtopicInput('');
+    setActiveSubtopicIndex(nextIdx);
+  };
+
+  const handleRemoveSubtopic = (idx: number) => {
+    if (subtopicsList.length <= 1) return;
+    const nextSubtopics = subtopicsList.filter((_, i) => i !== idx);
+    const nextSubRecords: Record<number, SubtopicTextbookRecord> = {};
+    Object.entries(subtopicRecords).forEach(([k, val]) => {
+      const num = Number(k);
+      if (num < idx) nextSubRecords[num] = val;
+      else if (num > idx) nextSubRecords[num - 1] = { ...val, subtopicIndex: num - 1 };
+    });
+    updateCurrentWeekFields({
+      subtopics: nextSubtopics,
+      subtopicRecords: nextSubRecords,
+    });
+    if (safeActiveSubtopicIdx >= idx && safeActiveSubtopicIdx > 0) {
+      setActiveSubtopicIndex(safeActiveSubtopicIdx - 1);
+    }
+    if (editDraft && editDraft.weekIndex === selectedWeekIndex && editDraft.subtopicIndex === idx) {
+      setEditDraft(null);
+    }
+  };
+
+  const buildConfigForWeekSubtopic = (
+    recordsMap: Record<number, WeekTextbookRecord>,
+    weekIdx: number,
+    subIdx: number
+  ): TextbookInputConfig => {
+    const wRec = recordsMap[weekIdx];
+    const wMeta = weeksList[weekIdx];
+    const cleanSubtopics = (wRec?.subtopics || wMeta?.subtopics || [])
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const weekLabel = wRec?.weekLabel || wMeta?.week || `สัปดาห์ที่ ${weekIdx + 1}`;
+    const mainTopicVal = wRec?.mainTopic || wMeta?.mainTopic || weekLabel;
+    const chosenTitle = cleanSubtopics[subIdx] || mainTopicVal || `หัวข้อย่อยที่ ${subIdx + 1}`;
+    const safePages = Math.max(20, Math.min(60, Number(targetPages) || 20));
+    const weekNum = weekIdx + 1;
+    const stage4Mod = stage4Outline?.modules?.find((m) => m.weekNumber === weekNum);
+    const stage4Context = stage4Mod
+      ? `\n[บริบทจากโครงสร้างภาพรวมขั้นตอนที่ 4] โมดูล: ${stage4Mod.moduleTitle} | แนวคิดหลัก: ${stage4Mod.coreConcepts.join(', ')} | Key Takeaway: ${stage4Mod.keyTakeaway}`
+      : '';
+    const mergedNotes = `${additionalNotes.trim()}${stage4Context}`.trim();
+
+    return {
+      selectedWeekIndex: weekIdx,
+      courseLabel: courseDisplay,
+      weekLabel,
+      mainTopic: mainTopicVal,
+      subtopics: cleanSubtopics,
+      activeSubtopicIndex: subIdx,
+      activeSubtopicTitle: chosenTitle,
+      closAndIndicators: (wRec?.closAndIndicators || defaultClosForWeek(weekIdx)).trim(),
+      communicationLanguage,
+      learnerAudience,
+      targetPages: safePages,
+      additionalNotes: mergedNotes,
+      referenceSummary: `มคอ.3 (${tqfFileName}) และ Course Schedule (${syllabusFileName})`,
+      integrateTqfMismatch,
+      tqfMatchedTopic: wMeta?.tqfTopic || '',
+      obeWeekAnalysis: obeWeeklyTableRows[weekIdx],
+    };
+  };
+
+  const handleRunObeAnalysis = async () => {
+    setErrorMessage(null);
+    setBusyMode('obe-analysis');
+    setBatchProgressText('');
+    setStageMessage(
+      `ขั้นตอนที่ 1 (OBE): กำลังวิเคราะห์ มคอ.3 และ Course Schedule เพื่อสกัด CLO, LO, SLO ตาม Bloom's Taxonomy และวิธีการประเมินผลรายข้อครบ ${weeksList.length} สัปดาห์...`
+    );
+
+    try {
+      const startRes = await fetch('/api/generate/textbook/obe-analysis', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tqfData: tqf,
+          syllabusData: syllabus,
+        }),
+      });
+      const startPayload = await parseApiJson<{ jobId: string; stage?: string }>(
+        startRes,
+        'ไม่สามารถเริ่มวิเคราะห์ตาราง CLO / LO / SLO แบบ OBE ได้'
+      );
+      if (startPayload.stage) setStageMessage(startPayload.stage);
+
+      const result = await pollJob<CourseObeAnalysisData>(startPayload.jobId);
+      setObeAnalysis(result);
+      setShowStep1Analysis(true);
+      syncToParent(weekRecords, selectedWeekIndex, safeActiveSubtopicIdx, result);
+      setSavedNotice(
+        `วิเคราะห์ตาราง OBE (CLO / LO / SLO ตาม Bloom's Taxonomy และวิธีการวัดประเมินผลรายข้อ) ครบ ${result.weeklyRows.length} สัปดาห์เรียบร้อยแล้ว`
+      );
+      setTimeout(() => setSavedNotice(null), 6000);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'เกิดข้อผิดพลาดระหว่างวิเคราะห์ตาราง CLO / LO / SLO แบบ OBE'
+      );
+    } finally {
+      setBusyMode('idle');
+    }
+  };
+
+  const pollJob = async <T,>(jobId: string): Promise<T> => {
+    for (let i = 0; i < 240; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      const pollRes = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+      const job = await parseApiJson<{
+        status: 'processing' | 'completed' | 'error';
+        stage?: string;
+        data?: T;
+        error?: string;
+      }>(pollRes, 'ไม่สามารถติดตามสถานะการสร้างตำราคำสอนได้');
+
+      if (job.stage) setStageMessage(job.stage);
+      if (job.status === 'completed' && job.data) {
+        return job.data;
+      }
+      if (job.status === 'error') {
+        throw new Error(job.error || 'เกิดข้อผิดพลาดระหว่างสร้างตำราคำสอน');
+      }
+    }
+    throw new Error('การสร้างตำราใช้เวลานานเกินกำหนด กรุณาลองใหม่อีกครั้ง');
+  };
+
+  // Low-level Phase 1 Blueprint helper that returns updated weekRecords map
+  const executeBlueprintFor = async (
+    recordsMap: Record<number, WeekTextbookRecord>,
+    weekIdx: number,
+    subIdx: number
+  ): Promise<Record<number, WeekTextbookRecord>> => {
+    const config = buildConfigForWeekSubtopic(recordsMap, weekIdx, subIdx);
+    setStageMessage(
+      `${config.weekLabel} · หัวข้อย่อยที่ ${subIdx + 1}: กำลังวางโครงร่าง ≥ ${config.targetPages} หน้า A4 สำหรับ "${config.activeSubtopicTitle}"...`
+    );
+
+    const startRes = await fetch('/api/generate/textbook/blueprint', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        config,
+        tqfData: tqf,
+        syllabusData: syllabus,
+      }),
+    });
+    const startPayload = await parseApiJson<{ jobId: string; stage?: string }>(
+      startRes,
+      'ไม่สามารถเริ่มต้นเฟสที่ 1 (วางโครงร่างตำราเรียน) ได้'
+    );
+    if (startPayload.stage) setStageMessage(startPayload.stage);
+
+    const result = await pollJob<TextbookBlueprintData>(startPayload.jobId);
+    const nextSubRecord: SubtopicTextbookRecord = {
+      subtopicIndex: subIdx,
+      subtopicTitle: config.activeSubtopicTitle,
+      config,
+      blueprint: result,
+      sections: [],
+      updatedAt: new Date().toISOString(),
+    };
+
+    const existingWeek = recordsMap[weekIdx] || {
+      weekIndex: weekIdx,
+      weekLabel: config.weekLabel,
+      mainTopic: config.mainTopic,
+      subtopics: config.subtopics,
+      closAndIndicators: config.closAndIndicators,
+      subtopicRecords: {},
+      updatedAt: new Date().toISOString(),
+    };
+    const nextRecords: Record<number, WeekTextbookRecord> = {
+      ...recordsMap,
+      [weekIdx]: {
+        ...existingWeek,
+        subtopicRecords: {
+          ...existingWeek.subtopicRecords,
+          [subIdx]: nextSubRecord,
+        },
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    setWeekRecords(nextRecords);
+    syncToParent(nextRecords, weekIdx, subIdx);
+    return nextRecords;
+  };
+
+  // Low-level Phase 2 Chapter (+ SVG illustrations) helper
+  const executeChapterFor = async (
+    recordsMap: Record<number, WeekTextbookRecord>,
+    weekIdx: number,
+    subIdx: number,
+    chapterNumber: number
+  ): Promise<Record<number, WeekTextbookRecord>> => {
+    const wk = recordsMap[weekIdx];
+    const rec = wk?.subtopicRecords?.[subIdx];
+    if (!rec?.blueprint) {
+      throw new Error('กรุณาวางโครงร่างเฟสที่ 1 สำหรับหัวข้อย่อยนี้ก่อน');
+    }
+
+    setActiveChapterNum(chapterNumber);
+    setStageMessage(
+      `${rec.config.weekLabel} · หัวข้อย่อยที่ ${subIdx + 1}: กำลังเขียนตอนที่ ${chapterNumber} และวาดภาพประกอบสำหรับ "${rec.subtopicTitle}"...`
+    );
+
+    const previousChaptersSummary = rec.sections
+      .filter((s) => s.number < chapterNumber)
+      .sort((a, b) => a.number - b.number)
+      .map((s) => `- ${s.title}: ${s.markdown.slice(0, 420).replace(/\n+/g, ' ')}...`)
+      .join('\n');
+
+    const startRes = await fetch('/api/generate/textbook/chapter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        config: rec.config,
+        blueprint: rec.blueprint,
+        chapterNumber,
+        previousChaptersSummary,
+        tqfData: tqf,
+        syllabusData: syllabus,
+      }),
+    });
+
+    const startPayload = await parseApiJson<{ jobId: string; stage?: string }>(
+      startRes,
+      `ไม่สามารถเริ่มเขียนตอนที่ ${chapterNumber} ได้`
+    );
+    if (startPayload.stage) setStageMessage(startPayload.stage);
+
+    const newSection = await pollJob<TextbookSection>(startPayload.jobId);
+    const updatedSections = [
+      ...rec.sections.filter((s) => s.number !== newSection.number),
+      newSection,
+    ].sort((a, b) => a.number - b.number);
+
+    const nextSubRecord: SubtopicTextbookRecord = {
+      ...rec,
+      sections: updatedSections,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const nextRecords: Record<number, WeekTextbookRecord> = {
+      ...recordsMap,
+      [weekIdx]: {
+        ...wk,
+        subtopicRecords: {
+          ...wk.subtopicRecords,
+          [subIdx]: nextSubRecord,
+        },
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    setWeekRecords(nextRecords);
+    syncToParent(nextRecords, weekIdx, subIdx);
+    return nextRecords;
+  };
+
+  // Phase 1 only for active subtopic
+  const runBlueprintOnly = async (subIdx: number) => {
+    setActiveSubtopicIndex(subIdx);
+    setEditDraft(null);
+    setConfirmRegenSubtopicIdx(null);
+    setBusyMode('blueprint');
+    setActiveChapterNum(null);
+    setBatchProgressText('');
+    setErrorMessage(null);
+    try {
+      await executeBlueprintFor(weekRecords, selectedWeekIndex, subIdx);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'เกิดข้อผิดพลาดในเฟสที่ 1');
+    } finally {
+      setBusyMode('idle');
+    }
+  };
+
+  // Full Create or Regenerate for a single subtopic (Blueprint + All chapters + Illustrations)
+  const handleGenerateFullSubtopic = async (subIdx: number, forceRegenerate: boolean) => {
+    setActiveSubtopicIndex(subIdx);
+    setEditDraft(null);
+    setConfirmRegenSubtopicIdx(null);
+    stopRequestedRef.current = false;
+    setBusyMode('subtopic');
+    setErrorMessage(null);
+
+    let running = { ...weekRecords };
+    try {
+      const existing = running[selectedWeekIndex]?.subtopicRecords?.[subIdx];
+      if (forceRegenerate || !existing?.blueprint) {
+        setBatchProgressText(
+          `${currentWeekRecord.weekLabel} · หัวข้อย่อยที่ ${subIdx + 1}/${subtopicsList.length} · กำลังวางโครงร่าง (เฟสที่ 1)`
+        );
+        running = await executeBlueprintFor(running, selectedWeekIndex, subIdx);
+      }
+
+      const rec = running[selectedWeekIndex]?.subtopicRecords?.[subIdx];
+      if (!rec?.blueprint) return;
+      const chaptersToWrite = rec.blueprint.chapters
+        .slice()
+        .sort((a, b) => a.chapterNumber - b.chapterNumber)
+        .filter((ch) => forceRegenerate || !rec.sections.some((s) => s.number === ch.chapterNumber));
+
+      for (let i = 0; i < chaptersToWrite.length; i++) {
+        if (stopRequestedRef.current) break;
+        const ch = chaptersToWrite[i];
+        setBatchProgressText(
+          `${currentWeekRecord.weekLabel} · หัวข้อย่อยที่ ${subIdx + 1}/${subtopicsList.length} · ตอนที่ ${ch.chapterNumber}/${rec.blueprint.chapters.length}`
+        );
+        running = await executeChapterFor(running, selectedWeekIndex, subIdx, ch.chapterNumber);
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'เกิดข้อผิดพลาดระหว่างสร้างเนื้อหาหัวข้อย่อย');
+    } finally {
+      setBusyMode('idle');
+      setActiveChapterNum(null);
+      setBatchProgressText('');
+      stopRequestedRef.current = false;
+    }
+  };
+
+  // Generate ALL subtopics of the SELECTED WEEK
+  const handleGenerateCurrentWeekAllSubtopics = async () => {
+    stopRequestedRef.current = false;
+    setEditDraft(null);
+    setConfirmRegenSubtopicIdx(null);
+    setBusyMode('week-batch');
+    setErrorMessage(null);
+
+    let running = { ...weekRecords };
+    try {
+      const subs = running[selectedWeekIndex]?.subtopics || subtopicsList;
+      for (let sIdx = 0; sIdx < subs.length; sIdx++) {
+        if (stopRequestedRef.current) break;
+        setActiveSubtopicIndex(sIdx);
+        let sRec = running[selectedWeekIndex]?.subtopicRecords?.[sIdx];
+        if (!sRec?.blueprint) {
+          setBatchProgressText(
+            `${currentWeekRecord.weekLabel} · หัวข้อย่อยที่ ${sIdx + 1}/${subs.length} · วางโครงร่าง`
+          );
+          running = await executeBlueprintFor(running, selectedWeekIndex, sIdx);
+          sRec = running[selectedWeekIndex]?.subtopicRecords?.[sIdx];
+        }
+        if (!sRec?.blueprint) continue;
+
+        const missingChapters = sRec.blueprint.chapters
+          .slice()
+          .sort((a, b) => a.chapterNumber - b.chapterNumber)
+          .filter((ch) => !sRec!.sections.some((sec) => sec.number === ch.chapterNumber));
+
+        for (const ch of missingChapters) {
+          if (stopRequestedRef.current) break;
+          setBatchProgressText(
+            `${currentWeekRecord.weekLabel} · หัวข้อย่อยที่ ${sIdx + 1}/${subs.length} · ตอนที่ ${ch.chapterNumber}/${sRec.blueprint.chapters.length}`
+          );
+          running = await executeChapterFor(running, selectedWeekIndex, sIdx, ch.chapterNumber);
+        }
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'เกิดข้อผิดพลาดระหว่างสร้างเนื้อหาครบทุกหัวข้อย่อยของสัปดาห์นี้'
+      );
+    } finally {
+      setBusyMode('idle');
+      setActiveChapterNum(null);
+      setBatchProgressText('');
+      stopRequestedRef.current = false;
+    }
+  };
+
+  // Generate ALL WEEKS & ALL SUBTOPICS across the entire course (resilient per-week with Pause/Resume safety!)
+  const handleGenerateAllWeeks = async () => {
+    stopRequestedRef.current = false;
+    setEditDraft(null);
+    setConfirmRegenSubtopicIdx(null);
+    setBusyMode('all-weeks-batch');
+    setErrorMessage(null);
+    setBatchFailedWeeks([]);
+    setBatchProgressPercent(2);
+
+    let running = { ...weekRecords };
+    const failedList: string[] = [];
+    const totalSubCount = Math.max(
+      1,
+      weeksList.reduce((acc, w) => acc + (running[w.index]?.subtopics || w.subtopics).length, 0)
+    );
+    let processedSubCount = 0;
+
+    try {
+      for (let wPos = 0; wPos < weeksList.length; wPos++) {
+        if (stopRequestedRef.current) break;
+        const wMeta = weeksList[wPos];
+        const wIdx = wMeta.index;
+        setSelectedWeekIndex(wIdx);
+        onSelectedWeekIndexChange?.(wIdx);
+
+        const wRec = running[wIdx];
+        const subs = wRec?.subtopics || wMeta.subtopics;
+        for (let sIdx = 0; sIdx < subs.length; sIdx++) {
+          if (stopRequestedRef.current) break;
+          setActiveSubtopicIndex(sIdx);
+          let sRec = running[wIdx]?.subtopicRecords?.[sIdx];
+          if (isSubtopicComplete(sRec)) {
+            processedSubCount++;
+            setBatchProgressPercent(Math.min(99, Math.round((processedSubCount / totalSubCount) * 100)));
+            continue;
+          }
+
+          try {
+            if (!sRec?.blueprint) {
+              setBatchProgressText(
+                `สัปดาห์ที่ ${wPos + 1}/${weeksList.length} (${wMeta.week}) · หัวข้อย่อยที่ ${sIdx + 1}/${subs.length} · วางโครงร่าง`
+              );
+              running = await executeBlueprintFor(running, wIdx, sIdx);
+              sRec = running[wIdx]?.subtopicRecords?.[sIdx];
+            }
+            if (!sRec?.blueprint) {
+              processedSubCount++;
+              continue;
+            }
+
+            const missingChapters = sRec.blueprint.chapters
+              .slice()
+              .sort((a, b) => a.chapterNumber - b.chapterNumber)
+              .filter((ch) => !sRec!.sections.some((sec) => sec.number === ch.chapterNumber));
+
+            for (const ch of missingChapters) {
+              if (stopRequestedRef.current) break;
+              setBatchProgressText(
+                `สัปดาห์ที่ ${wPos + 1}/${weeksList.length} (${wMeta.week}) · หัวข้อย่อยที่ ${sIdx + 1}/${subs.length} · ตอนที่ ${ch.chapterNumber}/${sRec.blueprint.chapters.length}`
+              );
+              running = await executeChapterFor(running, wIdx, sIdx, ch.chapterNumber);
+            }
+          } catch (subErr) {
+            const msg = subErr instanceof Error ? subErr.message : 'เกิดข้อผิดพลาด';
+            failedList.push(`${wMeta.week} (หัวข้อย่อย ${sIdx + 1}): ${msg}`);
+            setBatchFailedWeeks([...failedList]);
+          } finally {
+            processedSubCount++;
+            setBatchProgressPercent(Math.min(100, Math.round((processedSubCount / totalSubCount) * 100)));
+          }
+        }
+      }
+
+      if (failedList.length > 0) {
+        setErrorMessage(
+          `สร้างเอกสารครบทุกสัปดาห์เสร็จสิ้น (พบข้อผิดพลาด ${failedList.length} รายการ — กดปุ่ม "สร้างเอกสารประกอบการสอนทุกสัปดาห์" อีกครั้งเพื่อทำเฉพาะส่วนที่ค้างได้ทันที)`
+        );
+      } else if (!stopRequestedRef.current) {
+        setSavedNotice(
+          `สร้างเอกสารประกอบการสอนครบทุกสัปดาห์ (${weeksList.length} สัปดาห์) เรียบร้อยแล้ว`
+        );
+        setTimeout(() => setSavedNotice(null), 6000);
+      }
+    } finally {
+      setBusyMode('idle');
+      setActiveChapterNum(null);
+      setBatchProgressText('');
+      setBatchProgressPercent(0);
+      stopRequestedRef.current = false;
+    }
+  };
+
+  // Single chapter write / rewrite inside active subtopic
+  const handleGenerateChapter = async (chapterNumber: number) => {
+    if (!blueprint || !activeConfig) return;
+    setBusyMode('chapter');
+    setErrorMessage(null);
+    try {
+      await executeChapterFor(weekRecords, selectedWeekIndex, safeActiveSubtopicIdx, chapterNumber);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : `เกิดข้อผิดพลาดในการเขียนตอนที่ ${chapterNumber}`
+      );
+    } finally {
+      setBusyMode('idle');
+      setActiveChapterNum(null);
+    }
+  };
+
+  // Per-subtopic READ action
+  const handleReadSubtopic = (subIdx: number) => {
+    setActiveSubtopicIndex(subIdx);
+    setEditDraft(null);
+    setConfirmRegenSubtopicIdx(null);
+    setTimeout(() => {
+      previewAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
+
+  // Per-subtopic EDIT action (opens inline full-content editor for this subtopic)
+  const handleOpenEditSubtopic = (subIdx: number) => {
+    setActiveSubtopicIndex(subIdx);
+    setConfirmRegenSubtopicIdx(null);
+    const rec = subtopicRecords[subIdx];
+    const subTitle = subtopicsList[subIdx] || `หัวข้อย่อยที่ ${subIdx + 1}`;
+    if (rec?.blueprint) {
+      setEditDraft({
+        weekIndex: selectedWeekIndex,
+        subtopicIndex: subIdx,
+        title: rec.blueprint.title,
+        blueprintMarkdown: rec.blueprint.blueprintMarkdown,
+        sections: rec.sections
+          .slice()
+          .sort((a, b) => a.number - b.number)
+          .map((sec) => ({
+            number: sec.number,
+            title: sec.title,
+            markdown: sec.markdown,
+          })),
+      });
+    } else {
+      // Allow manual authoring even before AI generation
+      setEditDraft({
+        weekIndex: selectedWeekIndex,
+        subtopicIndex: subIdx,
+        title: `ตำราประกอบการสอน: ${subTitle}`,
+        blueprintMarkdown: `### โครงร่างตำราเรียนประจำหัวข้อย่อย: ${subTitle}\n\n- สัปดาห์: ${currentWeekRecord.weekLabel}\n- เป้าหมายความยาว: ≥ ${targetPages} หน้า A4`,
+        sections: [
+          {
+            number: 1,
+            title: `ตอนที่ 1: เนื้อหาหลักของ ${subTitle}`,
+            markdown: `## 1.1 นิยามและบริบท\n\nพิมพ์หรือวางเนื้อหาตำราเรียนที่นี่...`,
+          },
+        ],
+      });
+    }
+    setTimeout(() => {
+      editorAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
+
+  const handleSaveEditDraft = () => {
+    if (!editDraft) return;
+    const { weekIndex, subtopicIndex, title, blueprintMarkdown, sections: draftSections } = editDraft;
+    const existingWk = weekRecords[weekIndex] || currentWeekRecord;
+    const existingSub = existingWk.subtopicRecords[subtopicIndex];
+    const config = existingSub?.config || buildConfigForWeekSubtopic(weekRecords, weekIndex, subtopicIndex);
+
+    const updatedSections: TextbookSection[] = draftSections.map((dSec, idx) => {
+      const prevSec = existingSub?.sections.find((s) => s.number === dSec.number);
+      return {
+        number: dSec.number || idx + 1,
+        title: dSec.title.trim() || `ตอนที่ ${idx + 1}`,
+        markdown: dSec.markdown,
+        targetPages: prevSec?.targetPages ?? 4,
+        wordCount: countWordsClient(dSec.markdown),
+        illustrations: prevSec?.illustrations ?? [],
+      };
+    });
+
+    const updatedBlueprint: TextbookBlueprintData = existingSub?.blueprint
+      ? {
+          ...existingSub.blueprint,
+          title: title.trim() || existingSub.blueprint.title,
+          blueprintMarkdown,
+          chapters: existingSub.blueprint.chapters.map((ch) => {
+            const matchSec = updatedSections.find((s) => s.number === ch.chapterNumber);
+            return matchSec ? { ...ch, title: matchSec.title } : ch;
+          }),
+        }
+      : {
+          title: title.trim() || `ตำราประกอบการสอน: ${config.activeSubtopicTitle}`,
+          subtitle: `${config.courseLabel} · ${config.weekLabel} · หัวข้อย่อยที่ ${subtopicIndex + 1}`,
+          weekLabel: config.weekLabel,
+          subtopicIndex,
+          subtopicTitle: config.activeSubtopicTitle,
+          targetPages: Math.max(20, targetPages),
+          estimatedWords: Math.max(20, targetPages) * 400,
+          blueprintMarkdown,
+          chapters: updatedSections.map((s, idx) => ({
+            chapterNumber: s.number,
+            title: s.title,
+            targetPages: Math.max(4, Math.ceil(targetPages / Math.max(1, updatedSections.length))),
+            targetWords: Math.max(1500, s.wordCount || 1600),
+            subtopicsCovered: [config.activeSubtopicTitle],
+            isFinalSection: idx === updatedSections.length - 1,
+          })),
+          generatedAt: new Date().toISOString(),
+        };
+
+    const nextSubRec: SubtopicTextbookRecord = {
+      subtopicIndex,
+      subtopicTitle: config.activeSubtopicTitle,
+      config,
+      blueprint: updatedBlueprint,
+      sections: updatedSections,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const nextWeekRecords: Record<number, WeekTextbookRecord> = {
+      ...weekRecords,
+      [weekIndex]: {
+        ...existingWk,
+        subtopicRecords: {
+          ...existingWk.subtopicRecords,
+          [subtopicIndex]: nextSubRec,
+        },
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    setWeekRecords(nextWeekRecords);
+    syncToParent(nextWeekRecords, weekIndex, subtopicIndex);
+    setEditDraft(null);
+    setSavedNotice(`บันทึกการแก้ไข "${config.activeSubtopicTitle}" เรียบร้อยแล้ว`);
+    setTimeout(() => setSavedNotice(null), 3000);
+  };
+
+  const handleAddDraftSection = () => {
+    if (!editDraft) return;
+    const nextNum =
+      editDraft.sections.reduce((max, s) => Math.max(max, s.number), 0) + 1;
+    setEditDraft({
+      ...editDraft,
+      sections: [
+        ...editDraft.sections,
+        {
+          number: nextNum,
+          title: `ตอนที่ ${nextNum}: หัวข้อเพิ่มเติม`,
+          markdown: `## ${nextNum}.1 เนื้อหาเพิ่มเติม\n\n`,
+        },
+      ],
+    });
+  };
+
+  const handleRegenerateIllustration = async (
+    sectionNumber: number,
+    chapterTitle: string,
+    req: FigureRegenerateRequest
+  ) => {
+    if (!activeRecord) return;
+    const key = `${sectionNumber}:${req.figureId}`;
+    setRegeneratingFigureKey(key);
+    setErrorMessage(null);
+    try {
+      const startRes = await fetch('/api/generate/textbook/illustration', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...req,
+          courseLabel: activeRecord.config.courseLabel,
+          weekLabel: activeRecord.config.weekLabel,
+          subtopicTitle: activeRecord.subtopicTitle,
+          chapterTitle,
+        }),
+      });
+      const startPayload = await parseApiJson<{ jobId: string }>(
+        startRes,
+        `ไม่สามารถสร้างภาพที่ ${req.figureId} ใหม่ได้`
+      );
+      const updatedIll = await pollJob<TextbookIllustration>(startPayload.jobId);
+
+      const updatedSections = activeRecord.sections.map((sec) => {
+        if (sec.number !== sectionNumber) return sec;
+        const existing = sec.illustrations || [];
+        const hasExisting = existing.some((ill) => ill.figureId === updatedIll.figureId);
+        return {
+          ...sec,
+          illustrations: hasExisting
+            ? existing.map((ill) => (ill.figureId === updatedIll.figureId ? updatedIll : ill))
+            : [...existing, updatedIll],
+        };
+      });
+
+      const nextSubRecord: SubtopicTextbookRecord = {
+        ...activeRecord,
+        sections: updatedSections,
+        updatedAt: new Date().toISOString(),
+      };
+      const nextWeekRecords: Record<number, WeekTextbookRecord> = {
+        ...weekRecords,
+        [selectedWeekIndex]: {
+          ...currentWeekRecord,
+          subtopicRecords: {
+            ...currentWeekRecord.subtopicRecords,
+            [safeActiveSubtopicIdx]: nextSubRecord,
+          },
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      setWeekRecords(nextWeekRecords);
+      syncToParent(nextWeekRecords, selectedWeekIndex, safeActiveSubtopicIdx);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : `ไม่สามารถวาดภาพที่ ${req.figureId} ใหม่ได้`
+      );
+    } finally {
+      setRegeneratingFigureKey(null);
+    }
+  };
+
+  // Shared HTML builder for ALL generated weeks & subtopics (reused by Word .doc and Google Docs)
+  const buildAllWeeksWordHtmlPayload = async (): Promise<{
+    title: string;
+    safeFileName: string;
+    html: string;
+    weekCount: number;
+    subtopicCount: number;
+  } | null> => {
+    const allGeneratedWeeks = weeksList
+      .map((w) => {
+        const wRec = weekRecords[w.index];
+        const subs = Object.values(wRec?.subtopicRecords || {})
+          .filter((r) => r.blueprint || r.sections.length > 0)
+          .sort((a, b) => a.subtopicIndex - b.subtopicIndex);
+        return { weekMeta: w, weekRec: wRec, subRecords: subs };
+      })
+      .filter((item) => item.subRecords.length > 0);
+
+    if (allGeneratedWeeks.length === 0) return null;
+
+    const tocRows: string[] = [];
+    let totalIncludedSubtopics = 0;
+    allGeneratedWeeks.forEach(({ weekMeta, weekRec, subRecords }) => {
+      subRecords.forEach((rec) => {
+        totalIncludedSubtopics++;
+        const pages = estimateA4PagesFromRecord(rec);
+        const imgs = rec.sections.reduce((s, sec) => s + (sec.illustrations?.length || 0), 0);
+        tocRows.push(
+          `<tr>` +
+            `<td>${escapeHtml(weekRec?.weekLabel || weekMeta.week)}</td>` +
+            `<td>หัวข้อย่อยที่ ${rec.subtopicIndex + 1}: ${escapeHtml(rec.subtopicTitle)}</td>` +
+            `<td style="text-align:right;">${rec.sections.length} ตอน</td>` +
+            `<td style="text-align:right;">≈ ${pages} หน้า (${imgs} ภาพ)</td>` +
+            `</tr>`
+        );
+      });
+    });
+
+    const coverAndTocHtml =
+      `<section>` +
+      `<div class="doc-cover" style="text-align:center; padding-top:36pt; padding-bottom:24pt; border-bottom:2px solid #0f172a;">` +
+      `<div style="font-size:16pt; color:#475569; text-align:center;">เอกสารประกอบการสอนฉบับสมบูรณ์ครบทุกสัปดาห์ (มาตรฐาน มคอ. · A4 TH Sarabun New 16 pt)</div>` +
+      `<h1 style="font-size:20pt; font-weight:bold; text-align:center; margin-top:12pt;">${escapeHtml(courseDisplay)}</h1>` +
+      `<p class="no-indent" style="font-size:16pt; color:#334155; text-align:center;">รวม ${allGeneratedWeeks.length} สัปดาห์ · ${courseStats.generatedSubtopics} หัวข้อย่อย · ประมาณ ${courseStats.totalPages} หน้า A4 · ${courseStats.totalImages} ภาพประกอบวิชาการ</p>` +
+      `<p class="no-indent" style="font-size:14pt; color:#64748b; text-align:center;">เอกสารอ้างอิงหลัก: ${escapeHtml(tqfFileName)} และ ${escapeHtml(syllabusFileName)}</p>` +
+      `</div>` +
+      `<h2 style="margin-top:20pt;">สารบัญรวมเอกสารประกอบการสอนทั้งรายวิชา</h2>` +
+      `<table><thead><tr><th>สัปดาห์</th><th>หัวข้อย่อยประจำสัปดาห์</th><th>จำนวนตอน</th><th>ปริมาณเนื้อหา</th></tr></thead><tbody>${tocRows.join('')}</tbody></table>` +
+      `</section>`;
+
+    const bodySections: string[] = [coverAndTocHtml];
+
+    for (const { weekMeta, weekRec, subRecords } of allGeneratedWeeks) {
+      const wkLabel = weekRec?.weekLabel || weekMeta.week;
+      const wkTopic = weekRec?.mainTopic || weekMeta.mainTopic;
+      for (const rec of subRecords) {
+        if (!rec.blueprint) continue;
+        const bpHtml = await markdownWithIllustrationsToWordHtml(rec.blueprint.blueprintMarkdown, []);
+        const secHtmlParts: string[] = [];
+        for (const sec of [...rec.sections].sort((a, b) => a.number - b.number)) {
+          const secBody = await markdownWithIllustrationsToWordHtml(
+            sec.markdown,
+            sec.illustrations || []
+          );
+          secHtmlParts.push(
+            `<article class="a4-section-break"><h2>${escapeHtml(sec.title)}</h2>${secBody}</article>`
+          );
+        }
+
+        bodySections.push(
+          `<section class="a4-section-break">` +
+            `<header style="border-bottom:2px solid #0f172a; padding-bottom:10pt; margin-bottom:14pt;">` +
+            `<div style="font-size:14pt; color:#1e3a8a; font-weight:bold; text-align:left;">${escapeHtml(wkLabel)} · ${escapeHtml(wkTopic)}</div>` +
+            `<h1>${escapeHtml(rec.blueprint.title)}</h1>` +
+            `<p class="no-indent" style="font-size:15pt; color:#334155;">หัวข้อย่อยที่ ${rec.subtopicIndex + 1}: ${escapeHtml(rec.subtopicTitle)}</p>` +
+            `</header>` +
+            `<h2>ส่วนที่ 1: โครงร่างเอกสาร แผนผังจำนวนหน้า และแผนภาพประกอบ</h2>` +
+            bpHtml +
+            secHtmlParts.join('\n') +
+            `</section>`
+        );
+      }
+    }
+
+    const safeCourse = courseDisplay.replace(/[^\wก-๙-]+/g, '_').slice(0, 48) || 'course';
+    const docTitle = `เอกสารคำสอนทั้งหมดทุกสัปดาห์ - ${courseDisplay}`;
+    const docHtml = wrapWordDocumentHtml(docTitle, bodySections.join('\n'));
+    return {
+      title: docTitle,
+      safeFileName: `เอกสารคำสอนทั้งหมดทุกสัปดาห์_${safeCourse}_A4.doc`,
+      html: docHtml,
+      weekCount: allGeneratedWeeks.length,
+      subtopicCount: totalIncludedSubtopics,
+    };
+  };
+
+  // Shared HTML builder for the ACTIVE subtopic (reused by Word .doc and Google Docs)
+  // Always builds clean semantic Word HTML compliant with Thai Typography & Word A4 rules
+  const buildActiveSubtopicWordHtmlPayload = async (): Promise<{
+    title: string;
+    safeFileName: string;
+    html: string;
+  } | null> => {
+    if (!blueprint) return null;
+
+    const bpHtml = await markdownWithIllustrationsToWordHtml(blueprint.blueprintMarkdown, []);
+    const secHtmlParts: string[] = [];
+    for (const sec of [...sections].sort((a, b) => a.number - b.number)) {
+      const secBody = await markdownWithIllustrationsToWordHtml(
+        sec.markdown,
+        sec.illustrations || []
+      );
+      secHtmlParts.push(
+        `<article class="a4-section-break"><h2>${escapeHtml(sec.title)}</h2>${secBody}</article>`
+      );
+    }
+
+    const bodyHtml =
+      `<header style="border-bottom:2px solid #0f172a; padding-bottom:10pt; margin-bottom:14pt;">` +
+      `<div style="font-size:14pt; color:#1e3a8a; font-weight:bold; text-align:left;">${escapeHtml(blueprint.weekLabel)} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1}</div>` +
+      `<h1>${escapeHtml(blueprint.title)}</h1>` +
+      `<p class="no-indent" style="font-size:15pt; color:#334155;">${escapeHtml(blueprint.subtitle)}</p>` +
+      `</header>` +
+      `<h2>ส่วนที่ 1: โครงร่างเอกสาร แผนผังจำนวนหน้า และแผนภาพประกอบ</h2>` +
+      bpHtml +
+      secHtmlParts.join('\n');
+
+    const weekLabelStr = activeConfig?.weekLabel || currentWeekRecord.weekLabel || `สัปดาห์ที่ ${selectedWeekIndex + 1}`;
+    const safeWeek = weekLabelStr.replace(/[^\wก-๙-]+/g, '_');
+    const docTitle = `${weekLabelStr} หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1} - ${blueprint.title}`;
+    const docHtml = wrapWordDocumentHtml(docTitle, bodyHtml);
+    return {
+      title: docTitle,
+      safeFileName: `ตำราคำสอน_${safeWeek}_หัวข้อย่อยที่_${safeActiveSubtopicIdx + 1}_A4.doc`,
+      html: docHtml,
+    };
+  };
+
+  // DOWNLOAD 1: ALL WEEKS & ALL SUBTOPICS COMBINED (.doc A4 with embedded PNG illustrations & TOC)
+  const handleDownloadAllDocumentsWordA4 = async () => {
+    if (courseStats.generatedSubtopics === 0) return;
+
+    setBusyMode('exporting');
+    setStageMessage('กำลังรวบรวมเอกสารทุกสัปดาห์และแปลงภาพประกอบทั้งหมดเป็นไฟล์ Word (.doc A4)...');
+    try {
+      const payload = await buildAllWeeksWordHtmlPayload();
+      if (!payload) return;
+      downloadTextFile(
+        '\uFEFF' + payload.html,
+        payload.safeFileName,
+        'application/msword;charset=utf-8'
+      );
+    } finally {
+      setBusyMode('idle');
+    }
+  };
+
+  // DOWNLOAD 2: ALL WEEKS COMBINED (.md)
+  const handleDownloadAllDocumentsMarkdown = () => {
+    const md = buildAllWeeksMarkdown(weekRecords);
+    if (!md) return;
+    const safeCourse = courseDisplay.replace(/[^\wก-๙-]+/g, '_').slice(0, 48) || 'course';
+    downloadTextFile(md, `เอกสารคำสอนทั้งหมดทุกสัปดาห์_${safeCourse}.md`, 'text/markdown;charset=utf-8');
+  };
+
+  // DOWNLOAD 3: Active Subtopic Only (.doc A4 with rasterized PNG illustrations)
+  const handleDownloadActiveWordA4 = async () => {
+    if (!blueprint) return;
+    setBusyMode('exporting');
+    setStageMessage('กำลังแปลงภาพประกอบเป็นความละเอียดสูงสำหรับไฟล์ Word (.doc A4)...');
+    try {
+      const payload = await buildActiveSubtopicWordHtmlPayload();
+      if (!payload) return;
+      downloadTextFile(
+        '\uFEFF' + payload.html,
+        payload.safeFileName,
+        'application/msword;charset=utf-8'
+      );
+    } finally {
+      setBusyMode('idle');
+    }
+  };
+
+  // DOWNLOAD 4: Active Subtopic (.md)
+  const handleDownloadActiveMarkdown = () => {
+    if (!blueprint || !activeConfig) return;
+    const md = buildSubtopicMarkdown(blueprint, activeConfig, sections);
+    const safeWeek = (activeConfig.weekLabel || `week_${selectedWeekIndex + 1}`).replace(
+      /[^\wก-๙-]+/g,
+      '_'
+    );
+    downloadTextFile(
+      md,
+      `ตำราคำสอน_${safeWeek}_หัวข้อย่อยที่_${safeActiveSubtopicIdx + 1}.md`,
+      'text/markdown;charset=utf-8'
+    );
+  };
+
+  const handleCopyActive = async () => {
+    if (!blueprint || !activeConfig) return;
+    await navigator.clipboard.writeText(buildSubtopicMarkdown(blueprint, activeConfig, sections));
+    setCopiedAll(true);
+    setTimeout(() => setCopiedAll(false), 1800);
+  };
+
+  // GOOGLE DRIVE -> GOOGLE DOCS EXPORT HANDLERS
+  const resolvedDriveFolderId = useMemo(
+    () => extractDriveFolderId(driveFolderInput),
+    [driveFolderInput]
+  );
+
+  const handleSignInGoogle = async (forceConsent = false): Promise<string | null> => {
+    setErrorMessage(null);
+    setIsSigningInGoogle(true);
+    try {
+      const { profile, accessToken } = await signInWithGoogleDrive(forceConsent);
+      setGoogleUser(profile);
+      setHasGoogleToken(true);
+      return accessToken;
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'ไม่สามารถลงชื่อเข้าใช้ Google Drive ได้'
+      );
+      return null;
+    } finally {
+      setIsSigningInGoogle(false);
+    }
+  };
+
+  const handleSignOutGoogle = async () => {
+    setErrorMessage(null);
+    try {
+      await signOutGoogleDrive();
+      setGoogleUser(null);
+      setHasGoogleToken(false);
+      setPendingDriveUpload(null);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'ไม่สามารถออกจากระบบ Google ได้');
+    }
+  };
+
+  const handleRequestSendToGoogleDocs = async (mode: 'all' | 'active') => {
+    setErrorMessage(null);
+    if (mode === 'all' && courseStats.generatedSubtopics === 0) {
+      setErrorMessage('ยังไม่มีเนื้อหาตำราที่สร้างไว้ กรุณาสร้างเอกสารอย่างน้อย 1 หัวข้อย่อยก่อนส่งไป Google Docs');
+      return;
+    }
+    if (mode === 'active' && !blueprint) {
+      setErrorMessage('หัวข้อย่อยนี้ยังไม่มีเนื้อหา กรุณาสร้างเนื้อหาก่อนส่งไป Google Docs');
+      return;
+    }
+
+    // Ensure valid in-memory OAuth access token before opening confirmation dialog
+    let token = getCachedGoogleAccessToken();
+    if (!token) {
+      token = await handleSignInGoogle(false);
+      if (!token) return;
+    }
+
+    const folderId = resolvedDriveFolderId || DEFAULT_DRIVE_FOLDER_ID;
+    const defaultTitle =
+      mode === 'all'
+        ? `เอกสารคำสอนทั้งหมดทุกสัปดาห์ - ${courseDisplay}`
+        : `${activeConfig?.weekLabel || currentWeekRecord.weekLabel} หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1} - ${blueprint?.title || activeSubtopicTitle}`;
+
+    const summaryText =
+      mode === 'all'
+        ? `เอกสารคำสอนรวม ${courseStats.startedWeeks} สัปดาห์ · ${courseStats.generatedSubtopics} หัวข้อย่อย (ประมาณ ${courseStats.totalPages} หน้า A4 · ${courseStats.totalImages} ภาพประกอบ)`
+        : `${currentWeekRecord.weekLabel} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1}: ${activeSubtopicTitle} (${sections.length} ตอน · ${totalIllustrationsActive} ภาพประกอบ)`;
+
+    setPendingDriveUpload({
+      mode,
+      title: defaultTitle,
+      folderId,
+      saveToMyDriveRoot: false,
+      summaryText,
+    });
+  };
+
+  const handleConfirmSendToGoogleDocs = async () => {
+    if (!pendingDriveUpload) return;
+
+    const uploadRequest = { ...pendingDriveUpload };
+    let accessToken = getCachedGoogleAccessToken();
+    if (!accessToken) {
+      accessToken = await handleSignInGoogle(true);
+      if (!accessToken) return;
+    }
+
+    setPendingDriveUpload(null);
+    setErrorMessage(null);
+    setSavedNotice(null);
+    setBusyMode('uploading-gdrive');
+    setStageMessage(
+      uploadRequest.mode === 'all'
+        ? 'กำลังรวบรวมเอกสารทุกสัปดาห์ แปลงภาพประกอบ และสร้างไฟล์ Google Docs บน Google Drive...'
+        : 'กำลังแปลงเนื้อหาและภาพประกอบของหัวข้อย่อยนี้ และสร้างไฟล์ Google Docs บน Google Drive...'
+    );
+
+    try {
+      const payload =
+        uploadRequest.mode === 'all'
+          ? await buildAllWeeksWordHtmlPayload()
+          : await buildActiveSubtopicWordHtmlPayload();
+
+      if (!payload) {
+        throw new Error('ไม่พบเนื้อหาเอกสารสำหรับส่งไปยัง Google Drive');
+      }
+
+      const targetFolderId = uploadRequest.saveToMyDriveRoot
+        ? null
+        : uploadRequest.folderId || DEFAULT_DRIVE_FOLDER_ID;
+
+      const createdDoc = await uploadHtmlAsGoogleDoc({
+        accessToken,
+        title: uploadRequest.title.trim() || payload.title,
+        htmlContent: payload.html,
+        folderId: targetFolderId,
+      });
+
+      const entry: UploadedGoogleDocEntry = {
+        ...createdDoc,
+        mode: uploadRequest.mode,
+      };
+
+      const nextDocs = [entry, ...uploadedGoogleDocs];
+      setUploadedGoogleDocs(nextDocs);
+      syncToParent(
+        { ...weekRecords, [selectedWeekIndex]: currentWeekRecord },
+        selectedWeekIndex,
+        safeActiveSubtopicIdx,
+        obeAnalysis,
+        nextDocs
+      );
+      setSavedNotice(
+        `ส่งเอกสาร "${entry.name}" ไปยัง Google Drive เป็น Google Docs เรียบร้อยแล้ว — สามารถเปิดหรือคัดลอกลิงก์ URL ด้านบนได้ทันที`
+      );
+      setTimeout(() => {
+        gdocsResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 120);
+    } catch (err) {
+      if (err instanceof GoogleDriveUploadError && err.code === 'UNAUTHENTICATED') {
+        clearCachedGoogleAccessToken();
+        setHasGoogleToken(false);
+      }
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'เกิดข้อผิดพลาดระหว่างส่งเอกสารไปยัง Google Drive (Google Docs)'
+      );
+    } finally {
+      setBusyMode('idle');
+    }
+  };
+
+  const handleCopyGoogleDocLink = async (doc: UploadedGoogleDocEntry) => {
+    try {
+      await navigator.clipboard.writeText(doc.webViewLink);
+      setCopiedDocLinkId(doc.id);
+      setTimeout(() => {
+        setCopiedDocLinkId((current) => (current === doc.id ? null : current));
+      }, 2000);
+    } catch {
+      setErrorMessage('ไม่สามารถคัดลอกลิงก์ได้อัตโนมัติ กรุณาคัดลอก URL จากช่องแสดงลิงก์โดยตรง');
+    }
+  };
+
+  const handleDeleteGoogleDocLinkOnly = (doc: UploadedGoogleDocEntry) => {
+    const nextDocs = uploadedGoogleDocs.filter((item) => item.id !== doc.id);
+    setUploadedGoogleDocs(nextDocs);
+    syncToParent(
+      { ...weekRecords, [selectedWeekIndex]: currentWeekRecord },
+      selectedWeekIndex,
+      safeActiveSubtopicIdx,
+      obeAnalysis,
+      nextDocs
+    );
+    setPendingDriveDelete(null);
+    setErrorMessage(null);
+    setSavedNotice(
+      `ลบลิงก์เอกสาร "${doc.name}" ออกจากรายการหน้าจอแล้ว (ไฟล์ต้นฉบับบน Google Drive ยังคงอยู่)`
+    );
+    setTimeout(() => setSavedNotice(null), 5000);
+  };
+
+  const handleConfirmDeleteGoogleDocAndFile = async (doc: UploadedGoogleDocEntry) => {
+    setErrorMessage(null);
+    let token = getCachedGoogleAccessToken();
+    if (!token) {
+      token = await handleSignInGoogle(false);
+    }
+    if (!token) {
+      return;
+    }
+
+    setDeletingDocId(doc.id);
+    setBusyMode('deleting-gdrive');
+    setBatchProgressText('');
+    setStageMessage(`กำลังลบไฟล์ "${doc.name}" บน Google Drive และลบลิงก์ออกจากรายการ...`);
+
+    try {
+      const result = await deleteGoogleDriveFile({
+        accessToken: token,
+        fileId: doc.id,
+      });
+
+      const nextDocs = uploadedGoogleDocs.filter((item) => item.id !== doc.id);
+      setUploadedGoogleDocs(nextDocs);
+      syncToParent(
+        { ...weekRecords, [selectedWeekIndex]: currentWeekRecord },
+        selectedWeekIndex,
+        safeActiveSubtopicIdx,
+        obeAnalysis,
+        nextDocs
+      );
+      setPendingDriveDelete(null);
+
+      if (result.outcome === 'deleted') {
+        setSavedNotice(`ลบไฟล์ "${doc.name}" บน Google Drive และลบลิงก์ออกจากรายการเรียบร้อยแล้ว`);
+      } else if (result.outcome === 'trashed') {
+        setSavedNotice(
+          `ย้ายไฟล์ "${doc.name}" ไปยังถังขยะบน Google Drive และลบลิงก์ออกจากรายการเรียบร้อยแล้ว`
+        );
+      } else {
+        setSavedNotice(
+          `ไม่พบไฟล์ "${doc.name}" บน Google Drive แล้ว (อาจถูกลบไปก่อนหน้า) จึงลบลิงก์ออกจากรายการเรียบร้อยแล้ว`
+        );
+      }
+      setTimeout(() => setSavedNotice(null), 6000);
+    } catch (err) {
+      if (err instanceof GoogleDriveUploadError && err.code === 'UNAUTHENTICATED') {
+        clearCachedGoogleAccessToken();
+        setHasGoogleToken(false);
+      }
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'ไม่สามารถลบไฟล์บน Google Drive ได้ กรุณาตรวจสอบสิทธิ์หรือเลือก "ลบเฉพาะลิงก์ในหน้าจอ"'
+      );
+    } finally {
+      setDeletingDocId(null);
+      setBusyMode('idle');
+    }
+  };
+
+  // SAVE & UPLOAD STEP 4 PROJECT (.json — complete self-contained bundle, strictly no OAuth tokens stored)
+  const handleSaveStep4Project = () => {
+    setErrorMessage(null);
+    const savedAt = new Date().toISOString();
+    const mergedWeekRecords: Record<number, WeekTextbookRecord> = {
+      ...weekRecords,
+      [selectedWeekIndex]: currentWeekRecord,
+    };
+
+    const payload: Step4SavedProjectFile = {
+      formatVersion: 'tqf-step4-project-v1',
+      savedAt,
+      courseLabel: courseDisplay,
+      tqfFileName,
+      syllabusFileName,
+      tqfData: tqf,
+      syllabusData: syllabus,
+      selectedWeekIndex,
+      activeSubtopicIndex: safeActiveSubtopicIdx,
+      preferences: {
+        communicationLanguage,
+        learnerAudience,
+        targetPages,
+        additionalNotes,
+        integrateTqfMismatch,
+        driveFolderInput,
+      },
+      weekRecords: mergedWeekRecords,
+      uploadedGoogleDocs: uploadedGoogleDocs.map((doc) => ({
+        id: doc.id,
+        name: doc.name,
+        webViewLink: doc.webViewLink,
+        folderId: doc.folderId,
+        uploadedAt: doc.uploadedAt,
+        mode: doc.mode,
+      })),
+      obeAnalysis: obeAnalysis ?? null,
+    };
+
+    const safeCourse = (courseDisplay || 'textbook')
+      .replace(/[^\w\u0E00-\u0E7F-]+/g, '_')
+      .slice(0, 48);
+    const now = new Date();
+    const dateStamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+      now.getDate()
+    ).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(
+      now.getMinutes()
+    ).padStart(2, '0')}`;
+    const fileName = `งานขั้นตอนที่4_${safeCourse}_${dateStamp}.json`;
+
+    downloadTextFile(
+      JSON.stringify(payload, null, 2),
+      fileName,
+      'application/json;charset=utf-8'
+    );
+
+    syncToParent(
+      mergedWeekRecords,
+      selectedWeekIndex,
+      safeActiveSubtopicIdx,
+      obeAnalysis,
+      uploadedGoogleDocs
+    );
+
+    setLastSavedProjectInfo({ fileName, savedAt });
+    setSavedNotice(
+      `บันทึกไฟล์งานขั้นตอนที่ 5 เรียบร้อยแล้ว (${fileName}) รวมข้อมูล มคอ./ซิลลาบัส, ${courseStats.generatedSubtopics} หัวข้อย่อย และ ${uploadedGoogleDocs.length} ลิงก์ Google Docs — สามารถอัปโหลดกลับมาทำงานต่อในขั้นตอนที่ 5 ได้ทันที`
+    );
+    setTimeout(() => setSavedNotice(null), 6000);
+  };
+
+  const applyImportedProject = (parsed: ParsedUploadedProject, fileName: string) => {
+    setPendingProjectImport(null);
+
+    // When the uploaded JSON includes TQF & Syllabus course data, restore full project at App level
+    // so Step 4 remounts cleanly with the exact course data and is ready to generate documents immediately.
+    if (onRestoreFullProject && parsed.hasEmbeddedCourseDocs) {
+      onRestoreFullProject(parsed, fileName);
+      return;
+    }
+
+    const project = parsed.step4Project;
+    const normalizedRecords: Record<number, WeekTextbookRecord> = {};
+
+    // Start with baseline records for current syllabus weeks so untouched weeks stay structured
+    weeksList.forEach((w) => {
+      normalizedRecords[w.index] = {
+        weekIndex: w.index,
+        weekLabel: w.week,
+        mainTopic: w.mainTopic,
+        subtopics: [...w.subtopics],
+        closAndIndicators: defaultClosForWeek(w.index),
+        subtopicRecords: {},
+        updatedAt: project.savedAt || new Date().toISOString(),
+      };
+    });
+
+    // Overlay all saved week records from the uploaded JSON project
+    Object.entries(project.weekRecords || {}).forEach(([rawKey, rec]) => {
+      const idx = Number(rawKey);
+      if (!Number.isFinite(idx) || !rec || typeof rec !== 'object') return;
+      normalizedRecords[idx] = {
+        ...rec,
+        weekIndex: idx,
+        subtopics: Array.isArray(rec.subtopics) ? rec.subtopics : [],
+        subtopicRecords: rec.subtopicRecords || {},
+        updatedAt: rec.updatedAt || project.savedAt || new Date().toISOString(),
+      };
+    });
+
+    const availableWeekIndices = Object.keys(normalizedRecords)
+      .map(Number)
+      .filter((n) => Number.isFinite(n))
+      .sort((a, b) => a - b);
+
+    const requestedWeekIdx = Number.isFinite(project.selectedWeekIndex)
+      ? project.selectedWeekIndex
+      : 0;
+    const nextWeekIdx =
+      normalizedRecords[requestedWeekIdx] !== undefined
+        ? requestedWeekIdx
+        : availableWeekIndices[0] ?? 0;
+
+    const targetWeekSubs = normalizedRecords[nextWeekIdx]?.subtopics || [];
+    const requestedSubIdx = Number.isFinite(project.activeSubtopicIndex)
+      ? project.activeSubtopicIndex
+      : 0;
+    const nextSubIdx = Math.max(
+      0,
+      Math.min(requestedSubIdx, Math.max(0, targetWeekSubs.length - 1))
+    );
+
+    setCommunicationLanguage(project.preferences.communicationLanguage);
+    setLearnerAudience(project.preferences.learnerAudience);
+    setTargetPages(Math.max(20, project.preferences.targetPages));
+    setAdditionalNotes(project.preferences.additionalNotes);
+    setIntegrateTqfMismatch(project.preferences.integrateTqfMismatch);
+    setDriveFolderInput(project.preferences.driveFolderInput || DEFAULT_DRIVE_FOLDER_URL);
+
+    const restoredDocs = project.uploadedGoogleDocs;
+    const restoredObe = project.obeAnalysis ?? null;
+
+    setWeekRecords(normalizedRecords);
+    setSelectedWeekIndex(nextWeekIdx);
+    setActiveSubtopicIndex(nextSubIdx);
+    setUploadedGoogleDocs(restoredDocs);
+    if (restoredObe) {
+      setObeAnalysis(restoredObe);
+    }
+    setEditDraft(null);
+    setConfirmRegenSubtopicIdx(null);
+    setErrorMessage(null);
+    syncToParent(
+      normalizedRecords,
+      nextWeekIdx,
+      nextSubIdx,
+      restoredObe ?? obeAnalysis,
+      restoredDocs
+    );
+
+    const loadedAt = new Date().toISOString();
+    setLastUploadedProjectInfo({ fileName, loadedAt });
+    setSavedNotice(
+      `อัปโหลดและกู้คืนงานขั้นตอนที่ 5 จากไฟล์ "${fileName}" เรียบร้อยแล้ว (ลิงก์ Google Docs ${restoredDocs.length} รายการ)`
+    );
+    setTimeout(() => setSavedNotice(null), 6000);
+  };
+
+  const handleUploadStep4ProjectFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    setErrorMessage(null);
+    try {
+      const rawText = await file.text();
+      const parsed = parseUploadedProjectJson(rawText, file.name, {
+        existingTqf: tqf,
+        existingSyllabus: syllabus,
+        existingTqfFileName: tqfFileName,
+        existingSyllabusFileName: syllabusFileName,
+      });
+
+      // Ask confirmation only if the user already has generated work or saved Google Docs links on screen
+      if (courseStats.generatedSubtopics > 0 || uploadedGoogleDocs.length > 0) {
+        setPendingProjectImport({
+          fileName: file.name,
+          parsed,
+          data: parsed.step4Project,
+          weekCount: parsed.weekCount,
+          generatedSubtopicCount: parsed.generatedSubtopicCount,
+          googleDocLinkCount: parsed.googleDocLinkCount,
+        });
+      } else {
+        applyImportedProject(parsed, file.name);
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'ไม่สามารถอ่านไฟล์งาน .json ได้ ไฟล์อาจเสียหายหรือไม่ใช่รูปแบบ JSON ที่บันทึกจากระบบ'
+      );
+    }
+  };
+
+  const nextPendingChapter = useMemo(() => {
+    if (!blueprint) return null;
+    return (
+      blueprint.chapters
+        .slice()
+        .sort((a, b) => a.chapterNumber - b.chapterNumber)
+        .find((ch) => !sections.some((s) => s.number === ch.chapterNumber)) || null
+    );
+  }, [blueprint, sections]);
+
+  const completedChapterCount = sections.length;
+  const totalChapterCount = blueprint?.chapters.length ?? 0;
+  const isAllChaptersDone = Boolean(
+    blueprint && totalChapterCount > 0 && completedChapterCount >= totalChapterCount
+  );
+
+  const isBusy = busyMode !== 'idle';
+  const estimatedPagesDisplay = Math.max(
+    measuredDomPages,
+    estimateA4PagesFromRecord(activeRecord)
+  );
+
+  const isEditingCurrentSubtopic = Boolean(
+    editDraft &&
+      editDraft.weekIndex === selectedWeekIndex &&
+      editDraft.subtopicIndex === safeActiveSubtopicIdx
+  );
+
+  return (
+    <div className="space-y-8">
+      {/* SECTION 1: ALL-WEEKS MASTER CONTROL & DOWNLOAD ALL BAR */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 md:p-8 space-y-6 no-print">
+        <div className="flex flex-col xl:flex-row xl:items-start justify-between gap-5">
+          <div className="max-w-3xl">
+            <div className="text-xs font-medium text-blue-800 tabular-nums">
+              ขั้นตอนที่ 5 · สร้างเอกสารประกอบการสอนประจำสัปดาห์แบบ OBE ({courseStats.totalWeeks} สัปดาห์ · {courseStats.totalSubtopics} หัวข้อย่อย · สอน ≥ 90 นาที · ≥ {targetPages} หน้า A4 / เอกสาร)
+            </div>
+            <h2 className="mt-1 text-xl font-semibold text-slate-900">
+              วิเคราะห์ CLO / LO / SLO รายข้อ วางโครงร่าง Constructive Alignment และสร้างเอกสารประกอบการสอนฉบับสมบูรณ์
+            </h2>
+            <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
+              ออกแบบตามหลัก <strong>Outcome-Based Education (OBE)</strong> ครบ 3 ขั้นตอน: (1) ตารางวิเคราะห์ 5 คอลัมน์ CLO / LO / SLO ตาม Bloom&apos;s Taxonomy และวิธีการวัดประเมินผลรายข้อ (2) โครงร่าง Alignment Matrix + แผนการสอน 90 นาที และ (3) เอกสารฉบับเต็ม 3 ส่วนที่กำกับรหัส CLO/LO/SLO ทุกบท กิจกรรม Rubric 10 คะแนน และข้อสอบ Mini-Quiz พร้อมบรรณานุกรม APA 7th ≥ 10 แหล่ง
+            </p>
+          </div>
+
+          {/* Master All-Weeks Actions */}
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              disabled={isBusy || weeksList.length === 0}
+              onClick={() => void handleGenerateAllWeeks()}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white bg-teal-600 rounded-lg hover:bg-teal-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {busyMode === 'all-weeks-batch' ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>กำลังสร้างครบทุกสัปดาห์...</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-4 h-4" />
+                  <span>สร้างเอกสารประกอบการสอนทุกสัปดาห์ ({weeksList.length} สัปดาห์)</span>
+                </>
+              )}
+            </button>
+
+            {busyMode === 'all-weeks-batch' && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopRequestedRef.current = true;
+                  setStageMessage('กำลังหยุดชั่วคราวหลังจบตอนปัจจุบัน (ข้อมูลที่สร้างแล้วจะถูกเก็บไว้ครบ)...');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs sm:text-sm font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Square className="w-3.5 h-3.5" />
+                <span>หยุดชั่วคราว</span>
+              </button>
+            )}
+
+            {onApproveAllGeneratedWeeks && courseStats.startedWeeks > 0 && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={onApproveAllGeneratedWeeks}
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+                title="อนุมัติขั้นตอนที่ 5 ให้ทุกสัปดาห์ที่มีเอกสารแล้ว เพื่อปลดล็อกขั้นตอนที่ 6 ทันที"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                <span>
+                  อนุมัติครบทุกสัปดาห์ที่สร้างแล้ว ({approvedWeeksCount}/{courseStats.startedWeeks})
+                </span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={isBusy || courseStats.generatedSubtopics === 0}
+              onClick={() => void handleDownloadAllDocumentsWordA4()}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              <span>
+                ดาวน์โหลดเอกสารทั้งหมด (.doc A4)
+                {courseStats.generatedSubtopics > 0
+                  ? ` · ${courseStats.generatedSubtopics}/${courseStats.totalSubtopics}`
+                  : ''}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isBusy || isSigningInGoogle || courseStats.generatedSubtopics === 0}
+              onClick={() => void handleRequestSendToGoogleDocs('all')}
+              title="ส่งเอกสารคำสอนทั้งหมดไปยังโฟลเดอร์ Google Drive เป็นไฟล์ Google Docs พร้อมส่งลิงก์ URL กลับ"
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-medium text-blue-800 bg-white border border-blue-300 rounded-lg hover:bg-blue-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {busyMode === 'uploading-gdrive' ? (
+                <Loader2 className="w-4 h-4 animate-spin text-blue-700" />
+              ) : (
+                <CloudUpload className="w-4 h-4 text-blue-700" />
+              )}
+              <span>ส่งทั้งหมดไป Google Docs</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isBusy || courseStats.generatedSubtopics === 0}
+              onClick={handleDownloadAllDocumentsMarkdown}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>ทั้งหมด (.md)</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Course-wide KPI Strip */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-4 border-t border-slate-200">
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="text-xs text-slate-500">ความคืบหน้ารายสัปดาห์</div>
+            <div className="mt-1 text-lg font-semibold text-slate-900 tabular-nums">
+              {courseStats.completedWeeks} / {courseStats.totalWeeks} สัปดาห์
+            </div>
+            <div className="text-[11px] text-slate-500 tabular-nums">
+              เริ่มสร้างแล้ว {courseStats.startedWeeks} สัปดาห์
+            </div>
+          </div>
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="text-xs text-slate-500">ความคืบหน้ารายหัวข้อย่อย</div>
+            <div className="mt-1 text-lg font-semibold text-slate-900 tabular-nums">
+              {courseStats.completedSubtopics} / {courseStats.totalSubtopics} หัวข้อย่อย
+            </div>
+            <div className="text-[11px] text-slate-500 tabular-nums">
+              มีเนื้อหาแล้ว {courseStats.generatedSubtopics} หัวข้อย่อย
+            </div>
+          </div>
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="text-xs text-slate-500">ปริมาณเอกสารรวมทุกสัปดาห์</div>
+            <div className="mt-1 text-lg font-semibold text-slate-900 tabular-nums">
+              ≈ {courseStats.totalPages.toLocaleString()} หน้า A4
+            </div>
+            <div className="text-[11px] text-slate-500 tabular-nums">
+              {courseStats.totalWords.toLocaleString()} คำ
+            </div>
+          </div>
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="text-xs text-slate-500">ภาพประกอบวิชาการรวม</div>
+            <div className="mt-1 text-lg font-semibold text-slate-900 tabular-nums">
+              {courseStats.totalImages.toLocaleString()} ภาพ
+            </div>
+            <div className="text-[11px] text-slate-500">ฝังลง Word (.doc) และ PDF อัตโนมัติ</div>
+          </div>
+        </div>
+
+        {/* All-Weeks Selector Grid */}
+        {weeksList.length > 0 && (
+          <div className="space-y-2.5 pt-4 border-t border-slate-200">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-slate-700">
+                เลือกสัปดาห์เพื่อจัดการหัวข้อย่อย (ข้อมูลทุกสัปดาห์จะถูกบันทึกเก็บไว้ครบทั้งหมด)
+              </h3>
+              <span className="text-xs text-slate-500 tabular-nums">ทั้งหมด {weeksList.length} สัปดาห์</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5 max-h-64 overflow-y-auto pr-1">
+              {weeksList.map((w) => {
+                const wRec = weekRecords[w.index];
+                const subs = wRec?.subtopics || w.subtopics;
+                let doneSubs = 0;
+                let anySubs = 0;
+                let wPages = 0;
+                subs.forEach((_, idx) => {
+                  const sr = wRec?.subtopicRecords?.[idx];
+                  if (sr && (sr.blueprint || sr.sections.length > 0)) {
+                    anySubs++;
+                    wPages += estimateA4PagesFromRecord(sr);
+                  }
+                  if (isSubtopicComplete(sr)) doneSubs++;
+                });
+                const isSelected = w.index === selectedWeekIndex;
+                const isWeekComplete = subs.length > 0 && doneSubs >= subs.length;
+
+                return (
+                  <button
+                    key={w.index}
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => handleSelectWeek(w.index)}
+                    className={`text-left p-3 rounded-lg border transition-colors cursor-pointer disabled:opacity-70 ${
+                      isSelected
+                        ? 'bg-blue-50/70 border-blue-700 ring-1 ring-blue-700/15'
+                        : 'bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-50/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`text-xs font-semibold tabular-nums ${
+                          isSelected ? 'text-blue-800' : 'text-slate-700'
+                        }`}
+                      >
+                        {w.week}
+                      </span>
+                      <span
+                        className={`text-[11px] font-medium tabular-nums ${
+                          isWeekComplete
+                            ? 'text-emerald-700'
+                            : anySubs > 0
+                              ? 'text-blue-700'
+                              : 'text-slate-400'
+                        }`}
+                      >
+                        {isWeekComplete
+                          ? `ครบ ${doneSubs}/${subs.length}`
+                          : anySubs > 0
+                            ? `${doneSubs}/${subs.length} (≈${wPages} น.)`
+                            : `0/${subs.length} หัวข้อ`}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-xs text-slate-800 font-medium line-clamp-2 leading-snug">
+                      {wRec?.mainTopic || w.mainTopic || 'ไม่ระบุหัวข้อหลัก'}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Shared Course Preferences Row */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-4 border-t border-slate-200">
+          <div className="lg:col-span-3">
+            <label htmlFor="tb-target-pages" className="block text-xs font-semibold text-slate-700 mb-1.5">
+              จำนวนหน้าต่อ 1 หัวข้อย่อย (≥ 20 หน้า A4)
+            </label>
+            <input
+              id="tb-target-pages"
+              type="number"
+              min={20}
+              max={60}
+              step={2}
+              value={targetPages}
+              onChange={(e) => setTargetPages(Math.max(20, Number(e.target.value) || 20))}
+              className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
+            />
+          </div>
+
+          <div className="lg:col-span-3">
+            <label htmlFor="tb-language" className="block text-xs font-semibold text-slate-700 mb-1.5">
+              ภาษาที่ใช้สื่อสารในตำราเรียน
+            </label>
+            <select
+              id="tb-language"
+              value={communicationLanguage}
+              onChange={(e) => setCommunicationLanguage(e.target.value)}
+              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
+            >
+              {LANGUAGE_OPTIONS.map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="lg:col-span-3">
+            <label htmlFor="tb-audience" className="block text-xs font-semibold text-slate-700 mb-1.5">
+              กลุ่มผู้เรียน (Gen X / Gen Y / Gen Z)
+            </label>
+            <select
+              id="tb-audience"
+              value={learnerAudience}
+              onChange={(e) => setLearnerAudience(e.target.value)}
+              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
+            >
+              {AUDIENCE_OPTIONS.map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="lg:col-span-3">
+            <label htmlFor="tb-notes" className="block text-xs font-semibold text-slate-700 mb-1.5">
+              จุดเน้นเพิ่มเติมสำหรับผู้สอน
+            </label>
+            <input
+              id="tb-notes"
+              type="text"
+              value={additionalNotes}
+              onChange={(e) => setAdditionalNotes(e.target.value)}
+              placeholder="เช่น เน้นกรณีศึกษาไทย, กฎหมาย PDPA..."
+              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
+            />
+          </div>
+        </div>
+
+        {/* Save & Upload Step 4 Project (.json) Panel */}
+        <div className="pt-5 border-t border-slate-200 space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                <Save className="w-4 h-4 text-slate-800 shrink-0" />
+                <span>บันทึกงาน และ อัปโหลดงาน (Save / Upload ไฟล์งานขั้นตอนที่ 5)</span>
+              </div>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                บันทึกความคืบหน้าตำราคำสอนทุกสัปดาห์ ทุกหัวข้อย่อย การแก้ไขข้อความ ภาพประกอบ การตั้งค่า และรายการลิงก์ Google Docs ลงเป็นไฟล์ <strong className="font-mono text-slate-800">.json</strong> เพื่อเก็บไว้ใช้งานต่อหรืออัปโหลดกลับมาทำต่อได้ทุกเมื่อ (ไม่เก็บโทเค็นบัญชี Google ในไฟล์)
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <input
+                ref={projectFileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={(e) => void handleUploadStep4ProjectFile(e)}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={handleSaveStep4Project}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <Save className="w-4 h-4" />
+                <span>บันทึกงาน (Save .json)</span>
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => projectFileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <Upload className="w-4 h-4 text-blue-700" />
+                <span>อัปโหลดงาน (Upload .json)</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-500 tabular-nums">
+            <span>
+              ข้อมูลพร้อมบันทึก: <strong className="text-slate-700">{courseStats.generatedSubtopics}</strong>/{courseStats.totalSubtopics} หัวข้อย่อย ·{' '}
+              <strong className="text-slate-700">~{courseStats.totalPages}</strong> หน้า A4 ·{' '}
+              <strong className="text-slate-700">{uploadedGoogleDocs.length}</strong> ลิงก์ Google Docs
+            </span>
+            {lastSavedProjectInfo && (
+              <span className="text-emerald-700 font-medium">
+                บันทึกล่าสุด: {lastSavedProjectInfo.fileName} (
+                {new Date(lastSavedProjectInfo.savedAt).toLocaleTimeString('th-TH', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                })}
+                )
+              </span>
+            )}
+            {lastUploadedProjectInfo && (
+              <span className="text-blue-700 font-medium">
+                อัปโหลดล่าสุด: {lastUploadedProjectInfo.fileName} (
+                {new Date(lastUploadedProjectInfo.loadedAt).toLocaleTimeString('th-TH', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                })}
+                )
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Google Drive -> Google Docs Export Panel */}
+        <div
+          ref={gdocsResultRef}
+          className="pt-5 border-t border-slate-200 space-y-4"
+        >
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                <FolderOpen className="w-4 h-4 text-blue-700 shrink-0" />
+                <span>ส่งเอกสารคำสอนไป Google Drive (สร้างเป็น Google Docs พร้อมส่งลิงก์ URL กลับ)</span>
+              </div>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                เชื่อมต่อบัญชี Google ของคุณเพื่อบันทึกตำราคำสอนเป็นไฟล์ <strong>Google Docs</strong> ลงในโฟลเดอร์ Google Drive ปลายทางโดยตรง และรับลิงก์ URL สำหรับเปิดอ่านหรือแชร์ทันที
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              {googleUser && hasGoogleToken ? (
+                <div className="flex flex-wrap items-center gap-2.5 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs">
+                  <GoogleGLogo className="w-4 h-4 shrink-0" />
+                  <div className="text-slate-700">
+                    <span className="font-medium text-slate-900">{googleUser.displayName}</span>
+                    {googleUser.email && (
+                      <span className="ml-1.5 text-slate-500">({googleUser.email})</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleSignOutGoogle()}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 cursor-pointer"
+                  >
+                    <LogOut className="w-3 h-3" />
+                    <span>ออกจากระบบ</span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isSigningInGoogle || isBusy}
+                  onClick={() => void handleSignInGoogle(false)}
+                  className="inline-flex items-center gap-2.5 px-4 py-2 text-xs sm:text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg shadow-xs hover:bg-slate-50 active:bg-slate-100 disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  {isSigningInGoogle ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-blue-700" />
+                  ) : (
+                    <GoogleGLogo className="w-4 h-4" />
+                  )}
+                  <span>
+                    {googleUser && !hasGoogleToken
+                      ? 'Sign in with Google เพื่อต่ออายุสิทธิ์ Drive'
+                      : 'Sign in with Google'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Target Google Drive Folder URL Input */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+            <div className="lg:col-span-9">
+              <label
+                htmlFor="tb-gdrive-folder"
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                ลิงก์โฟลเดอร์ Google Drive ปลายทาง (ค่าเริ่มต้นตามที่ระบุไว้)
+              </label>
+              <input
+                id="tb-gdrive-folder"
+                type="text"
+                value={driveFolderInput}
+                onChange={(e) => setDriveFolderInput(e.target.value)}
+                placeholder={DEFAULT_DRIVE_FOLDER_URL}
+                className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:border-blue-700"
+              />
+            </div>
+            <div className="lg:col-span-3 flex items-center gap-2">
+              <a
+                href={buildDriveFolderUrl(resolvedDriveFolderId || DEFAULT_DRIVE_FOLDER_ID)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>เปิดโฟลเดอร์ Drive</span>
+              </a>
+              {driveFolderInput !== DEFAULT_DRIVE_FOLDER_URL && (
+                <button
+                  type="button"
+                  onClick={() => setDriveFolderInput(DEFAULT_DRIVE_FOLDER_URL)}
+                  className="px-2.5 py-2 text-xs font-medium text-slate-600 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 whitespace-nowrap cursor-pointer"
+                >
+                  ค่าเริ่มต้น
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+            Folder ID ปลายทาง:{' '}
+            <span className="text-slate-700 font-semibold">
+              {resolvedDriveFolderId || DEFAULT_DRIVE_FOLDER_ID}
+            </span>
+          </div>
+
+          {/* Returned Google Docs URL Result Cards */}
+          {uploadedGoogleDocs.length > 0 && (
+            <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-lg space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-900">
+                  <Link2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <span>ลิงก์เอกสาร Google Docs ที่สร้างและส่งกลับ ({uploadedGoogleDocs.length} รายการ)</span>
+                </div>
+              </div>
+              <div className="space-y-2.5">
+                {uploadedGoogleDocs.map((doc) => (
+                  <div
+                    key={doc.id}
+                    className="p-3 bg-white border border-emerald-200/80 rounded-lg flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="text-xs font-semibold text-slate-900 truncate">
+                        {doc.name}
+                      </div>
+                      <a
+                        href={doc.webViewLink}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="block text-xs font-mono text-blue-700 hover:underline break-all"
+                      >
+                        {doc.webViewLink}
+                      </a>
+                      <div className="text-[11px] text-slate-500 tabular-nums">
+                        {doc.mode === 'all' ? 'เอกสารรวมทุกสัปดาห์' : 'เอกสารรายหัวข้อย่อย'} · บันทึกเมื่อ{' '}
+                        {new Date(doc.uploadedAt).toLocaleTimeString('th-TH', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })}
+                        {doc.folderId ? ` · โฟลเดอร์ ${doc.folderId}` : ' · My Drive'}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <a
+                        href={doc.webViewLink}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-800 rounded-md hover:bg-blue-900 whitespace-nowrap"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>เปิดใน Google Docs</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyGoogleDocLink(doc)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                      >
+                        {copiedDocLinkId === doc.id ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>คัดลอกลิงก์แล้ว</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>คัดลอกลิงก์ URL</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy || deletingDocId === doc.id}
+                        onClick={() => setPendingDriveDelete(doc)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-md hover:bg-red-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                      >
+                        {deletingDocId === doc.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>ลบไฟล์และลิงก์</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* ACTIVE PROGRESS / STOP BAR */}
+      {isBusy && (
+        <section className="bg-white border border-blue-200 rounded-xl p-6 space-y-3 no-print">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3 text-sm font-medium text-slate-900">
+              <Loader2 className="w-5 h-5 animate-spin text-blue-700 shrink-0" />
+              <div>
+                {batchProgressText && (
+                  <div className="text-xs font-semibold text-blue-800 tabular-nums">
+                    {batchProgressText}
+                  </div>
+                )}
+                <div>{stageMessage}</div>
+              </div>
+            </div>
+
+            {(busyMode === 'subtopic' || busyMode === 'week-batch' || busyMode === 'all-weeks-batch') && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopRequestedRef.current = true;
+                  setStageMessage('กำลังหยุดชั่วคราวหลังจบตอนปัจจุบัน (ข้อมูลที่สร้างแล้วจะถูกเก็บไว้ครบ)...');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 whitespace-nowrap shrink-0 cursor-pointer w-fit"
+              >
+                <Square className="w-3.5 h-3.5" />
+                <span>หยุดชั่วคราว</span>
+              </button>
+            )}
+          </div>
+          {busyMode === 'all-weeks-batch' && batchProgressPercent > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs text-slate-600 tabular-nums">
+                <span>ความคืบหน้ารวมทุกสัปดาห์</span>
+                <span className="font-semibold text-teal-700">{batchProgressPercent}%</span>
+              </div>
+              <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-teal-600 transition-all duration-300"
+                  style={{ width: `${batchProgressPercent}%` }}
+                />
+              </div>
+            </div>
+          )}
+          {batchFailedWeeks.length > 0 && (
+            <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 space-y-1">
+              <div className="font-semibold">รายการที่เกิดข้อผิดพลาดระหว่างสร้าง (ระบบจะดำเนินการสัปดาห์ถัดไปต่อ):</div>
+              <ul className="list-disc list-inside space-y-0.5">
+                {batchFailedWeeks.map((item, idx) => (
+                  <li key={idx}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="space-y-2 animate-pulse">
+            <div className="h-3 bg-slate-100 rounded w-1/3" />
+            <div className="h-3 bg-slate-100 rounded w-2/3" />
+          </div>
+        </section>
+      )}
+
+      {errorMessage && (
+        <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 leading-relaxed no-print">
+          {errorMessage}
+        </div>
+      )}
+
+      {savedNotice && (
+        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 font-medium flex items-center gap-2 no-print">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{savedNotice}</span>
+        </div>
+      )}
+
+      {/* WORKFLOW STEP 1 (INSIDE STEP 4): OBE 5-COLUMN CLO / LO / SLO / ASSESSMENT ANALYSIS TABLE */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden no-print">
+        <div className="px-6 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <button
+            type="button"
+            onClick={() => setShowStep1Analysis((prev) => !prev)}
+            className="flex-1 text-left space-y-0.5 cursor-pointer"
+          >
+            <div className="text-xs font-semibold text-blue-800 tabular-nums">
+              ขั้นตอนที่ 1 (OBE) · วิเคราะห์ไฟล์ มคอ.3 และ Course Schedule จัดทำตาราง CLO, LO, SLO และวิธีการประเมินผลรายข้อ (สัปดาห์ที่ 1–{weeksList.length})
+            </div>
+            <div className="text-sm font-semibold text-slate-900">
+              ตารางวิเคราะห์ผลลัพธ์การเรียนรู้ 5 คอลัมน์ (สัปดาห์ | CLO | LO | SLO | วิธีการวัดและประเมินผลในแต่ละสัปดาห์)
+            </div>
+          </button>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              disabled={isBusy || weeksList.length === 0}
+              onClick={() => void handleRunObeAnalysis()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {busyMode === 'obe-analysis' ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>กำลังวิเคราะห์ OBE ด้วย AI...</span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>
+                    {obeAnalysis
+                      ? 'วิเคราะห์ตาราง OBE ใหม่ด้วย AI'
+                      : "วิเคราะห์ OBE รายข้อด้วย AI (Bloom's Taxonomy)"}
+                  </span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowStep1Analysis((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+            >
+              <span>{showStep1Analysis ? 'ซ่อนตารางวิเคราะห์' : 'แสดงตารางวิเคราะห์'}</span>
+              {showStep1Analysis ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
+
+        {showStep1Analysis && (
+          <div className="px-6 pb-6 pt-4 border-t border-slate-200 space-y-5">
+            {/* 1. Course Metadata */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="text-slate-500">รหัสและชื่อรายวิชา</div>
+                <div className="mt-0.5 font-semibold text-slate-900">{courseDisplay}</div>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="text-slate-500">จำนวนหน่วยกิต</div>
+                <div className="mt-0.5 font-semibold text-slate-900 tabular-nums">
+                  {tqf.generalInfo.credits || syllabus.courseInfo.credits || 'ไม่ระบุ'}
+                </div>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="text-slate-500">หลักสูตร / ชั้นปี / ภาคการศึกษา</div>
+                <div className="mt-0.5 font-semibold text-slate-900">
+                  {tqf.generalInfo.curriculumAndType || tqf.generalInfo.semesterAndYear || syllabus.courseInfo.semester || 'ไม่ระบุ'}
+                </div>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="text-slate-500">สถานะหัวข้อ มคอ.3 vs Course Schedule</div>
+                <div className="mt-0.5 font-semibold tabular-nums text-slate-900">
+                  {weeksList.filter((w) => w.hasTopicMismatch).length > 0 ? (
+                    <span className="text-amber-700">
+                      พบความต่าง {weeksList.filter((w) => w.hasTopicMismatch).length} สัปดาห์ (พร้อมบูรณาการ)
+                    </span>
+                  ) : (
+                    <span className="text-emerald-700">สอดคล้องกันทุกสัปดาห์</span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* 2. Summary of ALL Course CLOs (Count + Per-Item + Assessment Weights & Weeks) & LO Overview */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 text-xs font-semibold text-slate-800">
+                  <span>สรุป CLO หลักของรายวิชาทั้งหมด (พร้อมสัดส่วนคะแนนและสัปดาห์ประเมินจาก มคอ.3)</span>
+                  <span className="font-mono text-blue-800 tabular-nums shrink-0">
+                    {obeAnalysis?.cloSummaryCount || tqf.aimsAndObjectives.clos.length} ข้อ
+                  </span>
+                </div>
+                <div className="p-3.5 space-y-2.5 text-xs max-h-56 overflow-y-auto">
+                  {obeAnalysis?.cloSummaryItems && obeAnalysis.cloSummaryItems.length > 0 ? (
+                    <ol className="list-decimal pl-4 space-y-1.5 text-slate-700 leading-relaxed">
+                      {obeAnalysis.cloSummaryItems.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ol>
+                  ) : tqf.aimsAndObjectives.clos.length > 0 ? (
+                    <ul className="space-y-1.5 text-slate-700">
+                      {tqf.aimsAndObjectives.clos.map((c, idx) => (
+                        <li key={idx} className="leading-relaxed">
+                          <strong className="font-mono text-slate-900">{c.code}:</strong> {c.description}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="text-slate-500">ไม่พบรายการ CLO ใน มคอ.3</div>
+                  )}
+                  {(tqf.teachingAndAssessmentPlan.assessmentPlan || []).length > 0 && (
+                    <div className="pt-2 border-t border-slate-200">
+                      <div className="font-semibold text-slate-800 mb-1">
+                        สัดส่วนคะแนนและสัปดาห์ประเมิน (หมวด 5 มคอ.3):
+                      </div>
+                      <ul className="space-y-1 text-slate-600 tabular-nums">
+                        {tqf.teachingAndAssessmentPlan.assessmentPlan.map((a, idx) => (
+                          <li key={idx}>
+                            • {a.assessmentMethod || 'การประเมินผล'}:{' '}
+                            <strong className="text-slate-800">
+                              {a.percentageText || (a.percentage !== null ? `${a.percentage}%` : '-')}
+                            </strong>
+                            {a.assessmentWeek ? ` · สัปดาห์ ${a.assessmentWeek}` : ''}
+                            {a.learningOutcome ? ` (${a.learningOutcome})` : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-800">
+                  แหล่งข้อมูล LO ย่อย — จุดมุ่งหมายรายวิชา (หมวด 2) &amp; กรอบผลการเรียนรู้ (หมวด 4)
+                </div>
+                <div className="p-3.5 space-y-2.5 text-xs max-h-56 overflow-y-auto">
+                  {(tqf.aimsAndObjectives.courseAims || []).length > 0 && (
+                    <div>
+                      <div className="font-semibold text-slate-800 mb-1">
+                        จุดมุ่งหมายรายวิชา (หมวด 2 · {tqf.aimsAndObjectives.courseAims.length} ข้อ):
+                      </div>
+                      <ol className="list-decimal pl-4 space-y-1 text-slate-700 leading-relaxed">
+                        {tqf.aimsAndObjectives.courseAims.map((obj, idx) => (
+                          <li key={idx}>{obj}</li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
+                  {(tqf.learningOutcomesDevelopment?.domains || []).length > 0 && (
+                    <div className="pt-2 border-t border-slate-200">
+                      <div className="font-semibold text-slate-800 mb-1">กรอบผลการเรียนรู้ (หมวด 4):</div>
+                      <ul className="space-y-1 text-slate-600 leading-relaxed">
+                        {tqf.learningOutcomesDevelopment.domains.map((d, idx) => (
+                          <li key={idx}>
+                            <strong className="text-slate-800">{d.domainName}:</strong>{' '}
+                            {(d.outcomes || []).slice(0, 2).join(' · ') || '-'}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Mismatch Observation Banner (if TQF and Course Schedule differ) */}
+            {(obeAnalysis?.mismatchOverview || weeksList.some((w) => w.hasTopicMismatch)) && (
+              <div className="p-3.5 bg-amber-50/70 border border-amber-200 rounded-lg text-xs text-amber-950 space-y-1">
+                <div className="flex items-center gap-2 font-semibold text-amber-900">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span>ข้อสังเกตความสอดคล้องของหัวข้อระหว่าง มคอ.3 และ Course Schedule</span>
+                </div>
+                <p className="pl-6 text-slate-700 leading-relaxed">
+                  {obeAnalysis?.mismatchOverview ||
+                    `พบหัวข้อที่ไม่ตรงกันระหว่าง มคอ.3 และ Course Schedule จำนวน ${weeksList.filter((w) => w.hasTopicMismatch).length} สัปดาห์ — ระบบเสนอแนวทางบูรณาการโดยใช้หัวข้อจาก Course Schedule เป็นแกนหลัก แล้วดึงหัวข้อที่เกี่ยวข้องพร้อม CLO จาก มคอ.3 มาผนวกเข้าด้วยกัน`}
+                </p>
+              </div>
+            )}
+
+            {/* 3. Mandatory 5-Column Weekly OBE Analysis Table (Weeks 1–15) */}
+            <div className="space-y-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="font-semibold text-slate-800">
+                  ตารางวิเคราะห์ผลลัพธ์การเรียนรู้และการประเมินผลรายสัปดาห์ (สัปดาห์ที่ 1–{weeksList.length}) — คลิกแถวเพื่อเลือกสัปดาห์
+                </div>
+                <div className="text-[11px] text-slate-500 tabular-nums">
+                  {obeAnalysis
+                    ? `วิเคราะห์เชิงลึกด้วย AI แล้วเมื่อ ${new Date(obeAnalysis.generatedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })}`
+                    : 'แสดงโครงสร้างเบื้องต้นจาก มคอ.3 + Course Schedule (กดปุ่มด้านบนเพื่อสกัด Bloom\'s Taxonomy เชิงลึกด้วย AI)'}
+                </div>
+              </div>
+
+              <div className="overflow-x-auto border border-slate-200 rounded-lg max-h-[28rem] overflow-y-auto">
+                <table className="w-full text-left border-collapse text-xs min-w-[960px]">
+                  <thead className="sticky top-0 z-10">
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-800 font-semibold">
+                      <th className="py-2.5 px-3 w-44">สัปดาห์</th>
+                      <th className="py-2.5 px-3 w-52">CLO</th>
+                      <th className="py-2.5 px-3 w-56">LO</th>
+                      <th className="py-2.5 px-3 w-64">SLO (Bloom&apos;s Taxonomy)</th>
+                      <th className="py-2.5 px-3">วิธีการวัดและประเมินผลในแต่ละสัปดาห์</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {weeksList.map((w, idx) => {
+                      const isSel = w.index === selectedWeekIndex;
+                      const row = obeWeeklyTableRows[idx];
+                      return (
+                        <tr
+                          key={w.index}
+                          onClick={() => !isBusy && handleSelectWeek(w.index)}
+                          className={`align-top transition-colors ${
+                            isSel
+                              ? 'bg-blue-50/70'
+                              : 'hover:bg-slate-50/80 cursor-pointer'
+                          }`}
+                        >
+                          <td className="py-2.5 px-3 space-y-1">
+                            <div className="font-mono font-semibold text-slate-900 tabular-nums">
+                              {row?.weekLabel || w.week}
+                            </div>
+                            {isSel && (
+                              <div className="text-[11px] font-semibold text-blue-800">
+                                กำลังเลือกสัปดาห์นี้
+                              </div>
+                            )}
+                            <div className="text-[11px] text-slate-700 leading-snug font-medium">
+                              {w.mainTopic || '-'}
+                            </div>
+                            {w.hasTopicMismatch && (
+                              <div className="text-[11px] text-amber-700 leading-snug">
+                                มคอ.3: {w.tqfTopic}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="py-2.5 px-3 text-slate-700 leading-relaxed space-y-1">
+                            <div className="text-[11px] font-semibold text-slate-900 tabular-nums">
+                              CLO หลักประจำสัปดาห์: มีทั้งหมด {row?.cloCount ?? 0} ข้อ
+                            </div>
+                            <ol className="list-decimal pl-4 space-y-1 text-[11px]">
+                              {(row?.cloItems || []).map((item, i) => (
+                                <li key={i}>{item}</li>
+                              ))}
+                            </ol>
+                          </td>
+
+                          <td className="py-2.5 px-3 text-slate-700 leading-relaxed space-y-1">
+                            <div className="text-[11px] font-semibold text-slate-900 tabular-nums">
+                              LO ย่อยประจำสัปดาห์: มีทั้งหมด {row?.loCount ?? 0} ข้อ
+                            </div>
+                            <ol className="list-decimal pl-4 space-y-1 text-[11px]">
+                              {(row?.loItems || []).map((item, i) => (
+                                <li key={i}>{item}</li>
+                              ))}
+                            </ol>
+                          </td>
+
+                          <td className="py-2.5 px-3 text-slate-800 leading-relaxed space-y-1">
+                            <div className="text-[11px] font-semibold text-blue-900 tabular-nums">
+                              SLO ประจำสัปดาห์: มีทั้งหมด {row?.sloCount ?? 0} ข้อ
+                            </div>
+                            <ol className="list-decimal pl-4 space-y-1 text-[11px]">
+                              {(row?.sloItems || []).map((item, i) => (
+                                <li key={i}>{item}</li>
+                              ))}
+                            </ol>
+                          </td>
+
+                          <td className="py-2.5 px-3 text-slate-700 leading-relaxed space-y-1">
+                            <div className="text-[11px] font-semibold text-emerald-900 tabular-nums">
+                              การวัดและประเมินผล: มีทั้งหมด {row?.assessmentCount ?? 0} วิธี
+                            </div>
+                            <ol className="list-decimal pl-4 space-y-1 text-[11px]">
+                              {(row?.assessmentItems || []).map((item, i) => (
+                                <li key={i}>{item}</li>
+                              ))}
+                            </ol>
+                            {row?.mismatchNote && (
+                              <div className="pt-1 text-[11px] text-amber-800">
+                                ข้อสังเกต: {row.mismatchNote}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Step 1 Interactive Decision Prompt */}
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 leading-relaxed">
+                <strong className="text-slate-900">รอการยืนยันเลือกสัปดาห์:</strong>{' '}
+                &ldquo;ต้องการเลือกสร้างเอกสารประกอบการสอนของสัปดาห์ใด? (และหากหัวข้อใน มคอ.3 กับ Course Schedule ต่างกัน ต้องการให้บูรณาการทั้ง 2 หัวข้อเข้าด้วยกันหรือไม่?)&rdquo; — คลิกเลือกสัปดาห์จากตารางด้านบน แล้วกดวางโครงร่าง (Blueprint) หรือสร้างฉบับเต็มได้ในส่วนถัดไป
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* SECTION 2: SELECTED WEEK DETAILS & PER-SUBTOPIC TABLE (READ / EDIT / REGENERATE) */}
+      {weeksList.length > 0 && (
+        <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5 no-print">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-200">
+            <div>
+              <div className="text-xs font-medium text-blue-800">
+                กำลังจัดการ: {currentWeekRecord.weekLabel} ({subtopicsList.length} หัวข้อย่อยจากขั้นตอนที่ 2)
+              </div>
+              <h3 className="mt-0.5 text-lg font-semibold text-slate-900">
+                {currentWeekRecord.mainTopic || currentWeekRecord.weekLabel}
+              </h3>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isBusy || weeksList.length === 0}
+                onClick={() => void handleGenerateAllWeeks()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-teal-600 rounded-lg hover:bg-teal-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {busyMode === 'all-weeks-batch' ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>กำลังสร้างทุกสัปดาห์...</span>
+                  </>
+                ) : (
+                  <>
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>สร้างเอกสารทุกสัปดาห์ ({weeksList.length} สัปดาห์)</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleGenerateCurrentWeekAllSubtopics()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>สร้างเนื้อหาครบทุกหัวข้อย่อยในสัปดาห์นี้</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Week main topic + CLOs quick edit */}
+          {weeksList[selectedWeekIndex]?.hasTopicMismatch && (
+            <div className="p-3.5 bg-amber-50/80 border border-amber-200 rounded-lg space-y-2 text-xs">
+              <div className="flex items-start gap-2 text-amber-900 font-semibold">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <span>
+                  แจ้งเตือน: หัวข้อใน มคอ.3 และ Course Schedule ของ {currentWeekRecord.weekLabel} ไม่ตรงกัน
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pl-6 text-slate-700">
+                <div>
+                  <strong className="text-slate-900">Course Schedule (แกนหลัก):</strong>{' '}
+                  {weeksList[selectedWeekIndex]?.mainTopic || '-'}
+                </div>
+                <div>
+                  <strong className="text-slate-900">มคอ.3:</strong>{' '}
+                  {weeksList[selectedWeekIndex]?.tqfTopic || '-'}
+                </div>
+              </div>
+              <label className="pl-6 flex items-center gap-2 text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={integrateTqfMismatch}
+                  onChange={(e) => setIntegrateTqfMismatch(e.target.checked)}
+                  className="rounded border-amber-400 text-blue-800 focus:ring-blue-700"
+                />
+                <span>
+                  บูรณาการโดยใช้หัวข้อจาก <strong>Course Schedule</strong> เป็นแกนหลัก และดึงหัวข้อที่เกี่ยวข้องพร้อม <strong>CLO จาก มคอ.3</strong> มาผนวกเข้าด้วยกัน (แนะนำ)
+                </span>
+              </label>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="tb-week-topic" className="block text-xs font-semibold text-slate-700 mb-1">
+                หัวข้อการสอนหลักประจำ {currentWeekRecord.weekLabel}
+              </label>
+              <input
+                id="tb-week-topic"
+                type="text"
+                value={currentWeekRecord.mainTopic}
+                onChange={(e) => updateCurrentWeekFields({ mainTopic: e.target.value })}
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
+              />
+            </div>
+            <div>
+              <label htmlFor="tb-week-clos" className="block text-xs font-semibold text-slate-700 mb-1">
+                ผลลัพธ์การเรียนรู้ประจำสัปดาห์นี้ (CLO / LO / SLO)
+              </label>
+              <input
+                id="tb-week-clos"
+                type="text"
+                value={currentWeekRecord.closAndIndicators.replace(/\n+/g, ' | ')}
+                onChange={(e) => updateCurrentWeekFields({ closAndIndicators: e.target.value })}
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
+              />
+            </div>
+          </div>
+
+          {/* Per-Subtopic Action Table: READ · EDIT · REGENERATE */}
+          <div className="overflow-x-auto border border-slate-200 rounded-lg">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-medium">
+                  <th className="py-2.5 px-3 w-20 whitespace-nowrap">ลำดับ</th>
+                  <th className="py-2.5 px-3">หัวข้อย่อยประจำสัปดาห์ (ขั้นตอนที่ 2)</th>
+                  <th className="py-2.5 px-3 w-44 whitespace-nowrap">สถานะตำรา (≥ {targetPages} หน้า)</th>
+                  <th className="py-2.5 px-3 w-24 text-right whitespace-nowrap">ภาพประกอบ</th>
+                  <th className="py-2.5 px-3 w-72 text-right whitespace-nowrap">อ่าน · แก้ไข · สร้างใหม่</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {subtopicsList.map((subTitle, idx) => {
+                  const rec = subtopicRecords[idx];
+                  const isActive = idx === safeActiveSubtopicIdx;
+                  const chDone = rec?.sections.length || 0;
+                  const chTotal = rec?.blueprint?.chapters.length || 0;
+                  const imgCount =
+                    rec?.sections.reduce((s, sec) => s + (sec.illustrations?.length || 0), 0) || 0;
+                  const estPages = estimateA4PagesFromRecord(rec);
+                  const hasContent = Boolean(rec?.blueprint || chDone > 0);
+                  const isFull = isSubtopicComplete(rec);
+                  const isConfirmingRegen = confirmRegenSubtopicIdx === idx;
+
+                  return (
+                    <tr
+                      key={idx}
+                      className={`align-middle transition-colors ${
+                        isActive ? 'bg-blue-50/60' : 'hover:bg-slate-50/70'
+                      }`}
+                    >
+                      <td className="py-2.5 px-3 font-mono font-semibold text-slate-700 tabular-nums whitespace-nowrap">
+                        หัวข้อย่อย {idx + 1}
+                      </td>
+                      <td className="py-2 px-3">
+                        <input
+                          type="text"
+                          value={subTitle}
+                          onChange={(e) => handleUpdateSubtopicTitle(idx, e.target.value)}
+                          onFocus={() => setActiveSubtopicIndex(idx)}
+                          className="w-full px-2.5 py-1.5 text-xs sm:text-sm bg-white border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:border-blue-700"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap tabular-nums">
+                        {isFull ? (
+                          <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              ครบ {chDone}/{chTotal} ตอน (≈ {estPages} หน้า)
+                            </span>
+                          </span>
+                        ) : rec?.blueprint ? (
+                          <span className="text-blue-800 font-medium">
+                            เขียนแล้ว {chDone}/{chTotal} ตอน (≈ {estPages} หน้า)
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">ยังไม่สร้างเนื้อหา</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-700 tabular-nums whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1 justify-end">
+                          <ImageIcon className="w-3.5 h-3.5 text-slate-400" />
+                          <span>{imgCount} ภาพ</span>
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        {isConfirmingRegen ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="text-[11px] text-amber-800 font-medium">ยืนยันสร้างใหม่?</span>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleGenerateFullSubtopic(idx, true)}
+                              className="px-2.5 py-1 text-xs font-medium text-white bg-amber-700 hover:bg-amber-800 rounded-md disabled:opacity-50 cursor-pointer"
+                            >
+                              ยืนยัน
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRegenSubtopicIdx(null)}
+                              className="px-2 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                            >
+                              ยกเลิก
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="inline-flex items-center gap-1.5">
+                            {/* ปุ่มอ่าน */}
+                            <button
+                              type="button"
+                              disabled={!hasContent}
+                              onClick={() => handleReadSubtopic(idx)}
+                              title="อ่านเอกสารตำราของหัวข้อย่อยนี้"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 hover:text-blue-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>อ่าน</span>
+                            </button>
+
+                            {/* ปุ่มแก้ไข */}
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleOpenEditSubtopic(idx)}
+                              title="แก้ไขเนื้อหาตำราของหัวข้อย่อยนี้"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 hover:text-blue-800 disabled:opacity-40 cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span>แก้ไข</span>
+                            </button>
+
+                            {/* ปุ่มสร้างใหม่ / สร้างเนื้อหา */}
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => {
+                                if (hasContent) {
+                                  setConfirmRegenSubtopicIdx(idx);
+                                } else {
+                                  void handleGenerateFullSubtopic(idx, false);
+                                }
+                              }}
+                              title={
+                                hasContent
+                                  ? 'สร้างเนื้อหาตำราและภาพประกอบของหัวข้อย่อยนี้ใหม่ทั้งหมด'
+                                  : 'สร้างตำราเรียนฉบับเต็ม ≥ 20 หน้า พร้อมภาพประกอบสำหรับหัวข้อย่อยนี้'
+                              }
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors disabled:opacity-50 cursor-pointer ${
+                                hasContent
+                                  ? 'text-blue-800 bg-white border-blue-200 hover:bg-blue-50'
+                                  : 'text-white bg-blue-800 border-blue-800 hover:bg-blue-900'
+                              }`}
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>{hasContent ? 'สร้างใหม่' : 'สร้างเนื้อหา'}</span>
+                            </button>
+
+                            {subtopicsList.length > 1 && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                title="ลบหัวข้อย่อยนี้"
+                                onClick={() => handleRemoveSubtopic(idx)}
+                                className="p-1 text-slate-400 hover:text-red-600 disabled:opacity-40 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Add Subtopic inline */}
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              value={newSubtopicInput}
+              onChange={(e) => setNewSubtopicInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleAddSubtopic();
+                }
+              }}
+              placeholder={`เพิ่มหัวข้อย่อยใหม่ใน ${currentWeekRecord.weekLabel}...`}
+              className="flex-1 px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
+            />
+            <button
+              type="button"
+              onClick={handleAddSubtopic}
+              disabled={!newSubtopicInput.trim() || isBusy}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>เพิ่มหัวข้อย่อย</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* SECTION 3: INLINE SUBTOPIC CONTENT EDITOR (WHEN "แก้ไข" IS CLICKED) */}
+      {isEditingCurrentSubtopic && editDraft && (
+        <section
+          ref={editorAnchorRef}
+          id="tb-editor-panel"
+          className="bg-white border-2 border-blue-700/30 rounded-xl p-6 space-y-5 scroll-mt-24 no-print"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200">
+            <div>
+              <div className="text-xs font-semibold text-blue-800">
+                โหมดแก้ไขเนื้อหา · {currentWeekRecord.weekLabel} · หัวข้อย่อยที่ {safeActiveSubtopicIdx + 1}
+              </div>
+              <h3 className="mt-0.5 text-lg font-semibold text-slate-900">
+                แก้ไขตำราเรียน: {activeSubtopicTitle}
+              </h3>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleSaveEditDraft}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>บันทึกการแก้ไข</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditDraft(null)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>ยกเลิก</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                ชื่อเอกสารตำราเรียนของหัวข้อย่อยนี้
+              </label>
+              <input
+                type="text"
+                value={editDraft.title}
+                onChange={(e) => setEditDraft({ ...editDraft, title: e.target.value })}
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                ส่วนที่ 1: โครงร่าง แผนผังจำนวนหน้า และแผนภาพประกอบ (Markdown)
+              </label>
+              <textarea
+                rows={6}
+                value={editDraft.blueprintMarkdown}
+                onChange={(e) => setEditDraft({ ...editDraft, blueprintMarkdown: e.target.value })}
+                className="w-full px-3 py-2 text-xs sm:text-sm font-mono bg-slate-50/40 border border-slate-300 rounded-lg text-slate-900 leading-relaxed focus:outline-none focus:border-blue-700"
+              />
+            </div>
+
+            <div className="space-y-4 pt-2">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-sm font-semibold text-slate-900">
+                  เนื้อหาตำราเรียนแต่ละตอน ({editDraft.sections.length} ตอน)
+                </h4>
+                <button
+                  type="button"
+                  onClick={handleAddDraftSection}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-blue-800 bg-white border border-blue-200 rounded-md hover:bg-blue-50 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>เพิ่มตอนใหม่</span>
+                </button>
+              </div>
+
+              {editDraft.sections.map((dSec, sIdx) => (
+                <div
+                  key={dSec.number}
+                  className="p-4 bg-slate-50/60 border border-slate-200 rounded-lg space-y-2.5"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <input
+                      type="text"
+                      value={dSec.title}
+                      onChange={(e) => {
+                        const nextSecs = editDraft.sections.map((item, i) =>
+                          i === sIdx ? { ...item, title: e.target.value } : item
+                        );
+                        setEditDraft({ ...editDraft, sections: nextSecs });
+                      }}
+                      className="flex-1 px-3 py-1.5 text-sm font-semibold bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-700"
+                    />
+                    <span className="text-xs font-mono text-slate-500 tabular-nums whitespace-nowrap">
+                      {countWordsClient(dSec.markdown).toLocaleString()} คำ
+                    </span>
+                  </div>
+                  <textarea
+                    rows={12}
+                    value={dSec.markdown}
+                    onChange={(e) => {
+                      const nextSecs = editDraft.sections.map((item, i) =>
+                        i === sIdx ? { ...item, markdown: e.target.value } : item
+                      );
+                      setEditDraft({ ...editDraft, sections: nextSecs });
+                    }}
+                    className="w-full px-3 py-2 text-xs sm:text-sm font-mono bg-white border border-slate-300 rounded-lg text-slate-900 leading-relaxed focus:outline-none focus:border-blue-700"
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setEditDraft(null)}
+              className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+            >
+              ยกเลิก
+            </button>
+            <button
+              type="button"
+              onClick={handleSaveEditDraft}
+              className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>บันทึกการแก้ไขทั้งหมด</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* SECTION 4: ACTIVE SUBTOPIC BLUEPRINT & CHAPTER CONTROL */}
+      {!blueprint && !isEditingCurrentSubtopic && weeksList.length > 0 && (
+        <section className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-3 no-print">
+          <div className="text-sm font-semibold text-slate-900">
+            {currentWeekRecord.weekLabel} · หัวข้อย่อยที่ {safeActiveSubtopicIdx + 1}: "{activeSubtopicTitle}"
+          </div>
+          <p className="text-xs text-slate-600 max-w-xl mx-auto leading-relaxed">
+            ยังไม่มีเนื้อหาตำราสำหรับหัวข้อย่อยนี้ เลือกสร้างแบบ <strong>2 เฟส (วางโครงร่างก่อน)</strong> หรือ{' '}
+            <strong>สร้างเนื้อหาฉบับเต็ม ≥ {targetPages} หน้า A4 พร้อมภาพประกอบทันที</strong>
+          </p>
+          <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void handleGenerateFullSubtopic(safeActiveSubtopicIdx, false)}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 disabled:opacity-60 cursor-pointer"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>สร้างตำราฉบับเต็มทันที (≥ {targetPages} หน้า + ภาพประกอบ)</span>
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void runBlueprintOnly(safeActiveSubtopicIdx)}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-blue-800 bg-white border border-blue-200 rounded-lg hover:bg-blue-50 disabled:opacity-60 cursor-pointer"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>วางโครงร่างเฟสที่ 1 ก่อน</span>
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => handleOpenEditSubtopic(safeActiveSubtopicIdx)}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>เขียน/แก้ไขเอง</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {blueprint && (
+        <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5 no-print">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-200">
+            <div>
+              <div className="text-xs font-medium text-emerald-700 tabular-nums flex items-center gap-2 flex-wrap">
+                <span>
+                  {currentWeekRecord.weekLabel} · หัวข้อย่อยที่ {safeActiveSubtopicIdx + 1}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {isAllChaptersDone
+                    ? 'เขียนครบทั้ง 3 ส่วนแล้ว'
+                    : completedChapterCount === 0
+                      ? 'ขั้นตอนที่ 2 เสร็จสิ้น · รอยืนยันเขียนส่วนที่ 1'
+                      : `เขียนแล้ว ${completedChapterCount}/${totalChapterCount} ส่วน`}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>แผนการสอน 90 นาที · เป้าหมาย ≥ {blueprint.targetPages} หน้า A4</span>
+                {estimatedPagesDisplay > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>จัดหน้าจริงปัจจุบัน ≈ {estimatedPagesDisplay} หน้า</span>
+                  </>
+                )}
+                {totalWordsActive > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>{totalWordsActive.toLocaleString()} คำ</span>
+                  </>
+                )}
+                <span aria-hidden="true">·</span>
+                <span>{totalIllustrationsActive} ภาพประกอบ</span>
+              </div>
+              <h3 className="mt-1 text-lg font-semibold text-slate-900">{blueprint.title}</h3>
+            </div>
+
+            {/* Active Subtopic Export & Edit Toolbar */}
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => handleOpenEditSubtopic(safeActiveSubtopicIdx)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                <span>แก้ไขเนื้อหา</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleDownloadActiveWordA4()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>Word หัวข้อย่อยนี้ (.doc A4)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isBusy || isSigningInGoogle}
+                onClick={() => void handleRequestSendToGoogleDocs('active')}
+                title="ส่งหัวข้อย่อยนี้ไปยังโฟลเดอร์ Google Drive เป็นไฟล์ Google Docs พร้อมส่งลิงก์ URL กลับ"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-blue-800 bg-white border border-blue-300 rounded-lg hover:bg-blue-50 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {busyMode === 'uploading-gdrive' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-700" />
+                ) : (
+                  <CloudUpload className="w-3.5 h-3.5 text-blue-700" />
+                )}
+                <span>ส่งไป Google Docs</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>พิมพ์ / PDF</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleDownloadActiveMarkdown}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>.md</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleCopyActive}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {copiedAll ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                <span>{copiedAll ? 'คัดลอกแล้ว' : 'คัดลอก'}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* 3-Part Generation Table (Step 3 of Workflow) */}
+          <div className="space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-slate-600">
+                {completedChapterCount === 0
+                  ? `ยืนยันโครงร่าง ${blueprint.targetPages} หน้า A4 และแผนการสอน 90 นาทีนี้ เพื่อเริ่มเขียนเนื้อหาฉบับเต็มส่วนที่ 1 หรือไม่?`
+                  : nextPendingChapter
+                    ? `เขียนแล้ว ${completedChapterCount}/${totalChapterCount} ส่วน (${totalIllustrationsActive} ภาพประกอบ) — กด "ต่อ" เพื่อเขียน "${nextPendingChapter.title}" หรือไม่?`
+                    : `เขียนเอกสารฉบับเต็มครบทั้ง ${totalChapterCount} ส่วนแล้ว (≈ ${estimatedPagesDisplay} หน้า A4 · ${totalIllustrationsActive} ภาพประกอบ · อ้างอิง APA 7th ≥ 10 แหล่ง)`}
+              </div>
+
+              {nextPendingChapter && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleGenerateChapter(nextPendingChapter.chapterNumber)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>
+                      {completedChapterCount === 0
+                        ? 'ยืนยันและเขียนส่วนที่ 1'
+                        : `ต่อ: เขียนส่วนที่ ${nextPendingChapter.chapterNumber}`}
+                    </span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleGenerateFullSubtopic(safeActiveSubtopicIdx, false)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>เขียนต่อจนครบทุกส่วน</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="overflow-x-auto border border-slate-200 rounded-lg">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-medium">
+                    <th className="py-2.5 px-3 w-20 whitespace-nowrap">ส่วนที่</th>
+                    <th className="py-2.5 px-3">โครงสร้างบทเรียนและองค์ประกอบในแต่ละส่วน</th>
+                    <th className="py-2.5 px-3 w-24 text-right whitespace-nowrap">โควตาหน้า</th>
+                    <th className="py-2.5 px-3 w-24 text-right whitespace-nowrap">ภาพประกอบ</th>
+                    <th className="py-2.5 px-3 w-40 whitespace-nowrap">สถานะ</th>
+                    <th className="py-2.5 px-3 w-44 text-right whitespace-nowrap">ดำเนินการ</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {blueprint.chapters.map((ch) => {
+                    const written = sections.find((s) => s.number === ch.chapterNumber);
+                    const isGeneratingThis = activeChapterNum === ch.chapterNumber;
+                    return (
+                      <tr key={ch.chapterNumber} className="hover:bg-slate-50/60 align-top">
+                        <td className="py-2.5 px-3 font-mono font-semibold text-slate-700 tabular-nums whitespace-nowrap">
+                          ส่วนที่ {ch.chapterNumber}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="font-medium text-slate-900">{ch.title}</div>
+                          {ch.subtopicsCovered.length > 0 && (
+                            <div className="mt-0.5 text-slate-500 leading-relaxed">
+                              {ch.subtopicsCovered.join(' · ')}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-700 tabular-nums whitespace-nowrap">
+                          {ch.targetPages} หน้า
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-700 tabular-nums whitespace-nowrap">
+                          {written ? `${written.illustrations?.length || 0} ภาพ` : '2 ภาพ'}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          {isGeneratingThis ? (
+                            <span className="inline-flex items-center gap-1.5 text-blue-700 font-medium">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>กำลังเขียนและวาดภาพ...</span>
+                            </span>
+                          ) : written ? (
+                            <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium tabular-nums">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>{(written.wordCount || 0).toLocaleString()} คำ</span>
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">รอคำสั่งเขียน</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                          {written ? (
+                            <div className="inline-flex items-center gap-2">
+                              <a
+                                href={`#tb-chapter-${ch.chapterNumber}`}
+                                className="text-blue-800 hover:underline font-medium"
+                              >
+                                อ่าน
+                              </a>
+                              <span className="text-slate-300">|</span>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleOpenEditSubtopic(safeActiveSubtopicIdx)}
+                                className="text-slate-700 hover:text-blue-800 disabled:opacity-50 cursor-pointer"
+                              >
+                                แก้ไข
+                              </button>
+                              <span className="text-slate-300">|</span>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleGenerateChapter(ch.chapterNumber)}
+                                className="text-slate-600 hover:text-slate-900 disabled:opacity-50 cursor-pointer"
+                              >
+                                สร้างใหม่
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleGenerateChapter(ch.chapterNumber)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 font-medium text-blue-800 bg-white border border-slate-200 rounded-md hover:bg-blue-50 hover:border-blue-300 disabled:opacity-50 cursor-pointer"
+                            >
+                              <span>เขียนส่วนนี้</span>
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Quick section jump links */}
+          <nav className="pt-3 border-t border-slate-200 flex items-center gap-4 overflow-x-auto text-xs font-medium text-slate-600 pb-1">
+            <a
+              href="#tb-blueprint"
+              className="text-blue-800 font-semibold hover:text-blue-900 whitespace-nowrap shrink-0"
+            >
+              ขั้นตอนที่ 2: โครงร่าง 20+ หน้า &amp; แผนการสอน 90 นาที
+            </a>
+            {sections.map((sec) => (
+              <a
+                key={sec.number}
+                href={`#tb-chapter-${sec.number}`}
+                className="hover:text-blue-800 whitespace-nowrap shrink-0"
+              >
+                {sec.title}
+              </a>
+            ))}
+          </nav>
+        </section>
+      )}
+
+      {/* SECTION 5: A4 PAPER PREVIEW & PRINTABLE TEXTBOOK */}
+      {blueprint && (
+        <section
+          ref={previewAnchorRef}
+          id="tb-a4-preview"
+          className="bg-slate-200/70 p-4 sm:p-8 rounded-xl scroll-mt-24 print:bg-white print:p-0"
+        >
+          <div
+            ref={a4Ref}
+            className="a4-print-container w-full max-w-[210mm] mx-auto bg-white border border-slate-300 shadow-sm px-8 py-10 sm:px-[20mm] sm:py-[20mm] space-y-8"
+          >
+            {/* A4 Cover Header */}
+            <header className="pb-6 border-b-2 border-slate-900">
+              <div className="text-xs font-medium text-slate-500">
+                ตำราประกอบการสอนฉบับสมบูรณ์ ({blueprint.weekLabel} · หัวข้อย่อยที่ {safeActiveSubtopicIdx + 1} · ขนาด A4 ฟอนต์ TH Sarabun New 16 pt)
+              </div>
+              <h1 className="mt-2 text-2xl font-bold text-slate-950 leading-snug">{blueprint.title}</h1>
+              <p className="mt-2 text-sm text-slate-700">{blueprint.subtitle}</p>
+              {activeConfig && (
+                <div className="mt-4 text-xs text-slate-600 space-y-1">
+                  <div>
+                    <strong className="text-slate-800">หัวข้อการสอนหลักประจำสัปดาห์:</strong> {activeConfig.mainTopic}
+                  </div>
+                  <div>
+                    <strong className="text-slate-800">หัวข้อย่อย:</strong> {blueprint.subtopicTitle}
+                  </div>
+                  <div>
+                    <strong className="text-slate-800">ภาษาและกลุ่มผู้เรียน:</strong> {activeConfig.communicationLanguage} · {activeConfig.learnerAudience}
+                  </div>
+                  <div className="text-slate-500 tabular-nums">
+                    เอกสารอ้างอิงหลัก: {tqfFileName} · {syllabusFileName} · เป้าหมาย ≥ {blueprint.targetPages} หน้า A4 · ภาพประกอบ {totalIllustrationsActive} ภาพ
+                  </div>
+                </div>
+              )}
+            </header>
+
+            {/* Step 2 Blueprint Block */}
+            <article id="tb-blueprint" className="scroll-mt-24">
+              <h2 className="text-xl font-bold text-slate-950 pb-2 mb-4 border-b border-slate-200">
+                โครงร่างเอกสาร 20+ หน้า (≥ {blueprint.targetPages} หน้า A4) แผนการสอน 90 นาที และแผนภาพประกอบ
+              </h2>
+              <AcademicMarkdown content={blueprint.blueprintMarkdown} />
+            </article>
+
+            {/* Step 3 Written Parts (Part 1, Part 2, Part 3) with Real Academic Illustrations & Grounding Sources */}
+            {sections.map((sec) => (
+              <article
+                key={sec.number}
+                id={`tb-chapter-${sec.number}`}
+                className="scroll-mt-24 pt-6 border-t border-slate-200 a4-section-break"
+              >
+                <div className="flex items-baseline justify-between gap-4 pb-2 mb-4 border-b border-slate-200">
+                  <h2 className="text-xl font-bold text-slate-950">{sec.title}</h2>
+                  <span className="text-xs font-mono text-slate-500 tabular-nums whitespace-nowrap no-print">
+                    {(sec.wordCount || 0).toLocaleString()} คำ · {sec.illustrations?.length || 0} ภาพประกอบ
+                  </span>
+                </div>
+                <AcademicMarkdown
+                  content={sec.markdown}
+                  illustrations={sec.illustrations || []}
+                  onRegenerateIllustration={(req) =>
+                    void handleRegenerateIllustration(sec.number, sec.title, req)
+                  }
+                  regeneratingFigureId={
+                    regeneratingFigureKey?.startsWith(`${sec.number}:`)
+                      ? regeneratingFigureKey.slice(`${sec.number}:`.length)
+                      : null
+                  }
+                />
+                {sec.groundingSources && sec.groundingSources.length > 0 && (
+                  <div className="mt-5 p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5 no-print">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                      <Globe className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                      <span>แหล่งข้อมูลจริงจากการสืบค้นประกอบการเขียนส่วนที่ {sec.number} (Google Search Grounding)</span>
+                    </div>
+                    <ul className="space-y-1 text-[11px] text-slate-600">
+                      {sec.groundingSources.map((src, idx) => (
+                        <li key={idx} className="truncate">
+                          <a
+                            href={src.uri}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-blue-700 hover:underline"
+                          >
+                            {src.title}
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </article>
+            ))}
+
+            {/* Bottom Navigation Prompt */}
+            {!isBusy && (
+              <div className="pt-6 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4 no-print">
+                {nextPendingChapter ? (
+                  <>
+                    <div className="text-sm text-slate-700">
+                      {completedChapterCount === 0
+                        ? `ยืนยันโครงร่างนี้เพื่อเริ่มเขียนเนื้อหาฉบับเต็ม "${nextPendingChapter.title}" หรือไม่?`
+                        : `จบส่วนที่ ${sections[sections.length - 1]?.number} แล้ว — ต้องการกด "ต่อ" เพื่อเขียน "${nextPendingChapter.title}" หรือไม่?`}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleGenerateChapter(nextPendingChapter.chapterNumber)}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                    >
+                      <span>
+                        {completedChapterCount === 0
+                          ? 'ยืนยันและเขียนส่วนที่ 1'
+                          : `ต่อ: เขียนส่วนที่ ${nextPendingChapter.chapterNumber}`}
+                      </span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                ) : safeActiveSubtopicIdx + 1 < subtopicsList.length ? (
+                  <>
+                    <div className="text-sm text-emerald-800 font-medium">
+                      หัวข้อย่อยที่ {safeActiveSubtopicIdx + 1} ครบแล้ว — ไปสร้างหัวข้อย่อยที่ {safeActiveSubtopicIdx + 2} ต่อหรือไม่?
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleGenerateFullSubtopic(safeActiveSubtopicIdx + 1, false)}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                    >
+                      <span>ไปต่อ: หัวข้อย่อยที่ {safeActiveSubtopicIdx + 2}</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                ) : selectedWeekIndex + 1 < weeksList.length ? (
+                  <>
+                    <div className="text-sm text-emerald-800 font-medium">
+                      {currentWeekRecord.weekLabel} เสร็จสมบูรณ์ครบทุกหัวข้อย่อยแล้ว — ไปยัง {weeksList[selectedWeekIndex + 1].week} ต่อหรือไม่?
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectWeek(selectedWeekIndex + 1)}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                    >
+                      <span>ไปยัง {weeksList[selectedWeekIndex + 1].week}</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <div className="text-sm text-emerald-800 font-medium">
+                      สร้างเอกสารครบถึงสัปดาห์สุดท้ายแล้ว สามารถดาวน์โหลดหรือส่งเอกสารทั้งหมดไปยัง Google Drive (Google Docs) ได้ทันที
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadAllDocumentsWordA4()}
+                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>ดาวน์โหลดเอกสารทั้งหมด (.doc A4)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRequestSendToGoogleDocs('all')}
+                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-blue-800 bg-white border border-blue-300 rounded-lg hover:bg-blue-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                      >
+                        <CloudUpload className="w-3.5 h-3.5" />
+                        <span>ส่งทั้งหมดไป Google Docs</span>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* MANDATORY CONFIRMATION MODAL BEFORE CREATING GOOGLE DOCS IN USER'S GOOGLE DRIVE */}
+      {pendingDriveUpload && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="gdrive-confirm-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 no-print"
+        >
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl shadow-lg p-6 space-y-5">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200">
+              <div className="space-y-1">
+                <div className="text-xs font-semibold text-blue-800">
+                  ยืนยันการส่งเอกสารไปยัง Google Drive (Google Docs)
+                </div>
+                <h3 id="gdrive-confirm-title" className="text-base font-semibold text-slate-900">
+                  ตรวจสอบรายละเอียดก่อนสร้างไฟล์ Google Docs
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingDriveUpload(null)}
+                aria-label="ปิดหน้าต่างยืนยัน"
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 text-xs text-slate-700">
+              <div>
+                <label
+                  htmlFor="gdrive-doc-title"
+                  className="block font-semibold text-slate-800 mb-1"
+                >
+                  ชื่อไฟล์ Google Docs ที่จะสร้าง
+                </label>
+                <input
+                  id="gdrive-doc-title"
+                  type="text"
+                  value={pendingDriveUpload.title}
+                  onChange={(e) =>
+                    setPendingDriveUpload({ ...pendingDriveUpload, title: e.target.value })
+                  }
+                  className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
+                />
+              </div>
+
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                <div>
+                  <span className="font-semibold text-slate-800">ขอบเขตเนื้อหา: </span>
+                  <span>{pendingDriveUpload.summaryText}</span>
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-800">รูปแบบไฟล์ปลายทาง: </span>
+                  <span>Google Docs (แปลงหัวข้อ ตาราง และภาพประกอบอัตโนมัติ)</span>
+                </div>
+                {googleUser?.email && (
+                  <div>
+                    <span className="font-semibold text-slate-800">บัญชี Google ที่ใช้งาน: </span>
+                    <span className="font-mono text-slate-900">{googleUser.email}</span>
+                  </div>
+                )}
+                <div>
+                  <span className="font-semibold text-slate-800">โฟลเดอร์ปลายทาง: </span>
+                  {pendingDriveUpload.saveToMyDriveRoot ? (
+                    <span>My Drive (หน้าหลักของฉัน)</span>
+                  ) : (
+                    <a
+                      href={buildDriveFolderUrl(pendingDriveUpload.folderId)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-mono text-blue-700 hover:underline break-all"
+                    >
+                      {buildDriveFolderUrl(pendingDriveUpload.folderId)}
+                    </a>
+                  )}
+                </div>
+              </div>
+
+              <label className="flex items-start gap-2 text-xs text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={pendingDriveUpload.saveToMyDriveRoot}
+                  onChange={(e) =>
+                    setPendingDriveUpload({
+                      ...pendingDriveUpload,
+                      saveToMyDriveRoot: e.target.checked,
+                    })
+                  }
+                  className="mt-0.5 rounded border-slate-300 text-blue-800 focus:ring-blue-700"
+                />
+                <span>
+                  หากไม่มีสิทธิ์แก้ไขในโฟลเดอร์ที่แชร์ ให้บันทึกไว้ที่ <strong>My Drive</strong> ของฉันแทน
+                </span>
+              </label>
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setPendingDriveUpload(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={!pendingDriveUpload.title.trim()}
+                onClick={() => void handleConfirmSendToGoogleDocs()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 disabled:opacity-50 cursor-pointer"
+              >
+                <CloudUpload className="w-3.5 h-3.5" />
+                <span>ยืนยันส่งไป Google Drive (Google Docs)</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EXPLICIT CONFIRMATION MODAL BEFORE DELETING GOOGLE DOC FILE & LINK */}
+      {pendingDriveDelete && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 no-print"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="gdrive-delete-modal-title"
+        >
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl shadow-xl p-6 space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                <div>
+                  <h3
+                    id="gdrive-delete-modal-title"
+                    className="text-base font-semibold text-slate-900"
+                  >
+                    ยืนยันการลบไฟล์ Google Docs และลิงก์
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    เลือกวิธีลบที่ต้องการ: ลบทั้งไฟล์จริงบน Google Drive พร้อมลบลิงก์ หรือลบเฉพาะลิงก์ในหน้าจอนี้
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={deletingDocId === pendingDriveDelete.id}
+                onClick={() => setPendingDriveDelete(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-md disabled:opacity-50 cursor-pointer"
+                aria-label="ปิดหน้าต่าง"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 bg-red-50/70 border border-red-200 rounded-lg space-y-2 text-xs">
+              <div className="font-semibold text-slate-900">{pendingDriveDelete.name}</div>
+              <a
+                href={pendingDriveDelete.webViewLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="block font-mono text-blue-700 hover:underline break-all"
+              >
+                {pendingDriveDelete.webViewLink}
+              </a>
+              <div className="text-[11px] font-mono text-slate-600 tabular-nums">
+                Document ID: {pendingDriveDelete.id}
+              </div>
+              <p className="text-[11px] text-red-800 leading-relaxed pt-1 border-t border-red-200/80">
+                คำเตือน: การกดปุ่ม <strong>"ลบไฟล์บน Drive และลบลิงก์"</strong> จะสั่งลบไฟล์เอกสารนี้บน Google Drive ของคุณทันที (หรือย้ายลงถังขยะหากเป็น Shared Drive) และลบลิงก์ออกจากรายการ
+              </p>
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingDocId === pendingDriveDelete.id}
+                onClick={() => setPendingDriveDelete(null)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={deletingDocId === pendingDriveDelete.id}
+                onClick={() => handleDeleteGoogleDocLinkOnly(pendingDriveDelete)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                ลบเฉพาะลิงก์ในหน้าจอ
+              </button>
+              <button
+                type="button"
+                disabled={deletingDocId === pendingDriveDelete.id}
+                onClick={() => void handleConfirmDeleteGoogleDocAndFile(pendingDriveDelete)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-red-700 rounded-lg hover:bg-red-800 disabled:opacity-50 cursor-pointer"
+              >
+                {deletingDocId === pendingDriveDelete.id ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
+                <span>ลบไฟล์บน Drive และลบลิงก์</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EXPLICIT CONFIRMATION MODAL BEFORE REPLACING EXISTING STEP 4 WORK FROM UPLOADED JSON */}
+      {pendingProjectImport && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 no-print"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="import-project-modal-title"
+        >
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl shadow-xl p-6 space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3
+                  id="import-project-modal-title"
+                  className="text-base font-semibold text-slate-900"
+                >
+                  ยืนยันการอัปโหลดไฟล์งานขั้นตอนที่ 5
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  ข้อมูลงานในขั้นตอนที่ 5 ที่แสดงอยู่บนหน้าจอปัจจุบันจะถูกแทนที่ด้วยข้อมูลจากไฟล์ที่อัปโหลด
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingProjectImport(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer"
+                aria-label="ปิดหน้าต่าง"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5 text-xs text-slate-700">
+              <div>
+                <span className="text-slate-500">ชื่อไฟล์:</span>{' '}
+                <strong className="text-slate-900 font-mono break-all">
+                  {pendingProjectImport.fileName}
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500">รายวิชาในไฟล์:</span>{' '}
+                <strong className="text-slate-900">{pendingProjectImport.data.courseLabel}</strong>
+              </div>
+              <div className="tabular-nums">
+                <span className="text-slate-500">บันทึกเมื่อ:</span>{' '}
+                <span>
+                  {new Date(pendingProjectImport.data.savedAt).toLocaleString('th-TH')}
+                </span>
+              </div>
+              <div className="pt-1.5 border-t border-slate-200 tabular-nums">
+                พบข้อมูล <strong>{pendingProjectImport.weekCount}</strong> สัปดาห์ ·{' '}
+                <strong>{pendingProjectImport.generatedSubtopicCount}</strong> หัวข้อย่อยที่สร้างแล้ว ·{' '}
+                <strong>{pendingProjectImport.googleDocLinkCount}</strong> ลิงก์ Google Docs
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setPendingProjectImport(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  applyImportedProject(pendingProjectImport.parsed, pendingProjectImport.fileName)
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>ยืนยันอัปโหลดและแทนที่งานปัจจุบัน</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
