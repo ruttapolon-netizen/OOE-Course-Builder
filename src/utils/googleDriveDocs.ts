@@ -31,6 +31,28 @@ export interface UploadedGoogleDocResult {
   uploadedAt: string;
 }
 
+export interface DriveFolderAccessInfo {
+  id: string;
+  name: string;
+  webViewLink: string;
+  isFolder: boolean;
+  canRead: boolean;
+  canWrite: boolean;
+  canEdit: boolean;
+}
+
+export interface DriveFileEntry {
+  id: string;
+  name: string;
+  mimeType: string;
+  size?: string;
+  modifiedTime?: string;
+  webViewLink?: string;
+  isFolder: boolean;
+  canEdit: boolean;
+  canDelete: boolean;
+}
+
 export class GoogleDriveUploadError extends Error {
   code: 'UNAUTHENTICATED' | 'FORBIDDEN' | 'FOLDER_NOT_FOUND' | 'UPLOAD_FAILED';
   status?: number;
@@ -71,6 +93,50 @@ function toAccountProfile(user: User | null): GoogleAccountProfile | null {
     displayName: user.displayName || user.email || 'ผู้ใช้งาน Google',
     photoURL: user.photoURL || null,
   };
+}
+
+async function extractDriveApiErrorMessage(response: Response): Promise<string> {
+  try {
+    const errJson = (await response.json()) as { error?: { message?: string } };
+    return errJson?.error?.message || '';
+  } catch {
+    return await response.text().catch(() => '');
+  }
+}
+
+function throwMappedDriveError(
+  status: number,
+  apiErrorMessage: string,
+  contextLabel: string,
+  folderId?: string | null
+): never {
+  if (status === 401) {
+    cachedAccessToken = null;
+    throw new GoogleDriveUploadError(
+      'สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google" เพื่อเชื่อมต่อใหม่แล้วลองอีกครั้ง',
+      'UNAUTHENTICATED',
+      401
+    );
+  }
+  if (status === 404) {
+    throw new GoogleDriveUploadError(
+      `ไม่พบโฟลเดอร์หรือไฟล์ปลายทางใน Google Drive (ID: ${folderId || '-'}) หรือบัญชี Google นี้ยังไม่ได้รับสิทธิ์เข้าถึงโฟลเดอร์ดังกล่าว`,
+      'FOLDER_NOT_FOUND',
+      404
+    );
+  }
+  if (status === 403) {
+    throw new GoogleDriveUploadError(
+      `บัญชี Google นี้ไม่มีสิทธิ์อ่านหรือเขียนในโฟลเดอร์ Google Drive ปลายทาง กรุณาตรวจสอบสิทธิ์ Editor ของโฟลเดอร์ (${apiErrorMessage || '403 Forbidden'})`,
+      'FORBIDDEN',
+      403
+    );
+  }
+  throw new GoogleDriveUploadError(
+    `${contextLabel} (${status}): ${apiErrorMessage || 'เกิดข้อผิดพลาดไม่ทราบสาเหตุ'}`,
+    'UPLOAD_FAILED',
+    status
+  );
 }
 
 /**
@@ -143,6 +209,11 @@ export async function signInWithGoogleDrive(forceConsent = false): Promise<{
     if (code === 'auth/popup-blocked') {
       throw new Error('เบราว์เซอร์บล็อกหน้าต่างป๊อปอัป กรุณาอนุญาตป๊อปอัปแล้วลองคลิก Sign in with Google อีกครั้ง');
     }
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error(
+        'โดเมนปัจจุบันยังไม่ได้รับอนุญาตใน Firebase Auth (Authorized domains) กรุณาเพิ่มโดเมนของแอปใน Firebase Console > Authentication > Settings > Authorized domains'
+      );
+    }
     throw err instanceof Error ? err : new Error('ไม่สามารถลงชื่อเข้าใช้ Google ได้');
   } finally {
     isSigningIn = false;
@@ -187,6 +258,279 @@ export function buildDriveFolderUrl(folderId: string): string {
 }
 
 /**
+ * Checks whether the signed-in Google account can read and write inside a target Google Drive folder.
+ */
+export async function verifyDriveFolderAccess(params: {
+  accessToken: string;
+  folderId?: string | null;
+}): Promise<DriveFolderAccessInfo> {
+  const { accessToken } = params;
+  const targetFolderId = params.folderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
+
+  const url =
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetFolderId)}` +
+    '?supportsAllDrives=true&fields=id,name,mimeType,webViewLink,capabilities(canListChildren,canAddChildren,canEdit)';
+
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (!res.ok) {
+    const apiErr = await extractDriveApiErrorMessage(res);
+    throwMappedDriveError(res.status, apiErr, 'ไม่สามารถตรวจสอบสิทธิ์โฟลเดอร์ Google Drive ได้', targetFolderId);
+  }
+
+  const data = (await res.json()) as {
+    id: string;
+    name?: string;
+    mimeType?: string;
+    webViewLink?: string;
+    capabilities?: {
+      canListChildren?: boolean;
+      canAddChildren?: boolean;
+      canEdit?: boolean;
+    };
+  };
+
+  const isFolder = data.mimeType === 'application/vnd.google-apps.folder';
+  return {
+    id: data.id,
+    name: data.name || targetFolderId,
+    webViewLink: data.webViewLink || buildDriveFolderUrl(data.id),
+    isFolder,
+    canRead: data.capabilities?.canListChildren ?? true,
+    canWrite: data.capabilities?.canAddChildren ?? data.capabilities?.canEdit ?? false,
+    canEdit: data.capabilities?.canEdit ?? false,
+  };
+}
+
+/**
+ * Lists subfolders and files inside a Google Drive folder (supports shared folders & Shared Drives).
+ */
+export async function listDriveFolderFiles(params: {
+  accessToken: string;
+  folderId?: string | null;
+}): Promise<DriveFileEntry[]> {
+  const { accessToken } = params;
+  const targetFolderId = params.folderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
+
+  const query = `'${targetFolderId}' in parents and trashed = false`;
+  const url =
+    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}` +
+    '&supportsAllDrives=true&includeItemsFromAllDrives=true' +
+    '&orderBy=folder,modifiedTime%20desc&pageSize=100' +
+    '&fields=files(id,name,mimeType,size,modifiedTime,webViewLink,capabilities(canEdit,canDelete,canTrash))';
+
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (!res.ok) {
+    const apiErr = await extractDriveApiErrorMessage(res);
+    throwMappedDriveError(res.status, apiErr, 'ไม่สามารถอ่านรายการไฟล์ในโฟลเดอร์ Google Drive ได้', targetFolderId);
+  }
+
+  const payload = (await res.json()) as {
+    files?: Array<{
+      id: string;
+      name: string;
+      mimeType: string;
+      size?: string;
+      modifiedTime?: string;
+      webViewLink?: string;
+      capabilities?: {
+        canEdit?: boolean;
+        canDelete?: boolean;
+        canTrash?: boolean;
+      };
+    }>;
+  };
+
+  return (payload.files || []).map((f) => ({
+    id: f.id,
+    name: f.name,
+    mimeType: f.mimeType,
+    size: f.size,
+    modifiedTime: f.modifiedTime,
+    webViewLink:
+      f.webViewLink ||
+      (f.mimeType === 'application/vnd.google-apps.folder'
+        ? buildDriveFolderUrl(f.id)
+        : `https://drive.google.com/file/d/${f.id}/view`),
+    isFolder: f.mimeType === 'application/vnd.google-apps.folder',
+    canEdit: f.capabilities?.canEdit ?? false,
+    canDelete: Boolean(f.capabilities?.canDelete || f.capabilities?.canTrash),
+  }));
+}
+
+export function isTextReadableDriveFile(mimeType: string, fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  if (
+    mimeType === 'application/vnd.google-apps.document' ||
+    mimeType === 'application/vnd.google-apps.presentation' ||
+    mimeType === 'application/vnd.google-apps.spreadsheet' ||
+    mimeType.startsWith('text/') ||
+    mimeType === 'application/json' ||
+    mimeType === 'application/xml'
+  ) {
+    return true;
+  }
+  return /\.(txt|md|json|csv|html|htm|xml|ts|js|css)$/i.test(lower);
+}
+
+/**
+ * Reads the textual content of a Google Drive file (supports native Google Docs/Slides/Sheets via export,
+ * and plain text/JSON/HTML/Markdown files via alt=media).
+ */
+export async function readDriveFileText(params: {
+  accessToken: string;
+  fileId: string;
+  mimeType: string;
+}): Promise<string> {
+  const { accessToken, fileId, mimeType } = params;
+  let url = '';
+  if (
+    mimeType === 'application/vnd.google-apps.document' ||
+    mimeType === 'application/vnd.google-apps.presentation'
+  ) {
+    url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=text/plain&supportsAllDrives=true`;
+  } else if (mimeType === 'application/vnd.google-apps.spreadsheet') {
+    url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=text/csv&supportsAllDrives=true`;
+  } else {
+    url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+  }
+
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (!res.ok) {
+    const apiErr = await extractDriveApiErrorMessage(res);
+    throwMappedDriveError(res.status, apiErr, 'ไม่สามารถอ่านเนื้อหาไฟล์จาก Google Drive ได้', fileId);
+  }
+
+  return await res.text();
+}
+
+/**
+ * Downloads a file from Google Drive as a Blob (exports native Google Docs/Slides/Sheets to Office formats).
+ */
+export async function downloadDriveFileBlob(params: {
+  accessToken: string;
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+}): Promise<{ blob: Blob; downloadName: string; resolvedMimeType: string }> {
+  const { accessToken, fileId, fileName, mimeType } = params;
+  let url = '';
+  let downloadName = fileName;
+  let resolvedMimeType = mimeType;
+
+  if (mimeType === 'application/vnd.google-apps.document') {
+    resolvedMimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=${encodeURIComponent(resolvedMimeType)}&supportsAllDrives=true`;
+    if (!downloadName.toLowerCase().endsWith('.docx')) downloadName = `${downloadName}.docx`;
+  } else if (mimeType === 'application/vnd.google-apps.presentation') {
+    resolvedMimeType = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=${encodeURIComponent(resolvedMimeType)}&supportsAllDrives=true`;
+    if (!downloadName.toLowerCase().endsWith('.pptx')) downloadName = `${downloadName}.pptx`;
+  } else if (mimeType === 'application/vnd.google-apps.spreadsheet') {
+    resolvedMimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=${encodeURIComponent(resolvedMimeType)}&supportsAllDrives=true`;
+    if (!downloadName.toLowerCase().endsWith('.xlsx')) downloadName = `${downloadName}.xlsx`;
+  } else {
+    url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+  }
+
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (!res.ok) {
+    const apiErr = await extractDriveApiErrorMessage(res);
+    throwMappedDriveError(res.status, apiErr, `ไม่สามารถดาวน์โหลดไฟล์ "${fileName}" จาก Google Drive ได้`, fileId);
+  }
+
+  const blob = await res.blob();
+  return { blob, downloadName, resolvedMimeType };
+}
+
+/**
+ * Updates the content of an existing file on Google Drive (call only after explicit user confirmation).
+ */
+export async function updateDriveFileContent(params: {
+  accessToken: string;
+  fileId: string;
+  content: string;
+  mimeType?: string;
+}): Promise<{ id: string; name: string; modifiedTime?: string }> {
+  const { accessToken, fileId, content, mimeType = 'text/plain; charset=UTF-8' } = params;
+  const url =
+    `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}` +
+    '?uploadType=media&supportsAllDrives=true&fields=id,name,modifiedTime';
+
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': mimeType,
+    },
+    body: content,
+  });
+
+  if (!res.ok) {
+    const apiErr = await extractDriveApiErrorMessage(res);
+    throwMappedDriveError(res.status, apiErr, 'ไม่สามารถบันทึกการแก้ไขไฟล์บน Google Drive ได้', fileId);
+  }
+
+  return (await res.json()) as { id: string; name: string; modifiedTime?: string };
+}
+
+/**
+ * Creates a new subfolder inside the target Google Drive folder.
+ */
+export async function createDriveSubfolder(params: {
+  accessToken: string;
+  parentFolderId?: string | null;
+  folderName: string;
+}): Promise<{ id: string; name: string; webViewLink: string }> {
+  const { accessToken, folderName } = params;
+  const parentId = params.parentFolderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
+  const cleanName = folderName.trim();
+  if (!cleanName) {
+    throw new GoogleDriveUploadError('กรุณาระบุชื่อโฟลเดอร์ย่อย', 'UPLOAD_FAILED');
+  }
+
+  const res = await fetch(
+    'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id,name,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: cleanName,
+        mimeType: 'application/vnd.google-apps.folder',
+        parents: [parentId],
+      }),
+    }
+  );
+
+  if (!res.ok) {
+    const apiErr = await extractDriveApiErrorMessage(res);
+    throwMappedDriveError(res.status, apiErr, `ไม่สามารถสร้างโฟลเดอร์ "${cleanName}" บน Google Drive ได้`, parentId);
+  }
+
+  const created = (await res.json()) as { id: string; name?: string; webViewLink?: string };
+  return {
+    id: created.id,
+    name: created.name || cleanName,
+    webViewLink: created.webViewLink || buildDriveFolderUrl(created.id),
+  };
+}
+
+/**
  * Uploads A4 formatted HTML (including embedded base64 PNG illustrations) directly to Google Drive
  * as a native Google Docs file (`application/vnd.google-apps.document`) inside the target folder,
  * and returns the Google Docs webViewLink URL.
@@ -199,7 +543,7 @@ export async function uploadHtmlAsGoogleDoc(params: {
 }): Promise<UploadedGoogleDocResult> {
   const { accessToken, title, htmlContent, folderId } = params;
   const cleanTitle = title.trim() || 'เอกสารประกอบการสอน';
-  const cleanFolderId = folderId?.trim() || null;
+  const cleanFolderId = folderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
 
   const metadata: {
     name: string;
@@ -242,43 +586,12 @@ export async function uploadHtmlAsGoogleDoc(params: {
   });
 
   if (!response.ok) {
-    let apiErrorMessage = '';
-    try {
-      const errJson = (await response.json()) as { error?: { message?: string } };
-      apiErrorMessage = errJson?.error?.message || '';
-    } catch {
-      apiErrorMessage = await response.text().catch(() => '');
-    }
-
-    if (response.status === 401) {
-      cachedAccessToken = null;
-      throw new GoogleDriveUploadError(
-        'สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google" เพื่อเชื่อมต่อใหม่แล้วส่งอีกครั้ง',
-        'UNAUTHENTICATED',
-        401
-      );
-    }
-
-    if (response.status === 404) {
-      throw new GoogleDriveUploadError(
-        `ไม่พบโฟลเดอร์ปลายทางใน Google Drive (ID: ${cleanFolderId || '-'}) หรือบัญชี Google นี้ยังไม่ได้รับสิทธิ์เข้าถึงโฟลเดอร์ดังกล่าว`,
-        'FOLDER_NOT_FOUND',
-        404
-      );
-    }
-
-    if (response.status === 403) {
-      throw new GoogleDriveUploadError(
-        `บัญชี Google นี้ไม่มีสิทธิ์แก้ไข/เพิ่มไฟล์ในโฟลเดอร์ Google Drive ปลายทาง กรุณาตรวจสอบสิทธิ์ Editor ของโฟลเดอร์ (${apiErrorMessage || '403 Forbidden'})`,
-        'FORBIDDEN',
-        403
-      );
-    }
-
-    throw new GoogleDriveUploadError(
-      `ไม่สามารถส่งเอกสารไปยัง Google Drive ได้ (${response.status}): ${apiErrorMessage || 'เกิดข้อผิดพลาดไม่ทราบสาเหตุ'}`,
-      'UPLOAD_FAILED',
-      response.status
+    const apiErrorMessage = await extractDriveApiErrorMessage(response);
+    throwMappedDriveError(
+      response.status,
+      apiErrorMessage,
+      'ไม่สามารถส่งเอกสารไปยัง Google Drive ได้',
+      cleanFolderId
     );
   }
 
@@ -311,7 +624,8 @@ export async function uploadHtmlAsGoogleDoc(params: {
 
 /**
  * Deletes (or moves to Trash if permanent delete is restricted in a Shared Drive)
- * a Google Docs file on Google Drive using the user's OAuth access token.
+ * a file on Google Drive using the user's OAuth access token.
+ * Must only be invoked after explicit user confirmation.
  */
 export async function deleteGoogleDriveFile(params: {
   accessToken: string;
@@ -320,7 +634,7 @@ export async function deleteGoogleDriveFile(params: {
   const { accessToken, fileId } = params;
   const cleanId = fileId.trim();
   if (!cleanId) {
-    throw new GoogleDriveUploadError('ไม่พบรหัสไฟล์ Google Docs ที่ต้องการลบ', 'UPLOAD_FAILED');
+    throw new GoogleDriveUploadError('ไม่พบรหัสไฟล์ Google Drive ที่ต้องการลบ', 'UPLOAD_FAILED');
   }
 
   const fileUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanId)}?supportsAllDrives=true`;
@@ -375,14 +689,7 @@ export async function deleteGoogleDriveFile(params: {
       );
     }
 
-    let trashErrMsg = '';
-    try {
-      const errJson = (await trashRes.json()) as { error?: { message?: string } };
-      trashErrMsg = errJson?.error?.message || '';
-    } catch {
-      trashErrMsg = await trashRes.text().catch(() => '');
-    }
-
+    const trashErrMsg = await extractDriveApiErrorMessage(trashRes);
     throw new GoogleDriveUploadError(
       `บัญชี Google นี้ไม่มีสิทธิ์ลบไฟล์บน Google Drive (${trashErrMsg || '403 Forbidden'}) — คุณสามารถเลือก "ลบเฉพาะลิงก์ออกจากหน้าจอ" แทนได้`,
       'FORBIDDEN',
@@ -390,14 +697,7 @@ export async function deleteGoogleDriveFile(params: {
     );
   }
 
-  let errMsg = '';
-  try {
-    const errJson = (await deleteRes.json()) as { error?: { message?: string } };
-    errMsg = errJson?.error?.message || '';
-  } catch {
-    errMsg = await deleteRes.text().catch(() => '');
-  }
-
+  const errMsg = await extractDriveApiErrorMessage(deleteRes);
   throw new GoogleDriveUploadError(
     `ไม่สามารถลบไฟล์บน Google Drive ได้ (${deleteRes.status}): ${errMsg || 'เกิดข้อผิดพลาดไม่ทราบสาเหตุ'}`,
     'UPLOAD_FAILED',
@@ -413,11 +713,10 @@ export async function ensureDriveSubfolder(params: {
   folderName: string;
   parentFolderId?: string | null;
 }): Promise<string> {
-  const { accessToken, folderName, parentFolderId } = params;
-  const safeName = folderName.trim().replace(/'/g, "\\'");
-  const parentClause = parentFolderId?.trim()
-    ? ` and '${parentFolderId.trim()}' in parents`
-    : '';
+  const { accessToken, folderName } = params;
+  const resolvedParentId = params.parentFolderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
+  const safeName = folderName.trim().replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const parentClause = resolvedParentId ? ` and '${resolvedParentId}' in parents` : '';
   const query = `mimeType = 'application/vnd.google-apps.folder' and name = '${safeName}' and trashed = false${parentClause}`;
 
   const searchUrl =
@@ -448,8 +747,8 @@ export async function ensureDriveSubfolder(params: {
     name: folderName.trim(),
     mimeType: 'application/vnd.google-apps.folder',
   };
-  if (parentFolderId?.trim()) {
-    createBody.parents = [parentFolderId.trim()];
+  if (resolvedParentId) {
+    createBody.parents = [resolvedParentId];
   }
 
   const createRes = await fetch(
@@ -465,6 +764,7 @@ export async function ensureDriveSubfolder(params: {
   );
 
   if (!createRes.ok) {
+    const apiErr = await extractDriveApiErrorMessage(createRes);
     if (createRes.status === 401) {
       cachedAccessToken = null;
       throw new GoogleDriveUploadError(
@@ -473,10 +773,16 @@ export async function ensureDriveSubfolder(params: {
         401
       );
     }
-    // Fallback to parentFolderId if subfolder creation is restricted
-    if (parentFolderId?.trim()) return parentFolderId.trim();
+    if (createRes.status === 403 || createRes.status === 404) {
+      throwMappedDriveError(
+        createRes.status,
+        apiErr,
+        `ไม่สามารถสร้างโฟลเดอร์ย่อย "${folderName}" ในโฟลเดอร์ปลายทางได้`,
+        resolvedParentId
+      );
+    }
     throw new GoogleDriveUploadError(
-      `ไม่สามารถสร้างโฟลเดอร์ "${folderName}" บน Google Drive ได้ (${createRes.status})`,
+      `ไม่สามารถสร้างโฟลเดอร์ "${folderName}" บน Google Drive ได้ (${createRes.status}): ${apiErr || 'ไม่ทราบสาเหตุ'}`,
       'UPLOAD_FAILED',
       createRes.status
     );
@@ -487,7 +793,8 @@ export async function ensureDriveSubfolder(params: {
 }
 
 /**
- * Resolves the `รหัสวิชา / สัปดาห์ที่ X` nested folder structure inside the user's Root Folder.
+ * Resolves the `รหัสวิชา / สัปดาห์ที่ X` nested folder structure inside the user's Root Folder
+ * (defaults to DEFAULT_DRIVE_FOLDER_ID when rootFolderId is not specified).
  */
 export async function ensureCourseWeekDriveFolder(params: {
   accessToken: string;
@@ -495,12 +802,13 @@ export async function ensureCourseWeekDriveFolder(params: {
   courseFolderName: string;
   weekFolderName?: string | null;
 }): Promise<{ folderId: string; folderPath: string }> {
-  const { accessToken, rootFolderId, courseFolderName, weekFolderName } = params;
+  const { accessToken, courseFolderName, weekFolderName } = params;
+  const resolvedRootId = params.rootFolderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
   const cleanCourse = courseFolderName.trim() || 'รายวิชาทั่วไป';
   const courseId = await ensureDriveSubfolder({
     accessToken,
     folderName: cleanCourse,
-    parentFolderId: rootFolderId,
+    parentFolderId: resolvedRootId,
   });
 
   if (weekFolderName?.trim()) {
@@ -517,7 +825,8 @@ export async function ensureCourseWeekDriveFolder(params: {
 }
 
 /**
- * Uploads a binary file (e.g., .pptx presentation) to Google Drive inside the target folder.
+ * Uploads any binary or text file (e.g., .pptx, .pdf, .docx, .txt, .json) to Google Drive inside the target folder
+ * using spec-compliant RFC 2387 `multipart/related` framing (required by Drive REST API v3 uploadType=multipart).
  * Optionally set `targetMimeType` (e.g. 'application/vnd.google-apps.presentation') to convert on Drive.
  */
 export async function uploadBinaryFileToGoogleDrive(params: {
@@ -528,23 +837,32 @@ export async function uploadBinaryFileToGoogleDrive(params: {
   targetMimeType?: string;
   folderId?: string | null;
 }): Promise<UploadedGoogleDocResult> {
-  const { accessToken, fileName, blob, mimeType, targetMimeType, folderId } = params;
-  const resolvedTargetMime = targetMimeType || mimeType;
+  const { accessToken, fileName, blob, mimeType, targetMimeType } = params;
+  const cleanFolderId = params.folderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
+  const resolvedSourceMime = mimeType || blob.type || 'application/octet-stream';
+  const resolvedTargetMime = targetMimeType || resolvedSourceMime;
+
   const metadata: { name: string; mimeType: string; parents?: string[] } = {
     name: fileName,
     mimeType: resolvedTargetMime,
   };
-  if (folderId?.trim()) {
-    metadata.parents = [folderId.trim()];
+  if (cleanFolderId) {
+    metadata.parents = [cleanFolderId];
   }
 
-  const uploadBlob = blob.type === mimeType ? blob : new Blob([blob], { type: mimeType });
-  const form = new FormData();
-  form.append(
-    'metadata',
-    new Blob([JSON.stringify(metadata)], { type: 'application/json; charset=UTF-8' })
+  const boundary = `-------drive_bin_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const multipartBody = new Blob(
+    [
+      `--${boundary}\r\n`,
+      'Content-Type: application/json; charset=UTF-8\r\n\r\n',
+      JSON.stringify(metadata),
+      `\r\n--${boundary}\r\n`,
+      `Content-Type: ${resolvedSourceMime}\r\n\r\n`,
+      blob,
+      `\r\n--${boundary}--\r\n`,
+    ],
+    { type: `multipart/related; boundary=${boundary}` }
   );
-  form.append('file', uploadBlob, fileName);
 
   const response = await fetch(
     'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink,parents',
@@ -552,24 +870,19 @@ export async function uploadBinaryFileToGoogleDrive(params: {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
       },
-      body: form,
+      body: multipartBody,
     }
   );
 
   if (!response.ok) {
-    if (response.status === 401) {
-      cachedAccessToken = null;
-      throw new GoogleDriveUploadError(
-        'สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google" เพื่อเชื่อมต่อใหม่',
-        'UNAUTHENTICATED',
-        401
-      );
-    }
-    throw new GoogleDriveUploadError(
-      `ไม่สามารถอัปโหลดไฟล์ "${fileName}" ไปยัง Google Drive ได้ (${response.status})`,
-      'UPLOAD_FAILED',
-      response.status
+    const apiErr = await extractDriveApiErrorMessage(response);
+    throwMappedDriveError(
+      response.status,
+      apiErr,
+      `ไม่สามารถอัปโหลดไฟล์ "${fileName}" ไปยัง Google Drive ได้`,
+      cleanFolderId
     );
   }
 
@@ -579,17 +892,27 @@ export async function uploadBinaryFileToGoogleDrive(params: {
     webViewLink?: string;
     parents?: string[];
   };
+
+  if (!created?.id) {
+    throw new GoogleDriveUploadError(
+      'Google Drive ไม่ได้ส่งรหัสไฟล์กลับมาหลังอัปโหลด',
+      'UPLOAD_FAILED',
+      response.status
+    );
+  }
+
   const fallbackLink =
     resolvedTargetMime === 'application/vnd.google-apps.presentation'
       ? `https://docs.google.com/presentation/d/${created.id}/edit`
-      : `https://drive.google.com/file/d/${created.id}/view`;
+      : resolvedTargetMime === 'application/vnd.google-apps.document'
+        ? `https://docs.google.com/document/d/${created.id}/edit`
+        : `https://drive.google.com/file/d/${created.id}/view`;
+
   return {
     id: created.id,
     name: created.name || fileName,
     webViewLink: created.webViewLink || fallbackLink,
-    folderId: created.parents?.[0] || folderId || null,
+    folderId: created.parents?.[0] || cleanFolderId,
     uploadedAt: new Date().toISOString(),
   };
 }
-
-

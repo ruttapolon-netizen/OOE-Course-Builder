@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { analyzeCloLoSloAlignment } from './server/cloLoSloAnalyzer.ts';
 import { extractSyllabusDocument, extractTqfDocument } from './server/extractors.ts';
+import { hasGeminiApiKey } from './server/geminiClient.ts';
 import {
   generateSingleIllustration,
   generateTextbookBlueprint,
@@ -81,7 +82,7 @@ function cleanupOldJobs() {
 app.use(express.json({ limit: '31mb' }));
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, hasApiKey: Boolean(process.env.GEMINI_API_KEY) });
+  res.json({ ok: true, hasApiKey: hasGeminiApiKey() });
 });
 
 app.get('/api/jobs/:jobId', (req, res) => {

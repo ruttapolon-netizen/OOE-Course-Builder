@@ -12,23 +12,13 @@ import type {
   WeeklyObeAnalysisRow,
 } from '../src/types/document.ts';
 import { normalizeThaiAcademicMarkdown } from '../src/utils/thaiTypography.ts';
+import { getGeminiClient } from './geminiClient.ts';
 
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error('ไม่พบ GEMINI_API_KEY ในระบบ กรุณาตรวจสอบการตั้งค่า Secrets');
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return getGeminiClient();
 }
 
 /**

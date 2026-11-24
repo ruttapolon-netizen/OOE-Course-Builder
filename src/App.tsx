@@ -143,6 +143,8 @@ function loadInitialProjectState(): StudioProjectState {
       driveSettings: {
         ...DEFAULT_DRIVE_SETTINGS,
         ...(parsed.driveSettings || {}),
+        rootFolderId: parsed.driveSettings?.rootFolderId?.trim() || DEFAULT_DRIVE_FOLDER_ID,
+        rootFolderInput: parsed.driveSettings?.rootFolderInput?.trim() || DEFAULT_DRIVE_FOLDER_URL,
       },
       weeklyData: parsed.weeklyData && typeof parsed.weeklyData === 'object' ? parsed.weeklyData : {},
       driveRecords: Array.isArray(parsed.driveRecords) ? parsed.driveRecords : [],
@@ -1164,7 +1166,7 @@ export default function App() {
 
       const { folderId, folderPath } = await ensureCourseWeekDriveFolder({
         accessToken: token,
-        rootFolderId: project.driveSettings.rootFolderId || null,
+        rootFolderId: project.driveSettings.rootFolderId || DEFAULT_DRIVE_FOLDER_ID,
         courseFolderName,
         weekFolderName,
       });
@@ -1274,7 +1276,7 @@ export default function App() {
 
     const { folderId, folderPath } = await ensureCourseWeekDriveFolder({
       accessToken: token,
-      rootFolderId: project.driveSettings.rootFolderId || null,
+      rootFolderId: project.driveSettings.rootFolderId || DEFAULT_DRIVE_FOLDER_ID,
       courseFolderName,
       weekFolderName,
     });
@@ -2547,7 +2549,7 @@ export default function App() {
         onClose={() => setPreviewTarget(null)}
       />
 
-      {/* Google Drive Settings Modal */}
+      {/* Google Drive Settings & Read/Write Explorer Modal */}
       <DriveSettingsModal
         isOpen={driveModalOpen}
         onClose={() => setDriveModalOpen(false)}
@@ -2565,6 +2567,15 @@ export default function App() {
         authError={driveAuthError}
         onSignIn={handleDriveSignIn}
         onSignOut={handleDriveSignOut}
+        onTokenExpired={() => setDriveHasToken(false)}
+        onImportDriveFileAsTqf={(file) => {
+          handleGoToStage(1);
+          void handleSelectTqfFile(file);
+        }}
+        onImportDriveFileAsSyllabus={(file) => {
+          handleGoToStage(2);
+          void handleSelectSyllabusFile(file);
+        }}
       />
 
       {/* Reset Confirmation Modal (never window.confirm) */}
