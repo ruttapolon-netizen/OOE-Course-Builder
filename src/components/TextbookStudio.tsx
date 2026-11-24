@@ -139,6 +139,28 @@ const GoogleGLogo: React.FC<{ className?: string }> = ({ className = 'w-4 h-4 sh
   </svg>
 );
 
+const TEXTBOOK_BLOOM_OPTIONS = [
+  { id: 'Remember (จำ)', short: 'Remember', th: 'จำ' },
+  { id: 'Understand (เข้าใจ)', short: 'Understand', th: 'เข้าใจ' },
+  { id: 'Apply (ประยุกต์ใช้)', short: 'Apply', th: 'ประยุกต์ใช้' },
+  { id: 'Analyze (วิเคราะห์)', short: 'Analyze', th: 'วิเคราะห์' },
+  { id: 'Evaluate (ประเมินค่า)', short: 'Evaluate', th: 'ประเมินค่า' },
+  { id: 'Create (สร้างสรรค์)', short: 'Create', th: 'สร้างสรรค์' },
+];
+
+const DEFAULT_TEXTBOOK_BLOOM_LEVELS = [
+  'Understand (เข้าใจ)',
+  'Apply (ประยุกต์ใช้)',
+  'Analyze (วิเคราะห์)',
+];
+
+const TEXTBOOK_AUDIENCE_LANGUAGE_PRESETS = [
+  'ภาษาไทยวิชาการเข้าใจง่าย กระชับ เป็นระบบ เหมาะกับนักศึกษา',
+  'ภาษาไทยร่วมสมัย เป็นกันเอง ยกตัวอย่างใกล้ตัว Gen Z',
+  'ภาษาไทยเชิงปฏิบัติการ ตรงประเด็น เหมาะกับวัยทำงาน/ผู้บริหาร',
+  'สองภาษา (ไทย–อังกฤษ) พร้อมศัพท์เทคนิคและคำอธิบายเชิงลึก',
+];
+
 const LANGUAGE_OPTIONS = [
   'ภาษาไทยเชิงวิชาการที่อ่านง่าย (ใช้ศัพท์เทคนิคภาษาอังกฤษกำกับในวงเล็บ)',
   'ภาษาไทยร่วมสมัย เป็นกันเองแต่ถูกต้องตามหลักวิชาการ',
@@ -944,6 +966,29 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       initialConfig?.learnerAudience ??
       AUDIENCE_OPTIONS[0]
   );
+  const [bloomTaxonomyLevels, setBloomTaxonomyLevels] = useState<string[]>(() => {
+    const saved =
+      generatedTextbook?.preferences?.bloomTaxonomyLevels ?? initialConfig?.bloomTaxonomyLevels;
+    return Array.isArray(saved) && saved.length > 0
+      ? [...saved]
+      : [...DEFAULT_TEXTBOOK_BLOOM_LEVELS];
+  });
+  const [targetAudienceLanguage, setTargetAudienceLanguage] = useState<string>(
+    generatedTextbook?.preferences?.targetAudienceLanguage ??
+      initialConfig?.targetAudienceLanguage ??
+      TEXTBOOK_AUDIENCE_LANGUAGE_PRESETS[0]
+  );
+  const toggleTextbookBloomLevel = (levelId: string) => {
+    setBloomTaxonomyLevels((prev) => {
+      const current = prev.length > 0 ? prev : [...DEFAULT_TEXTBOOK_BLOOM_LEVELS];
+      const exists = current.includes(levelId);
+      if (exists && current.length <= 1) {
+        return current;
+      }
+      const next = exists ? current.filter((item) => item !== levelId) : [...current, levelId];
+      return TEXTBOOK_BLOOM_OPTIONS.map((o) => o.id).filter((id) => next.includes(id));
+    });
+  };
   const [targetPages, setTargetPages] = useState<number>(
     Math.max(
       20,
@@ -1181,6 +1226,8 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       preferences: {
         communicationLanguage,
         learnerAudience,
+        bloomTaxonomyLevels,
+        targetAudienceLanguage,
         targetPages,
         additionalNotes,
         integrateTqfMismatch,
@@ -1415,6 +1462,8 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       closAndIndicators: (wRec?.closAndIndicators || defaultClosForWeek(weekIdx)).trim(),
       communicationLanguage,
       learnerAudience,
+      bloomTaxonomyLevels,
+      targetAudienceLanguage,
       targetPages: safePages,
       additionalNotes: mergedNotes,
       referenceSummary: `มคอ.3 (${tqfFileName}) และ Course Schedule (${syllabusFileName})`,
@@ -2540,6 +2589,8 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       preferences: {
         communicationLanguage,
         learnerAudience,
+        bloomTaxonomyLevels,
+        targetAudienceLanguage,
         targetPages,
         additionalNotes,
         integrateTqfMismatch,
@@ -2652,6 +2703,18 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
     setCommunicationLanguage(project.preferences.communicationLanguage);
     setLearnerAudience(project.preferences.learnerAudience);
+    if (
+      Array.isArray(project.preferences.bloomTaxonomyLevels) &&
+      project.preferences.bloomTaxonomyLevels.length > 0
+    ) {
+      setBloomTaxonomyLevels([...project.preferences.bloomTaxonomyLevels]);
+    }
+    if (
+      typeof project.preferences.targetAudienceLanguage === 'string' &&
+      project.preferences.targetAudienceLanguage.trim()
+    ) {
+      setTargetAudienceLanguage(project.preferences.targetAudienceLanguage);
+    }
     setTargetPages(Math.max(20, project.preferences.targetPages));
     setAdditionalNotes(project.preferences.additionalNotes);
     setIntegrateTqfMismatch(project.preferences.integrateTqfMismatch);
@@ -3036,6 +3099,77 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
               onChange={(e) => setAdditionalNotes(e.target.value)}
               placeholder="เช่น เน้นกรณีศึกษาไทย, กฎหมาย PDPA..."
               className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
+            />
+          </div>
+        </div>
+
+        {/* Bloom's Taxonomy & Target Audience Language Style Controls (Stage 5) */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-4 border-t border-slate-200">
+          <div className="lg:col-span-6 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs font-semibold text-slate-700">
+                กำหนดเนื้อหาตาม Bloom&apos;s Taxonomy
+              </label>
+              <span className="text-[11px] text-slate-500 tabular-nums">
+                เลือกแล้ว {bloomTaxonomyLevels.length}/6 ระดับ
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+              {TEXTBOOK_BLOOM_OPTIONS.map((opt) => {
+                const active = bloomTaxonomyLevels.includes(opt.id);
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => toggleTextbookBloomLevel(opt.id)}
+                    className={`px-2.5 py-2 rounded-lg border text-xs text-left cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-blue-50 border-blue-600 text-blue-900 font-semibold'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="truncate">
+                      {opt.short} ({opt.th})
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[11px] text-slate-500">
+              AI จะออกแบบความลึกของเนื้อหา กรณีศึกษา คำถามชวนคิด และแบบฝึกหัดให้ไต่ระดับตาม Bloom&apos;s Taxonomy ที่เลือก
+            </p>
+          </div>
+
+          <div className="lg:col-span-6 space-y-2">
+            <label
+              htmlFor="tb-target-audience-lang"
+              className="block text-xs font-semibold text-slate-700"
+            >
+              ภาษาที่ใช้กับกลุ่มเป้าหมาย
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+              {TEXTBOOK_AUDIENCE_LANGUAGE_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setTargetAudienceLanguage(preset)}
+                  className={`px-2.5 py-1.5 rounded-lg border text-[11px] text-left leading-snug cursor-pointer transition-colors ${
+                    targetAudienceLanguage === preset
+                      ? 'bg-teal-50 border-teal-600 text-teal-900 font-semibold'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+            <input
+              id="tb-target-audience-lang"
+              type="text"
+              value={targetAudienceLanguage}
+              onChange={(e) => setTargetAudienceLanguage(e.target.value)}
+              placeholder="หรือพิมพ์ระบุระดับภาษา/สำนวนที่เหมาะกับกลุ่มเป้าหมายเอง..."
+              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
             />
           </div>
         </div>

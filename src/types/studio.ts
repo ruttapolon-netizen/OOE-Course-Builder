@@ -144,6 +144,8 @@ export interface SlideThemeConfig {
 
 export interface SlideDesignConfig {
   audience: string;
+  languageStyle?: string;
+  bloomLevels?: string[];
   durationMinutes: number;
   targetSlideCount: number;
   theme: SlideThemeConfig;
@@ -272,10 +274,19 @@ export interface Stage7LessonPlanData {
 /* ============================================================
    STAGE 8: PRE-TEST & POST-TEST
    ============================================================ */
+export type ExamDifficultyLabel = 'ง่าย' | 'ปานกลาง' | 'ยาก';
+
+export interface Stage8QuestionConfig {
+  easyCount: number;
+  mediumCount: number;
+  hardCount: number;
+}
+
 export interface ExamQuestion {
   id: string;
   questionNumber: number;
   type: 'mcq' | 'essay';
+  difficulty?: ExamDifficultyLabel;
   sloCode: string;
   bloomLevel: string;
   prompt: string;
@@ -290,6 +301,7 @@ export interface Stage8AssessmentData {
   weekLabel: string;
   topicTitle: string;
   instructions: string;
+  questionConfig?: Stage8QuestionConfig;
   preTest: ExamQuestion[];
   postTest: ExamQuestion[];
   scoringGuide: string;

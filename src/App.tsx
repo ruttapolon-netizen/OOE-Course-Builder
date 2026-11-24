@@ -48,6 +48,7 @@ import {
   type Stage6SlidesData,
   type Stage7LessonPlanData,
   type Stage8AssessmentData,
+  type Stage8QuestionConfig,
   type Stage9ActivityData,
   type Stage10VideoPackageData,
   type StageNumber,
@@ -841,11 +842,19 @@ export default function App() {
     }
   };
 
-  const handleGenerateStage8 = async () => {
+  const handleGenerateStage8 = async (questionConfig?: Stage8QuestionConfig) => {
     if (!project.tqfData) return;
+    const cfg: Stage8QuestionConfig = questionConfig || {
+      easyCount: 2,
+      mediumCount: 2,
+      hardCount: 1,
+    };
+    const total = cfg.easyCount + cfg.mediumCount + cfg.hardCount;
     setGeneratingStage(8);
     setGenError(null);
-    setGenStageMsg(`กำลังสร้างชุดข้อสอบ Pre-test และ Post-test สัปดาห์ที่ ${selectedWeek}...`);
+    setGenStageMsg(
+      `กำลังสร้างชุดข้อสอบ Pre-test และ Post-test ชุดละ ${total} ข้อ (ง่าย ${cfg.easyCount} / ปานกลาง ${cfg.mediumCount} / ยาก ${cfg.hardCount}) สัปดาห์ที่ ${selectedWeek}...`
+    );
     try {
       const data = await runStudioJob<Stage8AssessmentData>(
         '/api/studio/stage8-assessment',
@@ -855,6 +864,7 @@ export default function App() {
           stage3Mapping: project.stage3Mapping,
           stage5Textbook: currentWeekBundle.stage5Textbook,
           weekNumber: selectedWeek,
+          questionConfig: cfg,
         },
         'ไม่สามารถสร้างข้อสอบ Pre-test และ Post-test ได้',
         setGenStageMsg
@@ -2454,7 +2464,7 @@ export default function App() {
               stageMessage={genStageMsg}
               error={genError}
               isManualEditing={manualEditStage === 8}
-              onGenerate={() => void handleGenerateStage8()}
+              onGenerate={(cfg) => void handleGenerateStage8(cfg)}
               onChange={(updated) =>
                 updateWeeklyBundle(selectedWeek, (b) => ({ ...b, stage8Assessment: updated }))
               }

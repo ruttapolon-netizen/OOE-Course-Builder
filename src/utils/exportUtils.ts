@@ -1235,7 +1235,7 @@ export function buildStage8Export(data: Stage8AssessmentData, courseLabel: strin
       .map(
         (q) => `
       <div class="callout">
-        <p style="margin:0 0 4pt 0;text-indent:0;"><strong>ข้อที่ ${q.questionNumber}</strong> [${q.type === 'mcq' ? 'ปรนัย' : 'อัตนัย'} · ${q.points} คะแนน · ${escapeHtml(q.sloCode)} · ${escapeHtml(q.bloomLevel)}]</p>
+        <p style="margin:0 0 4pt 0;text-indent:0;"><strong>ข้อที่ ${q.questionNumber}</strong> [${q.difficulty ? `ระดับ${escapeHtml(q.difficulty)} · ` : ''}${q.type === 'mcq' ? 'ปรนัย' : 'อัตนัย'} · ${q.points} คะแนน · ${escapeHtml(q.sloCode)} · ${escapeHtml(q.bloomLevel)}]</p>
         <p style="margin:0 0 4pt 0;text-indent:0;">${escapeHtml(q.prompt)}</p>
         ${q.choices.length > 0 ? `<ul>${q.choices.map((c) => `<li>${escapeHtml(c)}</li>`).join('')}</ul>` : ''}
         <p style="margin:4pt 0 2pt 0;text-indent:0;"><strong>เฉลย/แนวคำตอบ:</strong> ${escapeHtml(q.correctAnswer)}</p>
@@ -1254,7 +1254,7 @@ export function buildStage8Export(data: Stage8AssessmentData, courseLabel: strin
   `;
 
   const mdQuestion = (q: Stage8AssessmentData['preTest'][number]) =>
-    `### ข้อที่ ${q.questionNumber} (${q.type === 'mcq' ? 'ปรนัย' : 'อัตนัย'} · ${q.points} คะแนน · ${q.sloCode} · ${q.bloomLevel})\n${q.prompt}\n${q.choices.map((c) => `- ${c}`).join('\n')}\n- **เฉลย:** ${q.correctAnswer}\n- **เหตุผล:** ${q.explanation}`;
+    `### ข้อที่ ${q.questionNumber} (${q.difficulty ? `ระดับ${q.difficulty} · ` : ''}${q.type === 'mcq' ? 'ปรนัย' : 'อัตนัย'} · ${q.points} คะแนน · ${q.sloCode} · ${q.bloomLevel})\n${q.prompt}\n${q.choices.map((c) => `- ${c}`).join('\n')}\n- **เฉลย:** ${q.correctAnswer}\n- **เหตุผล:** ${q.explanation}`;
 
   const md = [
     `# ชุดข้อสอบ Pre-test และ Post-test — ${data.weekLabel}: ${data.topicTitle}`,

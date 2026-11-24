@@ -251,6 +251,8 @@ export interface TextbookInputConfig {
   closAndIndicators: string;
   communicationLanguage: string;
   learnerAudience: string;
+  bloomTaxonomyLevels?: string[];
+  targetAudienceLanguage?: string;
   targetPages: number;
   additionalNotes: string;
   referenceSummary: string;
@@ -318,6 +320,8 @@ export interface UploadedGoogleDocEntry {
 export interface Step4ProjectPreferences {
   communicationLanguage: string;
   learnerAudience: string;
+  bloomTaxonomyLevels?: string[];
+  targetAudienceLanguage?: string;
   targetPages: number;
   additionalNotes: string;
   integrateTqfMismatch: boolean;

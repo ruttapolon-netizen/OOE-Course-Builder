@@ -30,6 +30,7 @@ import type {
   Stage3MappingData,
   Stage4CourseOutlineData,
   Stage6SlidesData,
+  Stage8QuestionConfig,
   StageNumber,
   SyllabusExtractedData,
   TextbookBlueprintData,
@@ -752,13 +753,13 @@ app.post('/api/studio/stage6-slides', (req, res) => {
     return;
   }
   const slideCount = Math.min(
-    45,
-    Math.max(12, Number(body.designConfig?.targetSlideCount || body.targetSlideCount) || 26)
+    60,
+    Math.max(5, Number(body.designConfig?.targetSlideCount || body.targetSlideCount) || 26)
   );
   startStudioAsyncJob(
     res,
     `week_${body.weekNumber}_slides.json`,
-    `กำลังออกแบบสไลด์ 16:9 จำนวน ${slideCount} แผ่น พร้อมภาพ CC0 สำหรับสัปดาห์ที่ ${body.weekNumber}...`,
+    `กำลังออกแบบสไลด์ 16:9 จำนวน ${slideCount} หน้า พร้อมภาพ CC0 สำหรับสัปดาห์ที่ ${body.weekNumber}...`,
     (onStage) =>
       generateStage6Slides({
         tqf: body.tqfData ?? null,
@@ -816,15 +817,34 @@ app.post('/api/studio/stage8-assessment', (req, res) => {
     stage3Mapping?: Stage3MappingData | null;
     stage5Textbook?: TextbookGeneratedData | null;
     weekNumber?: number;
+    questionConfig?: Stage8QuestionConfig;
   };
   if (!body?.tqfData || !body?.weekNumber) {
     res.status(400).json({ error: 'ข้อมูลไม่ครบถ้วนสำหรับสร้างชุดข้อสอบ Pre-test และ Post-test' });
     return;
   }
+
+  const clampQ = (val: unknown, fallback: number) => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(20, Math.max(0, Math.round(n)));
+  };
+  const rawCfg = body.questionConfig;
+  const easyCount = rawCfg ? clampQ(rawCfg.easyCount, 2) : 2;
+  const mediumCount = rawCfg ? clampQ(rawCfg.mediumCount, 2) : 2;
+  const hardCount = rawCfg ? clampQ(rawCfg.hardCount, 1) : 1;
+  const totalQ = easyCount + mediumCount + hardCount;
+  if (totalQ < 1) {
+    res.status(400).json({ error: 'กรุณาระบุจำนวนข้อสอบอย่างน้อย 1 ข้อ (ง่าย ปานกลาง หรือยาก)' });
+    return;
+  }
+
+  const normalizedConfig: Stage8QuestionConfig = { easyCount, mediumCount, hardCount };
+
   startStudioAsyncJob(
     res,
     `week_${body.weekNumber}_pre_post_test.json`,
-    `กำลังสร้างข้อสอบ Pre-test และ Post-test พร้อมเฉลย สำหรับสัปดาห์ที่ ${body.weekNumber}...`,
+    `กำลังสร้างข้อสอบ Pre-test และ Post-test ชุดละ ${totalQ} ข้อ (ง่าย ${easyCount} / ปานกลาง ${mediumCount} / ยาก ${hardCount}) สำหรับสัปดาห์ที่ ${body.weekNumber}...`,
     (onStage) =>
       generateStage8PrePostTest({
         tqf: body.tqfData!,
@@ -832,6 +852,7 @@ app.post('/api/studio/stage8-assessment', (req, res) => {
         stage3: body.stage3Mapping ?? null,
         stage5Textbook: body.stage5Textbook ?? null,
         weekNumber: body.weekNumber!,
+        questionConfig: normalizedConfig,
         onStage,
       }),
     'เกิดข้อผิดพลาดในการสร้างชุดข้อสอบ Pre-test และ Post-test'

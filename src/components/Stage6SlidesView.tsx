@@ -97,6 +97,28 @@ const AUDIENCE_PRESETS = [
   'ผู้บริหาร',
 ];
 
+const BLOOM_TAXONOMY_OPTIONS = [
+  { id: 'Remember (จำ)', short: 'Remember', th: 'จำ' },
+  { id: 'Understand (เข้าใจ)', short: 'Understand', th: 'เข้าใจ' },
+  { id: 'Apply (ประยุกต์ใช้)', short: 'Apply', th: 'ประยุกต์ใช้' },
+  { id: 'Analyze (วิเคราะห์)', short: 'Analyze', th: 'วิเคราะห์' },
+  { id: 'Evaluate (ประเมินค่า)', short: 'Evaluate', th: 'ประเมินค่า' },
+  { id: 'Create (สร้างสรรค์)', short: 'Create', th: 'สร้างสรรค์' },
+];
+
+const DEFAULT_SLIDE_BLOOM_LEVELS = [
+  'Understand (เข้าใจ)',
+  'Apply (ประยุกต์ใช้)',
+  'Analyze (วิเคราะห์)',
+];
+
+const SLIDE_LANGUAGE_STYLE_PRESETS = [
+  'ภาษาไทยร่วมสมัย กระชับ เข้าใจง่าย เหมาะกับกลุ่มเป้าหมาย',
+  'ภาษาไทยเชิงวิชาการ เป็นระบบ พร้อมศัพท์เทคนิคภาษาอังกฤษกำกับ',
+  'ภาษาไทยเชิงปฏิบัติการ ตรงประเด็น เหมาะกับวัยทำงาน/ผู้บริหาร',
+  'สองภาษา (ไทย–อังกฤษ) เน้นคำศัพท์สากลในสายอาชีพ',
+];
+
 const LAYOUT_OPTIONS: Array<{ id: SlideLayoutType; label: string }> = [
   { id: 'title', label: 'หน้าปก (Title)' },
   { id: 'two-column', label: '2 คอลัมน์ (40/60)' },
@@ -133,8 +155,10 @@ function getDefaultDesignConfig(slideCount: number): SlideDesignConfig {
   const preset = SLIDE_THEME_PRESETS['modern-academic'];
   return {
     audience: 'Gen Z ปริญญาตรี ปี 1',
+    languageStyle: SLIDE_LANGUAGE_STYLE_PRESETS[0],
+    bloomLevels: [...DEFAULT_SLIDE_BLOOM_LEVELS],
     durationMinutes: 90,
-    targetSlideCount: Math.min(45, Math.max(12, slideCount || 26)),
+    targetSlideCount: Math.min(60, Math.max(5, slideCount || 26)),
     theme: {
       presetId: 'modern-academic',
       primaryHex: preset.primaryHex,
@@ -196,7 +220,15 @@ export function Stage6SlidesView({
   // Design Configuration State
   const [designConfig, setDesignConfig] = useState<SlideDesignConfig>(() =>
     data?.designConfig
-      ? { ...data.designConfig, theme: { ...data.designConfig.theme } }
+      ? {
+          ...data.designConfig,
+          languageStyle: data.designConfig.languageStyle || SLIDE_LANGUAGE_STYLE_PRESETS[0],
+          bloomLevels:
+            Array.isArray(data.designConfig.bloomLevels) && data.designConfig.bloomLevels.length > 0
+              ? [...data.designConfig.bloomLevels]
+              : [...DEFAULT_SLIDE_BLOOM_LEVELS],
+          theme: { ...data.designConfig.theme },
+        }
       : getDefaultDesignConfig(targetSlideCount || 26)
   );
 
@@ -251,6 +283,11 @@ export function Stage6SlidesView({
     if (data?.designConfig) {
       setDesignConfig({
         ...data.designConfig,
+        languageStyle: data.designConfig.languageStyle || SLIDE_LANGUAGE_STYLE_PRESETS[0],
+        bloomLevels:
+          Array.isArray(data.designConfig.bloomLevels) && data.designConfig.bloomLevels.length > 0
+            ? [...data.designConfig.bloomLevels]
+            : [...DEFAULT_SLIDE_BLOOM_LEVELS],
         theme: { ...data.designConfig.theme },
       });
     }
@@ -259,6 +296,23 @@ export function Stage6SlidesView({
     setDriveUploadSuccessMsg(null);
     setDriveUploadError(null);
   }, [data?.generatedAt, weekNumber]);
+
+  const toggleBloomLevel = (levelId: string) => {
+    setDesignConfig((prev) => {
+      const current =
+        Array.isArray(prev.bloomLevels) && prev.bloomLevels.length > 0
+          ? prev.bloomLevels
+          : [...DEFAULT_SLIDE_BLOOM_LEVELS];
+      const exists = current.includes(levelId);
+      if (exists && current.length <= 1) {
+        return prev; // Keep at least 1 Bloom level selected
+      }
+      const next = exists ? current.filter((item) => item !== levelId) : [...current, levelId];
+      // Preserve canonical Bloom's Taxonomy order
+      const ordered = BLOOM_TAXONOMY_OPTIONS.map((o) => o.id).filter((id) => next.includes(id));
+      return { ...prev, bloomLevels: ordered };
+    });
+  };
 
   const availableWeeks = useMemo<Stage6ParsedWeekOption[]>(() => {
     if (customParsedDoc && customParsedDoc.weeks.length > 0) {
@@ -935,6 +989,75 @@ export function Stage6SlidesView({
                 />
               </div>
 
+              {/* Target-Audience Language Style */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-700">
+                  ภาษาที่ใช้กับกลุ่มเป้าหมาย
+                </label>
+                <div className="grid grid-cols-1 gap-1.5">
+                  {SLIDE_LANGUAGE_STYLE_PRESETS.map((langStyle) => (
+                    <button
+                      key={langStyle}
+                      type="button"
+                      onClick={() =>
+                        setDesignConfig((prev) => ({ ...prev, languageStyle: langStyle }))
+                      }
+                      className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium text-left leading-snug cursor-pointer ${
+                        (designConfig.languageStyle || SLIDE_LANGUAGE_STYLE_PRESETS[0]) === langStyle
+                          ? 'bg-teal-50 border-teal-600 text-teal-900 font-semibold'
+                          : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {langStyle}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  value={designConfig.languageStyle || ''}
+                  onChange={(e) =>
+                    setDesignConfig((prev) => ({ ...prev, languageStyle: e.target.value }))
+                  }
+                  placeholder="หรือพิมพ์ระบุระดับภาษา/น้ำเสียงที่ต้องการเอง..."
+                  className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-800"
+                />
+              </div>
+
+              {/* Bloom's Taxonomy Content Levels */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    กำหนดเนื้อหาตาม Bloom&apos;s Taxonomy
+                  </label>
+                  <span className="text-[11px] text-slate-500 tabular-nums">
+                    เลือกแล้ว {(designConfig.bloomLevels || DEFAULT_SLIDE_BLOOM_LEVELS).length}/6
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {BLOOM_TAXONOMY_OPTIONS.map((opt) => {
+                    const active = (
+                      designConfig.bloomLevels || DEFAULT_SLIDE_BLOOM_LEVELS
+                    ).includes(opt.id);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => toggleBloomLevel(opt.id)}
+                        className={`px-2.5 py-1.5 rounded-lg border text-[11px] text-left cursor-pointer transition-colors ${
+                          active
+                            ? 'bg-blue-50 border-blue-600 text-blue-900 font-semibold'
+                            : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="truncate">
+                          {opt.short} ({opt.th})
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Duration & Slide Count */}
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
@@ -959,26 +1082,26 @@ export function Stage6SlidesView({
                 </div>
                 <div className="space-y-1">
                   <label className="text-xs font-semibold text-slate-700 block">
-                    จำนวนสไลด์ (25–30 แนะนำ)
+                    จำนวนหน้าสไลด์ (5–60 หน้า)
                   </label>
                   <input
                     type="number"
-                    min={12}
-                    max={45}
+                    min={5}
+                    max={60}
                     value={designConfig.targetSlideCount}
                     onChange={(e) => {
-                      const val = Math.min(45, Math.max(12, Number(e.target.value) || 26));
+                      const val = Math.min(60, Math.max(5, Number(e.target.value) || 26));
                       setDesignConfig((prev) => ({ ...prev, targetSlideCount: val }));
                       onChangeTargetSlideCount(val);
                     }}
-                    className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-900"
+                    className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-900 tabular-nums"
                   />
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-1.5 text-[11px]">
-                <div className="flex items-center gap-1">
-                  {[20, 25, 28, 30].map((n) => (
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1">
+                  {[10, 15, 20, 25, 30].map((n) => (
                     <button
                       key={n}
                       type="button"
@@ -986,18 +1109,18 @@ export function Stage6SlidesView({
                         setDesignConfig((prev) => ({ ...prev, targetSlideCount: n }));
                         onChangeTargetSlideCount(n);
                       }}
-                      className={`px-2 py-1 rounded border font-semibold cursor-pointer ${
+                      className={`px-2 py-1 rounded border font-semibold cursor-pointer tabular-nums ${
                         designConfig.targetSlideCount === n
                           ? 'bg-blue-700 text-white border-blue-700'
                           : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                       }`}
                     >
-                      {n} แผ่น
+                      {n} หน้า
                     </button>
                   ))}
                 </div>
-                <span className="text-slate-500">
-                  ~{(durationMin / Math.max(1, designConfig.targetSlideCount)).toFixed(1)} น./สไลด์
+                <span className="text-slate-500 tabular-nums">
+                  ~{(durationMin / Math.max(1, designConfig.targetSlideCount)).toFixed(1)} น./หน้า
                 </span>
               </div>
 

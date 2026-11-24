@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   SLIDE_THEME_PRESETS,
+  type ExamDifficultyLabel,
   type SlideDesignConfig,
   type SlideLayoutType,
   type SlidePhaseType,
@@ -10,6 +11,7 @@ import {
   type Stage6SlidesData,
   type Stage7LessonPlanData,
   type Stage8AssessmentData,
+  type Stage8QuestionConfig,
   type Stage9ActivityData,
   type Stage10VideoPackageData,
   type StageNumber,
@@ -613,10 +615,24 @@ export async function generateStage6Slides(params: {
   } = params;
 
   const defaultPreset = SLIDE_THEME_PRESETS['modern-academic'];
+  const defaultBloomLevels = ['Understand (เข้าใจ)', 'Apply (ประยุกต์ใช้)', 'Analyze (วิเคราะห์)'];
+  const resolvedBloomLevels =
+    Array.isArray(designConfig?.bloomLevels) && designConfig.bloomLevels.length > 0
+      ? designConfig.bloomLevels.map((b) => String(b).trim()).filter(Boolean)
+      : defaultBloomLevels;
+  const resolvedLanguageStyle =
+    designConfig?.languageStyle?.trim() ||
+    'ภาษาไทยร่วมสมัย กระชับ เข้าใจง่าย เป็นกันเองแต่ได้สาระวิชาการ';
+
   const effectiveConfig: SlideDesignConfig = {
     audience: designConfig?.audience?.trim() || 'Gen Z ปริญญาตรี ปี 1',
+    languageStyle: resolvedLanguageStyle,
+    bloomLevels: resolvedBloomLevels,
     durationMinutes: Math.min(240, Math.max(30, Number(designConfig?.durationMinutes) || 90)),
-    targetSlideCount: Math.min(45, Math.max(12, Number(designConfig?.targetSlideCount || targetSlideCount) || 26)),
+    targetSlideCount: Math.min(
+      60,
+      Math.max(5, Number(designConfig?.targetSlideCount || targetSlideCount) || 26)
+    ),
     theme: {
       presetId: designConfig?.theme?.presetId || 'modern-academic',
       primaryHex: designConfig?.theme?.primaryHex || defaultPreset.primaryHex,
@@ -635,10 +651,10 @@ export async function generateStage6Slides(params: {
   const wrapMin = Math.max(5, Math.round(duration * (10 / 90)));
   const coreMin = Math.max(15, duration - introMin - workshopMin - wrapMin);
 
-  const introSlides = Math.max(2, Math.round(slideCount * 0.12));
-  const wrapSlides = Math.max(2, Math.round(slideCount * 0.11));
-  const workshopSlides = Math.max(3, Math.round(slideCount * 0.22));
-  const coreSlides = Math.max(5, slideCount - introSlides - workshopSlides - wrapSlides);
+  const introSlides = slideCount <= 8 ? 1 : Math.max(2, Math.round(slideCount * 0.12));
+  const wrapSlides = slideCount <= 8 ? 1 : Math.max(2, Math.round(slideCount * 0.11));
+  const workshopSlides = slideCount <= 8 ? 1 : Math.max(2, Math.round(slideCount * 0.22));
+  const coreSlides = Math.max(2, slideCount - introSlides - workshopSlides - wrapSlides);
 
   const schema = {
     type: Type.OBJECT,
@@ -715,17 +731,20 @@ export async function generateStage6Slides(params: {
     ? buildCourseContextSummary(tqf, syllabus, weekNumber)
     : `บริบทรายวิชาจากเอกสารที่ผู้ใช้นำเข้า:\n${(customSourceText || '').slice(0, 8000)}`;
 
-  const prompt = `จงออกแบบชุดสไลด์ประกอบการสอน 16:9 Widescreen สำหรับสัปดาห์ที่ ${weekNumber} จำนวน ${slideCount} สไลด์ สำหรับเวลาสอนรวม ${duration} นาที (เฉลี่ยประมาณ ${(duration / slideCount).toFixed(1)} นาที/สไลด์)
-กลุ่มเป้าหมายผู้เรียน: "${effectiveConfig.audience}" (ปรับระดับภาษา การยกตัวอย่าง และน้ำเสียงให้โดนใจและเข้าใจง่ายสำหรับกลุ่มนี้)
+  const prompt = `จงออกแบบชุดสไลด์ประกอบการสอน 16:9 Widescreen สำหรับสัปดาห์ที่ ${weekNumber} จำนวน **${slideCount} หน้า (ต้องสร้าง slides ให้ครบตรงตามจำนวน ${slideCount} หน้าพอดี)** สำหรับเวลาสอนรวม ${duration} นาที (เฉลี่ยประมาณ ${(duration / slideCount).toFixed(1)} นาที/สไลด์)
+กลุ่มเป้าหมายผู้เรียน: "${effectiveConfig.audience}"
+ภาษาและระดับภาษาที่ใช้กับกลุ่มเป้าหมาย (บังคับใช้ตลอดทั้งข้อความบนสไลด์และ Speaker Notes): "${resolvedLanguageStyle}"
+ระดับ Bloom's Taxonomy ที่ผู้สอนกำหนดให้เน้นในเนื้อหาสไลด์และกิจกรรม: ${resolvedBloomLevels.join(' → ')}
+(ต้องออกแบบลำดับเนื้อหา กิจกรรม คำถามชวนคิด และกรณีศึกษาบนสไลด์ให้ไต่ระดับและสอดคล้องกับ Bloom's Taxonomy ที่เลือกข้างต้นอย่างชัดเจน พร้อมระบุระดับ Bloom ที่เกี่ยวข้องใน sectionTag หรือ alignedSlo และ speakerNotes)
 สไตล์สีที่เลือก: ${effectiveConfig.theme.presetId} (ฟอนต์หลัก: ${effectiveConfig.theme.fontFamily})
 ${customWeekTitle ? `หัวข้อหลักของสัปดาห์ที่เลือก: ${customWeekTitle}` : ''}
 ${customSubtopics && customSubtopics.length > 0 ? `หัวข้อย่อยที่ต้องสอนครบถ้วน:\n- ${customSubtopics.join('\n- ')}` : ''}
 
-โครงสร้างการแบ่งเวลาสอน 4 ช่วง (Instructional Flow) ต้องชัดเจนและครบถ้วน:
-1. "Intro & Hook" (${introMin} นาที · ประมาณ ${introSlides} สไลด์): สไลด์ปก + คำถามชวนคิด/สถานการณ์เปิดประเด็น + เป้าหมายการเรียนรู้ (SLO)
-2. "Core Content" (${coreMin} นาที · ประมาณ ${coreSlides} สไลด์): แตกเนื้อหาหลักตามหัวข้อย่อยอย่างละเอียด ชัดเจน ไล่ลำดับจากพื้นฐานสู่การประยุกต์ใช้
-3. "Case Study & Workshop" (${workshopMin} นาที · ประมาณ ${workshopSlides} สไลด์): กรณีศึกษาจริง ตัวอย่างเปรียบเทียบ และโจทย์กิจกรรมลงมือทำในห้องเรียน
-4. "Wrap-up & Q&A" (${wrapMin} นาที · ประมาณ ${wrapSlides} สไลด์): สรุป Key Takeaways เชิงปฏิบัติการ คำถามทบทวน และ Q&A
+โครงสร้างการแบ่งเวลาสอน 4 ช่วง (Instructional Flow) ต้องชัดเจนและครบถ้วนรวม ${slideCount} หน้า:
+1. "Intro & Hook" (${introMin} นาที · ประมาณ ${introSlides} หน้า): สไลด์ปก + คำถามชวนคิด/สถานการณ์เปิดประเด็น + เป้าหมายการเรียนรู้ (SLO & Bloom's Taxonomy)
+2. "Core Content" (${coreMin} นาที · ประมาณ ${coreSlides} หน้า): แตกเนื้อหาหลักตามหัวข้อย่อยอย่างละเอียด ชัดเจน ไล่ระดับตาม Bloom's Taxonomy (${resolvedBloomLevels.join(', ')})
+3. "Case Study & Workshop" (${workshopMin} นาที · ประมาณ ${workshopSlides} หน้า): กรณีศึกษาจริง ตัวอย่างเปรียบเทียบ และโจทย์กิจกรรมลงมือทำในห้องเรียนที่วัดผลตามระดับ Bloom ที่กำหนด
+4. "Wrap-up & Q&A" (${wrapMin} นาที · ประมาณ ${wrapSlides} หน้า): สรุป Key Takeaways เชิงปฏิบัติการ คำถามทบทวน และ Q&A
 
 กติกาการออกแบบสไลด์มืออาชีพ (ห้ามละเมิด):
 - หลัก "One Idea per Slide": 1 สไลด์ = 1 แนวคิดหลัก ข้อความบนสไลด์กระชับ อ่านจบใน 5 วินาที (ไม่เกิน 4–5 bulletPoints สั้นๆ ห้ามใส่ย่อหน้ายาวลงบนสไลด์!)
@@ -949,16 +968,39 @@ export async function generateStage8PrePostTest(params: {
   stage3: Stage3MappingData | null;
   stage5Textbook: TextbookGeneratedData | null;
   weekNumber: number;
+  questionConfig?: Stage8QuestionConfig;
   onStage?: (stage: string) => void;
 }): Promise<Stage8AssessmentData> {
-  const { tqf, syllabus, stage3, stage5Textbook, weekNumber, onStage } = params;
+  const { tqf, syllabus, stage3, stage5Textbook, weekNumber, questionConfig, onStage } = params;
+
+  const easyCount = Math.min(20, Math.max(0, Math.round(questionConfig?.easyCount ?? 2)));
+  const mediumCount = Math.min(20, Math.max(0, Math.round(questionConfig?.mediumCount ?? 2)));
+  const hardCount = Math.min(20, Math.max(0, Math.round(questionConfig?.hardCount ?? 1)));
+  const effectiveConfig: Stage8QuestionConfig =
+    easyCount + mediumCount + hardCount > 0
+      ? { easyCount, mediumCount, hardCount }
+      : { easyCount: 2, mediumCount: 2, hardCount: 1 };
+  const totalPerSet =
+    effectiveConfig.easyCount + effectiveConfig.mediumCount + effectiveConfig.hardCount;
 
   const questionSchema = {
     type: Type.OBJECT,
-    required: ['questionNumber', 'type', 'sloCode', 'bloomLevel', 'prompt', 'choices', 'correctAnswer', 'explanation', 'points'],
+    required: [
+      'questionNumber',
+      'type',
+      'difficulty',
+      'sloCode',
+      'bloomLevel',
+      'prompt',
+      'choices',
+      'correctAnswer',
+      'explanation',
+      'points',
+    ],
     properties: {
       questionNumber: { type: Type.INTEGER },
       type: { type: Type.STRING, description: 'mcq หรือ essay' },
+      difficulty: { type: Type.STRING, description: 'ต้องเป็นค่าใดค่าหนึ่งเท่านั้น: ง่าย, ปานกลาง, หรือ ยาก' },
       sloCode: { type: Type.STRING },
       bloomLevel: { type: Type.STRING },
       prompt: { type: Type.STRING },
@@ -991,11 +1033,19 @@ export async function generateStage8PrePostTest(params: {
         .slice(0, 4500)}`
     : '';
 
-  const prompt = `จงสร้างชุดข้อสอบ "Pre-test" และ "Post-test" แบบคู่ขนาน (Parallel Forms) สำหรับสัปดาห์ที่ ${weekNumber}:
-- Pre-test: ประกอบด้วยข้อสอบปรนัย 4 ตัวเลือก (type: "mcq") 5 ข้อ + ข้อสอบอัตนัยวิเคราะห์/ประยุกต์ (type: "essay") 2 ข้อ
-- Post-test: ประกอบด้วยข้อสอบปรนัย 4 ตัวเลือก (type: "mcq") 5 ข้อ + ข้อสอบอัตนัยวิเคราะห์/ประยุกต์ (type: "essay") 2 ข้อ ที่วัด SLO และระดับ Bloom's Taxonomy คู่ขนานกับ Pre-test (เปลี่ยนสถานการณ์/โจทย์ใหม่เพื่อวัดการเรียนรู้ที่แท้จริง)
-- ทุกข้อต้องระบุ sloCode (รหัส SLO กำกับทุกข้อ), bloomLevel, correctAnswer (เฉลย/แนวคำตอบ), explanation (คำอธิบายเหตุผลเชิงวิชาการ) และ points
-- สำหรับข้ออัตนัยให้ choices เป็น []
+  const prompt = `จงสร้างชุดข้อสอบ "Pre-test" และ "Post-test" แบบคู่ขนาน (Parallel Forms) สำหรับสัปดาห์ที่ ${weekNumber} ตามจำนวนและระดับความยากที่ผู้สอนกำหนดอย่างเคร่งครัด:
+
+จำนวนข้อสอบต่อ 1 ชุด (รวมทั้งหมด **${totalPerSet} ข้อ** สำหรับ Pre-test และ **${totalPerSet} ข้อ** สำหรับ Post-test):
+- **ระดับง่าย (difficulty: "ง่าย")**: จำนวน **${effectiveConfig.easyCount} ข้อ** (วัดระดับ Remember / Understand — ความรู้ความจำ นิยาม หลักการพื้นฐาน เหมาะกับปรนัย 4 ตัวเลือก type: "mcq", 1 คะแนน)
+- **ระดับปานกลาง (difficulty: "ปานกลาง")**: จำนวน **${effectiveConfig.mediumCount} ข้อ** (วัดระดับ Apply / Analyze — การประยุกต์ใช้ การเปรียบเทียบ การจำแนกกรณีตัวอย่าง ใช้ปรนัย 4 ตัวเลือก type: "mcq", 2 คะแนน)
+- **ระดับยาก (difficulty: "ยาก")**: จำนวน **${effectiveConfig.hardCount} ข้อ** (วัดระดับ Evaluate / Create — การวิเคราะห์กรณีศึกษาซับซ้อน การประเมินตัดสินใจ หรือการออกแบบแนวทางแก้ปัญหา สามารถออกเป็นข้อปรนัยเชิงสถานการณ์ซับซ้อนหรืออัตนัย type: "essay", 3–5 คะแนน)
+
+ข้อกำหนดบังคับ:
+1. ชุด **preTest** ต้องมีครบ **${totalPerSet} ข้อพอดี** เรียงลำดับจาก ระดับง่าย (${effectiveConfig.easyCount} ข้อ) → ระดับปานกลาง (${effectiveConfig.mediumCount} ข้อ) → ระดับยาก (${effectiveConfig.hardCount} ข้อ)
+2. ชุด **postTest** ต้องมีครบ **${totalPerSet} ข้อพอดี** ด้วยสัดส่วนความยากเดียวกันเป๊ะ (ง่าย ${effectiveConfig.easyCount} ข้อ, ปานกลาง ${effectiveConfig.mediumCount} ข้อ, ยาก ${effectiveConfig.hardCount} ข้อ) วัด SLO และระดับ Bloom's Taxonomy คู่ขนานกับ Pre-test โดยเปลี่ยนโจทย์/สถานการณ์ใหม่เพื่อวัดพัฒนาการเรียนรู้ที่แท้จริง
+3. ค่า field "difficulty" ต้องระบุเป็นคำใดคำหนึ่งเท่านั้น: "ง่าย", "ปานกลาง", หรือ "ยาก"
+4. ทุกข้อต้องระบุ sloCode (รหัส SLO กำกับทุกข้อ), bloomLevel, correctAnswer (เฉลย/แนวคำตอบ), explanation (คำอธิบายเหตุผลเชิงวิชาการ) และ points
+5. สำหรับข้อปรนัย (type: "mcq") ต้องมีตัวเลือก 4 ข้อ (ก., ข., ค., ง.) และสำหรับข้ออัตนัย (type: "essay") ให้ choices เป็น []
 
 ${buildCourseContextSummary(tqf, syllabus, weekNumber)}
 ${weekMap ? `\nSLO ประจำสัปดาห์ที่ ${weekNumber}: ${weekMap.sloItems.join(' | ')}` : ''}${textbookExcerpt}`;
@@ -1005,16 +1055,27 @@ ${weekMap ? `\nSLO ประจำสัปดาห์ที่ ${weekNumber}: 
     systemInstruction: `คุณคือผู้เชี่ยวชาญการวัดและประเมินผลการศึกษา (Educational Measurement & OBE Assessment) ${THAI_ACADEMIC_RULES}`,
     responseSchema: schema,
     onStage,
-    stageLabel: `กำลังสร้างข้อสอบ Pre-test และ Post-test แบบคู่ขนานพร้อมเฉลยและรหัส SLO สำหรับสัปดาห์ที่ ${weekNumber}...`,
+    stageLabel: `กำลังสร้างข้อสอบ Pre-test และ Post-test ชุดละ ${totalPerSet} ข้อ (ง่าย ${effectiveConfig.easyCount} / ปานกลาง ${effectiveConfig.mediumCount} / ยาก ${effectiveConfig.hardCount}) สำหรับสัปดาห์ที่ ${weekNumber}...`,
   });
+
+  const normalizeDifficulty = (val: unknown, index: number): ExamDifficultyLabel => {
+    const s = String(val ?? '').trim().toLowerCase();
+    if (s.includes('ง่าย') || s === 'easy') return 'ง่าย';
+    if (s.includes('ยาก') || s === 'hard') return 'ยาก';
+    if (s.includes('ปานกลาง') || s.includes('กลาง') || s === 'medium') return 'ปานกลาง';
+    if (index < effectiveConfig.easyCount) return 'ง่าย';
+    if (index < effectiveConfig.easyCount + effectiveConfig.mediumCount) return 'ปานกลาง';
+    return 'ยาก';
+  };
 
   const ts = Date.now();
   const mapQ = (arr: Stage8AssessmentData['preTest'], prefix: string) =>
     (arr || []).map((q, i) => ({
       ...q,
       id: `${prefix}-${weekNumber}-${ts}-${i + 1}`,
-      questionNumber: Number(q.questionNumber) || i + 1,
+      questionNumber: i + 1,
       type: (q.type === 'essay' ? 'essay' : 'mcq') as 'mcq' | 'essay',
+      difficulty: normalizeDifficulty(q.difficulty, i),
       choices: Array.isArray(q.choices) ? q.choices : [],
       points: Number(q.points) || (q.type === 'essay' ? 5 : 1),
     }));
@@ -1023,7 +1084,10 @@ ${weekMap ? `\nSLO ประจำสัปดาห์ที่ ${weekNumber}: 
     weekNumber,
     weekLabel: raw.weekLabel || `สัปดาห์ที่ ${weekNumber}`,
     topicTitle: raw.topicTitle || weekMap?.topic || `สัปดาห์ที่ ${weekNumber}`,
-    instructions: raw.instructions || 'ให้ผู้เรียนทำแบบทดสอบก่อนเรียน (Pre-test) และหลังเรียน (Post-test) เพื่อประเมินพัฒนาการตาม SLO ประจำสัปดาห์',
+    instructions:
+      raw.instructions ||
+      `แบบทดสอบคู่ขนานก่อนเรียน (Pre-test) และหลังเรียน (Post-test) ชุดละ ${totalPerSet} ข้อ (ง่าย ${effectiveConfig.easyCount} ข้อ · ปานกลาง ${effectiveConfig.mediumCount} ข้อ · ยาก ${effectiveConfig.hardCount} ข้อ)`,
+    questionConfig: effectiveConfig,
     preTest: mapQ(raw.preTest, 'pre'),
     postTest: mapQ(raw.postTest, 'post'),
     scoringGuide: raw.scoringGuide || '',

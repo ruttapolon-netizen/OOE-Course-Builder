@@ -420,6 +420,8 @@ ${config.obeWeekAnalysis.assessmentItems.map((item, idx) => `  ${idx + 1}. ${ite
 ${siblingSubtopics || `-> [หัวข้อย่อยเป้าหมายหลัก] 1. ${targetSubtopic}`}
 - ภาษาที่ใช้สื่อสาร: ${config.communicationLanguage}
 - กลุ่มผู้เรียนเป้าหมาย: ${config.learnerAudience}
+- ภาษาและระดับภาษาที่ใช้กับกลุ่มเป้าหมาย (บังคับปรับสำนวน ตัวอย่าง และความยากง่ายของศัพท์ให้ตรงตามที่ระบุ): ${config.targetAudienceLanguage?.trim() || `${config.communicationLanguage} เหมาะกับ ${config.learnerAudience}`}
+- ระดับเนื้อหาตาม Bloom's Taxonomy ที่ผู้สอนกำหนดให้เน้น: ${Array.isArray(config.bloomTaxonomyLevels) && config.bloomTaxonomyLevels.length > 0 ? config.bloomTaxonomyLevels.join(' → ') : 'Understand (เข้าใจ) → Apply (ประยุกต์ใช้) → Analyze (วิเคราะห์)'} (ต้องออกแบบคำอธิบาย กรณีศึกษา กิจกรรม Workshop และแบบฝึกหัดท้ายบทให้สอดคล้องและไต่ระดับตาม Bloom's Taxonomy ที่เลือกข้างต้นอย่างชัดเจน)
 - เป้าหมายความยาว: **ไม่น้อยกว่า ${targetPages} หน้า A4** (ฟอนต์ TH Sarabun New 16 pt หรือประมาณ ${minWords.toLocaleString()}–${maxWords.toLocaleString()} คำ) พร้อมแผนการสอนไม่น้อยกว่า 90 นาที ภาพประกอบ 4–6 ภาพ เครื่องมือวัดและประเมินผลแบบ OBE สอดคล้องกับ SLO ทุกข้อ และบรรณานุกรม APA 7th Edition อย่างน้อย 10 แหล่ง
 - คำแนะนำเพิ่มเติมจากผู้สอน: ${config.additionalNotes || 'ไม่มี'}
 - เอกสารอ้างอิงหลักที่แนบ: ${config.referenceSummary}
@@ -1216,7 +1218,8 @@ ${figureFormatReminder}
 - ใช้ **ตัวเลขอารบิกทั้งหมด (0–9)** ห้ามใช้เลขไทย (๐–๙) ในทุกส่วนของเอกสาร
 - ปฏิบัติตาม **กติกาการจัดรูปแบบภาษาไทยสำหรับไฟล์ Word** อย่างเคร่งครัด: เคาะเว้นวรรค 1 เคาะระหว่างประโยค/ใจความ, หน้าและหลังคำภาษาอังกฤษหรือตัวเลข (เช่น "มาตรฐาน ISO 37301 จำนวน 6 ข้อ"), หน้าและหลังเครื่องหมาย \`ๆ\` (เช่น "ต่าง ๆ", "อื่น ๆ"), ด้านนอกวงเล็บ \`(...)\` และอัญประกาศ \`"..."\` โดยไม่เว้นด้านใน, และหน้าคำเชื่อม "อย่างไรก็ตาม", "นอกจากนี้", "ดังนั้น", "ทั้งนี้"
 - **การจัดย่อหน้า:** เขียนแต่ละย่อหน้าความยาวไม่เกิน **4–6 บรรทัด** เพื่อไม่ให้ข้อความเป็นพืด (Wall of Text), **ห้ามตัดบรรทัด (Enter) กลางประโยค**, และเว้นบรรทัดว่างชัดเจนก่อนขึ้นหัวข้อหลัก (\`#\`, \`##\`)
-- ใช้ภาษา **${config.communicationLanguage}** และปรับโทนการสื่อสารให้เข้าถึง **${config.learnerAudience}**
+- ใช้ภาษา **${config.communicationLanguage}** และระดับภาษาสำหรับกลุ่มเป้าหมาย: **${config.targetAudienceLanguage?.trim() || config.learnerAudience}** (ปรับสำนวนและตัวอย่างให้เข้าถึง **${config.learnerAudience}** อย่างแท้จริง)
+- ออกแบบความลึกของเนื้อหา คำถามชวนคิด กรณีศึกษา และแบบฝึกหัดให้สอดคล้องกับ **Bloom's Taxonomy ระดับ: ${Array.isArray(config.bloomTaxonomyLevels) && config.bloomTaxonomyLevels.length > 0 ? config.bloomTaxonomyLevels.join(', ') : 'Understand, Apply, Analyze'}**
 - เขียนเป็น Markdown ล้วนพร้อมจัดพิมพ์ A4 และส่งออก Word (.doc) ทันที (ใช้หัวข้อระดับ \`##\` และ \`###\` อย่างเป็นระบบ ไม่ต้องใส่หัวเรื่องส่วนซ้ำ)
 - ห้ามเขียนคำทักทายหรือคำถามชวนคุยปิดท้าย ให้ส่งคืนเฉพาะเนื้อหาเอกสารประกอบการสอนฉบับเต็มของส่วนนี้`;
 
@@ -1261,7 +1264,7 @@ ${figureFormatReminder}
 2. **ห้ามเขียนซ้ำ** หน้าปก ตารางแผนการสอน 90 นาที บทนำ หรือย่อหน้าเดิมที่เขียนไปแล้ว ให้ต่อยอดด้วยหัวข้อย่อยใหม่ระดับ \`###\` ที่ลงลึกในรายละเอียดมากขึ้นอย่างเป็นธรรมชาติ
 3. ทุกหัวข้อย่อยใหม่ต้องเขียนอธิบายเชิงลึก **4–5 ย่อหน้าเต็ม** (แต่ละย่อหน้ายาวไม่เกิน **4–6 บรรทัด** ห้ามตัดบรรทัดกลางประโยค เคาะเว้นวรรคภาษาไทย-อังกฤษ-ตัวเลข-ไม้ยมก \`ต่าง ๆ\` และคำเชื่อมอย่างเคร่งครัด) พร้อมตารางเปรียบเทียบ Markdown Table อย่างน้อย 1 ตาราง และระบุรหัสเชื่อมโยง **Constructive Alignment** (\`[CLO X | LO X.X | SLO X.X]\`) ชัดเจน
 4. ใช้ **ตัวเลขอารบิกทั้งหมด (0–9)** ห้ามแต่งเลขมาตราหรือกฎหมายเอง (หากไม่แน่ใจให้ใส่ \`[ตรวจสอบเลขมาตราเพิ่มเติม]\`)
-5. ใช้ภาษา **${config.communicationLanguage}** เหมาะกับ **${config.learnerAudience}** และส่งคืนเฉพาะเนื้อหา Markdown ล้วนโดยไม่มีคำทักทาย
+5. ใช้ภาษา **${config.communicationLanguage}** ในระดับภาษา **${config.targetAudienceLanguage?.trim() || config.learnerAudience}** เหมาะกับ **${config.learnerAudience}** และสอดคล้องกับระดับ Bloom's Taxonomy (**${Array.isArray(config.bloomTaxonomyLevels) && config.bloomTaxonomyLevels.length > 0 ? config.bloomTaxonomyLevels.join(', ') : 'Understand, Apply, Analyze'}**) ส่งคืนเฉพาะเนื้อหา Markdown ล้วนโดยไม่มีคำทักทาย
 
 # สรุปหัวข้อที่มีอยู่แล้วในส่วนที่ ${chapter.chapterNumber} (ห้ามเขียนซ้ำ):
 ${cleanedMarkdown.slice(0, 2600)}`;

@@ -275,6 +275,9 @@ function buildCombinedMarkdown(weekRecords: Record<number, WeekTextbookRecord>):
 
 function normalizePreferences(raw: unknown): Step4ProjectPreferences {
   const pref = (raw && typeof raw === 'object' ? raw : {}) as Partial<Step4ProjectPreferences>;
+  const bloomLevels = Array.isArray(pref.bloomTaxonomyLevels)
+    ? pref.bloomTaxonomyLevels.map((b) => String(b).trim()).filter(Boolean)
+    : undefined;
   return {
     communicationLanguage:
       typeof pref.communicationLanguage === 'string' && pref.communicationLanguage.trim()
@@ -284,6 +287,14 @@ function normalizePreferences(raw: unknown): Step4ProjectPreferences {
       typeof pref.learnerAudience === 'string' && pref.learnerAudience.trim()
         ? pref.learnerAudience
         : 'นักศึกษาระดับปริญญาตรี (Undergraduate — เน้นตัวอย่างใกล้ตัวและประยุกต์ใช้จริง)',
+    bloomTaxonomyLevels:
+      bloomLevels && bloomLevels.length > 0
+        ? bloomLevels
+        : ['Understand (เข้าใจ)', 'Apply (ประยุกต์ใช้)', 'Analyze (วิเคราะห์)'],
+    targetAudienceLanguage:
+      typeof pref.targetAudienceLanguage === 'string' && pref.targetAudienceLanguage.trim()
+        ? pref.targetAudienceLanguage
+        : 'ภาษาไทยวิชาการเข้าใจง่าย กระชับ เป็นระบบ เหมาะกับนักศึกษา',
     targetPages:
       typeof pref.targetPages === 'number' && Number.isFinite(pref.targetPages)
         ? Math.max(20, pref.targetPages)
