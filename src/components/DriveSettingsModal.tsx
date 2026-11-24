@@ -26,7 +26,9 @@ import type { DriveSettings } from '../types/studio';
 import {
   DEFAULT_DRIVE_FOLDER_ID,
   DEFAULT_DRIVE_FOLDER_URL,
+  GOOGLE_CLOUD_PROJECT_ID,
   GoogleDriveUploadError,
+  OAUTH_TEST_USERS_CONSOLE_URL,
   buildDriveFolderUrl,
   createDriveSubfolder,
   deleteGoogleDriveFile,
@@ -35,6 +37,7 @@ import {
   getCachedGoogleAccessToken,
   isTextReadableDriveFile,
   listDriveFolderFiles,
+  normalizeDriveFolderInput,
   readDriveFileText,
   updateDriveFileContent,
   uploadBinaryFileToGoogleDrive,
@@ -124,7 +127,7 @@ export const DriveSettingsModal: React.FC<DriveSettingsModalProps> = ({
   onImportDriveFileAsSyllabus,
 }) => {
   const [folderInput, setFolderInput] = useState(
-    settings.rootFolderInput || DEFAULT_DRIVE_FOLDER_URL
+    normalizeDriveFolderInput(settings.rootFolderInput)
   );
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -169,7 +172,7 @@ export const DriveSettingsModal: React.FC<DriveSettingsModalProps> = ({
     breadcrumbs.length > 0 ? breadcrumbs[breadcrumbs.length - 1].id : parsedFolderId;
 
   useEffect(() => {
-    setFolderInput(settings.rootFolderInput || DEFAULT_DRIVE_FOLDER_URL);
+    setFolderInput(normalizeDriveFolderInput(settings.rootFolderInput));
   }, [settings.rootFolderInput, isOpen]);
 
   const handleDriveError = useCallback(
@@ -670,6 +673,37 @@ export const DriveSettingsModal: React.FC<DriveSettingsModalProps> = ({
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
                 <span>{authError}</span>
               </div>
+            )}
+
+            {(!account || !hasAccessToken) && (
+              <details className="text-[11px] text-slate-600 bg-white border border-slate-200 rounded-lg px-3 py-2">
+                <summary className="font-semibold text-slate-700 cursor-pointer select-none">
+                  กรณีพบข้อความ &quot;Error 403: access_denied (has not completed the Google verification process)&quot;
+                </summary>
+                <div className="mt-2 space-y-1.5 leading-relaxed">
+                  <p>
+                    แอปอยู่ในสถานะ <strong>Testing</strong> จึงอนุญาตเฉพาะบัญชีที่อยู่ในรายชื่อ <strong>Test users</strong> เท่านั้น คุณสามารถแก้ไขได้ 2 วิธี:
+                  </p>
+                  <ol className="list-decimal pl-4 space-y-1">
+                    <li>
+                      <strong>เพิ่มอีเมลองค์กรเข้า Test users (แนะนำ):</strong> เปิดหน้า{' '}
+                      <a
+                        href={OAUTH_TEST_USERS_CONSOLE_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-blue-800 font-semibold hover:underline inline-flex items-center gap-0.5"
+                      >
+                        <span>Google Cloud Console ({GOOGLE_CLOUD_PROJECT_ID})</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>{' '}
+                      → หัวข้อ <strong>Test users</strong> → กด <strong>+ Add users</strong> → ใส่อีเมลที่ต้องการใช้งาน (เช่น <code>ruttapol.on@spu.ac.th</code>) แล้วกด <strong>Save</strong>
+                    </li>
+                    <li>
+                      <strong>วิธีด่วน:</strong> แชร์โฟลเดอร์ Google Drive ปลายทางให้บัญชี Gmail ผู้สร้างโปรเจกต์ (สิทธิ์ Editor) แล้วเลือก Sign in ด้วยบัญชี Gmail นั้น
+                    </li>
+                  </ol>
+                </div>
+              </details>
             )}
           </div>
 

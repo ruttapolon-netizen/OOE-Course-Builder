@@ -54,8 +54,10 @@ import {
   buildDriveFolderUrl,
   clearCachedGoogleAccessToken,
   deleteGoogleDriveFile,
+  ensureCourseWeekDriveFolder,
   extractDriveFolderId,
   getCachedGoogleAccessToken,
+  normalizeDriveFolderInput,
   signInWithGoogleDrive,
   signOutGoogleDrive,
   subscribeGoogleWorkspaceAuth,
@@ -84,6 +86,17 @@ interface TextbookStudioProps {
   onSelectedWeekIndexChange?: (weekIdx: number) => void;
   stage3Mapping?: Stage3MappingData | null;
   stage4Outline?: Stage4CourseOutlineData | null;
+  sharedDriveRootFolderInput?: string;
+  sharedDriveRootFolderId?: string;
+  sharedCourseFolderName?: string;
+  onDriveDocUploaded?: (record: {
+    fileId: string;
+    name: string;
+    webViewLink: string;
+    folderPath: string;
+    savedAt: string;
+    mode: 'all' | 'active';
+  }) => void;
   onApproveAllGeneratedWeeks?: () => void;
   approvedWeeksCount?: number;
 }
@@ -726,6 +739,10 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
   onSelectedWeekIndexChange,
   stage3Mapping,
   stage4Outline,
+  sharedDriveRootFolderInput,
+  sharedDriveRootFolderId,
+  sharedCourseFolderName,
+  onDriveDocUploaded,
   onApproveAllGeneratedWeeks,
   approvedWeeksCount = 0,
 }) => {
@@ -790,6 +807,15 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       tqfClos: Array.isArray(w.learningOutcomes) ? w.learningOutcomes.filter(Boolean) : [],
     }));
   }, [syllabus.weeklySchedule, tqf.teachingAndAssessmentPlan.weeklyPlan]);
+
+  const courseFolderName = useMemo(() => {
+    return (
+      sharedCourseFolderName?.trim() ||
+      tqf.generalInfo.courseCode?.trim() ||
+      syllabus.courseInfo.courseCode?.trim() ||
+      'COURSE'
+    );
+  }, [sharedCourseFolderName, tqf.generalInfo.courseCode, syllabus.courseInfo.courseCode]);
 
   const courseDisplay = useMemo(() => {
     const code = syllabus.courseInfo.courseCode || tqf.generalInfo.courseCode;
@@ -964,8 +990,16 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
   const [hasGoogleToken, setHasGoogleToken] = useState<boolean>(Boolean(getCachedGoogleAccessToken()));
   const [isSigningInGoogle, setIsSigningInGoogle] = useState<boolean>(false);
   const [driveFolderInput, setDriveFolderInput] = useState<string>(
-    generatedTextbook?.preferences?.driveFolderInput || DEFAULT_DRIVE_FOLDER_URL
+    normalizeDriveFolderInput(
+      sharedDriveRootFolderInput || generatedTextbook?.preferences?.driveFolderInput
+    )
   );
+
+  useEffect(() => {
+    if (sharedDriveRootFolderInput?.trim()) {
+      setDriveFolderInput(normalizeDriveFolderInput(sharedDriveRootFolderInput));
+    }
+  }, [sharedDriveRootFolderInput]);
   const [pendingDriveUpload, setPendingDriveUpload] = useState<PendingDriveUpload | null>(null);
   const [uploadedGoogleDocs, setUploadedGoogleDocs] = useState<UploadedGoogleDocEntry[]>(
     generatedTextbook?.uploadedGoogleDocs ?? []
@@ -2327,9 +2361,22 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
         throw new Error('ไม่พบเนื้อหาเอกสารสำหรับส่งไปยัง Google Drive');
       }
 
-      const targetFolderId = uploadRequest.saveToMyDriveRoot
-        ? null
-        : uploadRequest.folderId || DEFAULT_DRIVE_FOLDER_ID;
+      const rootTargetFolderId =
+        uploadRequest.folderId || sharedDriveRootFolderId || DEFAULT_DRIVE_FOLDER_ID;
+      let targetFolderId: string | null = null;
+      let targetFolderPath = 'My Drive';
+
+      if (!uploadRequest.saveToMyDriveRoot) {
+        // Save into the exact same course folder (`Root Folder / รหัสวิชา`) as Stages 3 and 4
+        const ensured = await ensureCourseWeekDriveFolder({
+          accessToken,
+          rootFolderId: rootTargetFolderId,
+          courseFolderName,
+          weekFolderName: null,
+        });
+        targetFolderId = ensured.folderId;
+        targetFolderPath = ensured.folderPath;
+      }
 
       const createdDoc = await uploadHtmlAsGoogleDoc({
         accessToken,
@@ -2352,8 +2399,16 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
         obeAnalysis,
         nextDocs
       );
+      onDriveDocUploaded?.({
+        fileId: createdDoc.id,
+        name: createdDoc.name,
+        webViewLink: createdDoc.webViewLink,
+        folderPath: targetFolderPath,
+        savedAt: createdDoc.uploadedAt,
+        mode: uploadRequest.mode,
+      });
       setSavedNotice(
-        `ส่งเอกสาร "${entry.name}" ไปยัง Google Drive เป็น Google Docs เรียบร้อยแล้ว — สามารถเปิดหรือคัดลอกลิงก์ URL ด้านบนได้ทันที`
+        `ส่งเอกสาร "${entry.name}" ไปยังโฟลเดอร์ "${targetFolderPath}" (ที่เดียวกับขั้นตอนที่ 3 และ 4) เป็น Google Docs เรียบร้อยแล้ว`
       );
       setTimeout(() => {
         gdocsResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -2600,7 +2655,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     setTargetPages(Math.max(20, project.preferences.targetPages));
     setAdditionalNotes(project.preferences.additionalNotes);
     setIntegrateTqfMismatch(project.preferences.integrateTqfMismatch);
-    setDriveFolderInput(project.preferences.driveFolderInput || DEFAULT_DRIVE_FOLDER_URL);
+    setDriveFolderInput(normalizeDriveFolderInput(project.preferences.driveFolderInput));
 
     const restoredDocs = project.uploadedGoogleDocs;
     const restoredObe = project.obeAnalysis ?? null;
@@ -3156,10 +3211,17 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
             </div>
           </div>
 
-          <div className="text-[11px] text-slate-500 font-mono tabular-nums">
-            Folder ID ปลายทาง:{' '}
-            <span className="text-slate-700 font-semibold">
-              {resolvedDriveFolderId || DEFAULT_DRIVE_FOLDER_ID}
+          <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span>
+              โฟลเดอร์บันทึกปลายทาง (เดียวกับขั้นตอนที่ 3 และ 4):{' '}
+              <strong className="text-slate-900">{courseFolderName}</strong>
+            </span>
+            <span className="font-mono tabular-nums text-slate-500">
+              (Root Folder ID:{' '}
+              <span className="text-slate-700 font-semibold">
+                {resolvedDriveFolderId || sharedDriveRootFolderId || DEFAULT_DRIVE_FOLDER_ID}
+              </span>
+              )
             </span>
           </div>
 
@@ -4599,18 +4661,22 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                   </div>
                 )}
                 <div>
-                  <span className="font-semibold text-slate-800">โฟลเดอร์ปลายทาง: </span>
+                  <span className="font-semibold text-slate-800">โฟลเดอร์ปลายทาง (ที่เดียวกับขั้นตอนที่ 3 และ 4): </span>
                   {pendingDriveUpload.saveToMyDriveRoot ? (
                     <span>My Drive (หน้าหลักของฉัน)</span>
                   ) : (
-                    <a
-                      href={buildDriveFolderUrl(pendingDriveUpload.folderId)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="font-mono text-blue-700 hover:underline break-all"
-                    >
-                      {buildDriveFolderUrl(pendingDriveUpload.folderId)}
-                    </a>
+                    <span>
+                      <strong className="text-slate-900">{courseFolderName}</strong>{' '}
+                      <span className="text-slate-500">ภายใต้ </span>
+                      <a
+                        href={buildDriveFolderUrl(pendingDriveUpload.folderId)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-blue-700 hover:underline break-all"
+                      >
+                        {buildDriveFolderUrl(pendingDriveUpload.folderId)}
+                      </a>
+                    </span>
                   )}
                 </div>
               </div>

@@ -9,7 +9,7 @@ import type {
   UploadedGoogleDocEntry,
   WeekTextbookRecord,
 } from '../types/document';
-import { DEFAULT_DRIVE_FOLDER_URL } from './googleDriveDocs';
+import { DEFAULT_DRIVE_FOLDER_URL, normalizeDriveFolderInput } from './googleDriveDocs';
 import { normalizeSyllabusData, normalizeTqfData } from './normalizeData';
 
 export interface ParsedUploadedProject {
@@ -291,10 +291,9 @@ function normalizePreferences(raw: unknown): Step4ProjectPreferences {
     additionalNotes: typeof pref.additionalNotes === 'string' ? pref.additionalNotes : '',
     integrateTqfMismatch:
       typeof pref.integrateTqfMismatch === 'boolean' ? pref.integrateTqfMismatch : true,
-    driveFolderInput:
-      typeof pref.driveFolderInput === 'string' && pref.driveFolderInput.trim()
-        ? pref.driveFolderInput
-        : DEFAULT_DRIVE_FOLDER_URL,
+    driveFolderInput: normalizeDriveFolderInput(
+      typeof pref.driveFolderInput === 'string' ? pref.driveFolderInput : ''
+    ),
   };
 }
 

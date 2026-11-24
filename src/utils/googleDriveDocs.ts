@@ -10,9 +10,32 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-export const DEFAULT_DRIVE_FOLDER_ID = '12qBkfvrAxIeVlocGqlQC88TEgvMkim4N';
+export const DEFAULT_DRIVE_FOLDER_ID = '1n0mmreWwsAqHM-boBJQPOe279yyceRZu';
 export const DEFAULT_DRIVE_FOLDER_URL =
-  'https://drive.google.com/drive/folders/12qBkfvrAxIeVlocGqlQC88TEgvMkim4N?usp=sharing';
+  'https://drive.google.com/drive/folders/1n0mmreWwsAqHM-boBJQPOe279yyceRZu?usp=sharing';
+
+export const GOOGLE_CLOUD_PROJECT_ID = firebaseConfig.projectId;
+export const OAUTH_TEST_USERS_CONSOLE_URL = `https://console.cloud.google.com/auth/audience?project=${encodeURIComponent(firebaseConfig.projectId)}`;
+
+const LEGACY_DEFAULT_DRIVE_FOLDER_IDS = new Set(['12qBkfvrAxIeVlocGqlQC88TEgvMkim4N']);
+
+export function normalizeDriveFolderId(rawId?: string | null): string {
+  const cleaned = rawId?.trim() || '';
+  if (!cleaned || LEGACY_DEFAULT_DRIVE_FOLDER_IDS.has(cleaned)) {
+    return DEFAULT_DRIVE_FOLDER_ID;
+  }
+  return cleaned;
+}
+
+export function normalizeDriveFolderInput(rawInput?: string | null): string {
+  const cleaned = rawInput?.trim() || '';
+  if (!cleaned) return DEFAULT_DRIVE_FOLDER_URL;
+  const extracted = extractDriveFolderId(cleaned);
+  if (extracted && LEGACY_DEFAULT_DRIVE_FOLDER_IDS.has(extracted)) {
+    return DEFAULT_DRIVE_FOLDER_URL;
+  }
+  return cleaned;
+}
 
 export const GOOGLE_DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive'] as const;
 
@@ -203,8 +226,14 @@ export async function signInWithGoogleDrive(forceConsent = false): Promise<{
     return { profile, accessToken };
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (rawMsg.toLowerCase().includes('access_denied') || code === 'auth/operation-not-allowed') {
+      throw new Error(
+        `บัญชีอีเมลนี้ยังไม่ได้รับอนุญาตในรายชื่อ Test users ของโปรเจกต์ ${firebaseConfig.projectId} (Error 403: access_denied) — กรุณาเพิ่มอีเมลใน Google Cloud Console > Google Auth Platform > Audience > Test users หรือใช้บัญชีผู้สร้างโปรเจกต์ที่ได้รับอนุญาตแล้ว`
+      );
+    }
     if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-      throw new Error('ยกเลิกการลงชื่อเข้าใช้ Google (หน้าต่างถูกปิดก่อนเสร็จสิ้น)');
+      throw new Error('ยกเลิกการลงชื่อเข้าใช้ Google (หน้าต่างถูกปิดก่อนเสร็จสิ้น — หากขึ้น Error 403: access_denied กรุณาเพิ่มอีเมลใน Test users ของ Google Cloud Console ก่อน)');
     }
     if (code === 'auth/popup-blocked') {
       throw new Error('เบราว์เซอร์บล็อกหน้าต่างป๊อปอัป กรุณาอนุญาตป๊อปอัปแล้วลองคลิก Sign in with Google อีกครั้ง');
@@ -317,7 +346,7 @@ export async function listDriveFolderFiles(params: {
   const query = `'${targetFolderId}' in parents and trashed = false`;
   const url =
     `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}` +
-    '&supportsAllDrives=true&includeItemsFromAllDrives=true' +
+    '&corpora=allDrives&supportsAllDrives=true&includeItemsFromAllDrives=true' +
     '&orderBy=folder,modifiedTime%20desc&pageSize=100' +
     '&fields=files(id,name,mimeType,size,modifiedTime,webViewLink,capabilities(canEdit,canDelete,canTrash))';
 
@@ -543,7 +572,8 @@ export async function uploadHtmlAsGoogleDoc(params: {
 }): Promise<UploadedGoogleDocResult> {
   const { accessToken, title, htmlContent, folderId } = params;
   const cleanTitle = title.trim() || 'เอกสารประกอบการสอน';
-  const cleanFolderId = folderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
+  const cleanFolderId =
+    folderId === null ? null : folderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
 
   const metadata: {
     name: string;
@@ -721,7 +751,7 @@ export async function ensureDriveSubfolder(params: {
 
   const searchUrl =
     `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}` +
-    '&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name)&pageSize=1';
+    '&corpora=allDrives&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name)&pageSize=1';
 
   const searchRes = await fetch(searchUrl, {
     headers: { Authorization: `Bearer ${accessToken}` },

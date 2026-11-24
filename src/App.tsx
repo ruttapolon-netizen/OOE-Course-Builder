@@ -82,6 +82,8 @@ import {
   deleteGoogleDriveFile,
   ensureCourseWeekDriveFolder,
   getCachedGoogleAccessToken,
+  normalizeDriveFolderId,
+  normalizeDriveFolderInput,
   signInWithGoogleDrive,
   signOutGoogleDrive,
   subscribeGoogleWorkspaceAuth,
@@ -143,8 +145,8 @@ function loadInitialProjectState(): StudioProjectState {
       driveSettings: {
         ...DEFAULT_DRIVE_SETTINGS,
         ...(parsed.driveSettings || {}),
-        rootFolderId: parsed.driveSettings?.rootFolderId?.trim() || DEFAULT_DRIVE_FOLDER_ID,
-        rootFolderInput: parsed.driveSettings?.rootFolderInput?.trim() || DEFAULT_DRIVE_FOLDER_URL,
+        rootFolderId: normalizeDriveFolderId(parsed.driveSettings?.rootFolderId),
+        rootFolderInput: normalizeDriveFolderInput(parsed.driveSettings?.rootFolderInput),
       },
       weeklyData: parsed.weeklyData && typeof parsed.weeklyData === 'object' ? parsed.weeklyData : {},
       driveRecords: Array.isArray(parsed.driveRecords) ? parsed.driveRecords : [],
@@ -1162,7 +1164,8 @@ export default function App() {
       }
 
       const courseFolderName = courseCode ? `${courseCode}` : 'รายวิชาทั่วไป';
-      const weekFolderName = stage >= 5 ? `สัปดาห์ที่ ${selectedWeek}` : null;
+      // Stages 3, 4, and 5 save together inside the same course folder (`Root Folder / รหัสวิชา`)
+      const weekFolderName = stage >= 6 ? `สัปดาห์ที่ ${selectedWeek}` : null;
 
       const { folderId, folderPath } = await ensureCourseWeekDriveFolder({
         accessToken: token,
@@ -2216,6 +2219,28 @@ export default function App() {
                 syllabusFileName={project.syllabusFileName || 'Course Schedule'}
                 stage3Mapping={project.stage3Mapping}
                 stage4Outline={project.stage4Outline}
+                sharedDriveRootFolderInput={project.driveSettings.rootFolderInput}
+                sharedDriveRootFolderId={project.driveSettings.rootFolderId}
+                sharedCourseFolderName={courseCode ? `${courseCode}` : 'รายวิชาทั่วไป'}
+                onDriveDocUploaded={(uploaded) => {
+                  const newRecord: DriveSavedRecord = {
+                    id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                    fileId: uploaded.fileId,
+                    name: uploaded.name,
+                    webViewLink: uploaded.webViewLink,
+                    folderPath: uploaded.folderPath,
+                    stageNumber: 5,
+                    weekNumber: uploaded.mode === 'all' ? undefined : selectedWeek,
+                    fileFormat: 'gdoc',
+                    savedAt: uploaded.savedAt,
+                  };
+                  setProject((prev) => ({
+                    ...prev,
+                    updatedAt: new Date().toISOString(),
+                    driveRecords: [newRecord, ...prev.driveRecords],
+                  }));
+                  setStageStatus(5, 'saved_to_drive', selectedWeek);
+                }}
                 approvedWeeksCount={
                   Object.values(project.weeklyData).filter(
                     (b) => b.stage5Textbook && isStagePassed(b.statuses[5])
