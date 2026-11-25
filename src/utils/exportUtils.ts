@@ -76,8 +76,19 @@ export function buildThaiA4WordHtml(params: {
   subtitle?: string;
   courseLabel?: string;
   bodyHtml: string;
+  typography?: 'sarabun' | 'kanit-stage5';
 }): string {
-  const { title, subtitle, courseLabel, bodyHtml } = params;
+  const { title, subtitle, courseLabel, bodyHtml, typography = 'sarabun' } = params;
+  const isKanitStage5 = typography === 'kanit-stage5';
+  const fontFamily = isKanitStage5 ? '"Kanit", sans-serif' : '"TH Sarabun New", "Sarabun", sans-serif';
+  const bodySize = isKanitStage5 ? '12pt' : '16pt';
+  const mainHeadingSize = isKanitStage5 ? '14pt' : '20pt';
+  const h2Size = isKanitStage5 ? '14pt' : '18pt';
+  const subHeadingSize = isKanitStage5 ? '12pt' : '18pt';
+  const metaSize = isKanitStage5 ? '12pt' : '15pt';
+  const tableSize = isKanitStage5 ? '12pt' : '15pt';
+  const lineHeight = isKanitStage5 ? '1.4' : '1.15';
+
   return `<!DOCTYPE html>
 <html xmlns:o="urn:schemas-microsoft-com:office:office"
       xmlns:w="urn:schemas-microsoft-com:office:word"
@@ -85,6 +96,11 @@ export function buildThaiA4WordHtml(params: {
 <head>
   <meta charset="utf-8" />
   <title>${escapeHtml(title)}</title>
+  ${
+    isKanitStage5
+      ? '<link href="https://fonts.googleapis.com/css2?family=Kanit:wght@400;500;600;700&display=swap" rel="stylesheet" />'
+      : ''
+  }
   <style>
     @page WordSection1 {
       size: 21.0cm 29.7cm;
@@ -94,25 +110,27 @@ export function buildThaiA4WordHtml(params: {
     }
     div.WordSection1 { page: WordSection1; }
     body {
-      font-family: "TH Sarabun New", "Sarabun", sans-serif;
-      font-size: 16pt;
-      line-height: 1.15;
+      font-family: ${fontFamily};
+      font-size: ${bodySize};
+      line-height: ${lineHeight};
       color: #0f172a;
       margin: 0;
     }
     h1 {
-      font-size: 20pt;
+      font-family: ${fontFamily};
+      font-size: ${mainHeadingSize};
       font-weight: bold;
-      line-height: 1.15;
+      line-height: ${isKanitStage5 ? '1.35' : '1.15'};
       margin: 0 0 8pt 0;
       text-align: left;
       text-indent: 0;
       color: #0f172a;
     }
     h2 {
-      font-size: 18pt;
+      font-family: ${fontFamily};
+      font-size: ${h2Size};
       font-weight: bold;
-      line-height: 1.15;
+      line-height: ${isKanitStage5 ? '1.35' : '1.15'};
       margin: 14pt 0 6pt 0;
       text-align: left;
       text-indent: 0;
@@ -120,49 +138,56 @@ export function buildThaiA4WordHtml(params: {
       border-bottom: 1pt solid #cbd5e1;
       padding-bottom: 3pt;
     }
-    h3 {
-      font-size: 18pt;
+    h3, h4 {
+      font-family: ${fontFamily};
+      font-size: ${subHeadingSize};
       font-weight: bold;
-      line-height: 1.15;
+      line-height: ${lineHeight};
       margin: 10pt 0 4pt 0;
       text-align: left;
       text-indent: 0;
       color: #0f172a;
     }
     p.meta {
-      font-size: 15pt;
+      font-family: ${fontFamily};
+      font-size: ${metaSize};
       color: #475569;
       margin: 0 0 10pt 0;
       text-indent: 0;
       text-align: left;
     }
     p.body-para {
-      font-size: 16pt;
-      line-height: 1.15;
+      font-family: ${fontFamily};
+      font-size: ${bodySize};
+      line-height: ${lineHeight};
       margin: 0 0 6pt 0;
       text-indent: 1.25cm;
       text-align: justify;
       text-justify: inter-character;
     }
     ul, ol {
+      font-family: ${fontFamily};
       margin: 4pt 0 8pt 1.25cm;
       padding-left: 0.4cm;
     }
     li {
-      font-size: 16pt;
-      line-height: 1.15;
+      font-family: ${fontFamily};
+      font-size: ${bodySize};
+      line-height: ${lineHeight};
       margin-bottom: 3pt;
       text-align: left;
       text-indent: 0;
     }
     table {
+      font-family: ${fontFamily};
       width: 100%;
       border-collapse: collapse;
       margin: 8pt 0 12pt 0;
-      font-size: 15pt;
-      line-height: 1.15;
+      font-size: ${tableSize};
+      line-height: ${lineHeight};
     }
     th, td {
+      font-family: ${fontFamily};
       border: 1pt solid #94a3b8;
       padding: 5pt 6pt;
       vertical-align: top;
@@ -384,9 +409,10 @@ export function buildStage5Export(data: TextbookGeneratedData, courseLabel: stri
   return {
     html: buildThaiA4WordHtml({
       title: data.title || `เอกสารประกอบการสอน ${data.weekLabel}`,
-      subtitle: `${data.weekLabel} · เอกสารประกอบการสอนฉบับเต็ม (เป้าหมาย ≥ 20 หน้า A4)`,
+      subtitle: `${data.weekLabel} · เอกสารประกอบการสอนฉบับเต็ม (A4 ฟอนต์ Kanit หัวข้อหลักตัวหนา 14 pt · หัวข้อย่อยตัวหนา 12 pt · ตัวอ่าน 12 pt)`,
       courseLabel,
       bodyHtml: sectionsHtml,
+      typography: 'kanit-stage5',
     }),
     markdown: normalizeThaiAcademicMarkdown(md),
   };
@@ -448,8 +474,16 @@ async function resolveSlideImageDataUrl(imageUrl: string | undefined): Promise<s
     return null;
   }
   try {
-    const res = await fetch(`/api/studio/stage6-image-proxy?url=${encodeURIComponent(imageUrl)}`);
-    if (!res.ok) return null;
+    const res = await fetch(`/api/studio/stage6-image-proxy?url=${encodeURIComponent(imageUrl)}`, {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: {
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok || !ct.includes('application/json')) return null;
     const json = (await res.json()) as { dataUrl?: string };
     return typeof json.dataUrl === 'string' && json.dataUrl.startsWith('data:image/')
       ? json.dataUrl

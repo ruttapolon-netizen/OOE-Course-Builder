@@ -14,24 +14,40 @@ export const DEFAULT_DRIVE_FOLDER_ID = '1n0mmreWwsAqHM-boBJQPOe279yyceRZu';
 export const DEFAULT_DRIVE_FOLDER_URL =
   'https://drive.google.com/drive/folders/1n0mmreWwsAqHM-boBJQPOe279yyceRZu?usp=sharing';
 
+export const REQUIRED_GOOGLE_EMAIL_DOMAIN = 'spu.ac.th';
+export const REQUIRED_ORG_NAME_TH = 'มหาวิทยาลัยศรีปทุม (Sripatum University)';
+
 export const GOOGLE_CLOUD_PROJECT_ID = firebaseConfig.projectId;
 export const OAUTH_TEST_USERS_CONSOLE_URL = `https://console.cloud.google.com/auth/audience?project=${encodeURIComponent(firebaseConfig.projectId)}`;
 
 const LEGACY_DEFAULT_DRIVE_FOLDER_IDS = new Set(['12qBkfvrAxIeVlocGqlQC88TEgvMkim4N']);
+const MULTIPART_MAX_BYTES = 4 * 1024 * 1024; // Use resumable upload above 4 MB (Drive multipart hard cap is 5 MB)
+
+export function isAllowedSpuEmail(email?: string | null): boolean {
+  const cleaned = (email || '').trim().toLowerCase();
+  const atIdx = cleaned.lastIndexOf('@');
+  if (atIdx <= 0) return false;
+  const domain = cleaned.slice(atIdx + 1);
+  return (
+    domain === REQUIRED_GOOGLE_EMAIL_DOMAIN ||
+    domain.endsWith(`.${REQUIRED_GOOGLE_EMAIL_DOMAIN}`)
+  );
+}
 
 export function normalizeDriveFolderId(rawId?: string | null): string {
   const cleaned = rawId?.trim() || '';
   if (!cleaned || LEGACY_DEFAULT_DRIVE_FOLDER_IDS.has(cleaned)) {
     return DEFAULT_DRIVE_FOLDER_ID;
   }
-  return cleaned;
+  const extracted = extractDriveFolderId(cleaned);
+  return extracted || DEFAULT_DRIVE_FOLDER_ID;
 }
 
 export function normalizeDriveFolderInput(rawInput?: string | null): string {
   const cleaned = rawInput?.trim() || '';
   if (!cleaned) return DEFAULT_DRIVE_FOLDER_URL;
   const extracted = extractDriveFolderId(cleaned);
-  if (extracted && LEGACY_DEFAULT_DRIVE_FOLDER_IDS.has(extracted)) {
+  if (!extracted || LEGACY_DEFAULT_DRIVE_FOLDER_IDS.has(extracted)) {
     return DEFAULT_DRIVE_FOLDER_URL;
   }
   return cleaned;
@@ -94,6 +110,7 @@ export class GoogleDriveUploadError extends Error {
 
 // Strict in-memory OAuth access token cache (never persisted to localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
+let cachedVerifiedEmail: string | null = null;
 let isSigningIn = false;
 let firebaseAppInstance: FirebaseApp | null = null;
 let firebaseAuthInstance: Auth | null = null;
@@ -113,9 +130,50 @@ function toAccountProfile(user: User | null): GoogleAccountProfile | null {
   return {
     uid: user.uid,
     email: user.email || '',
-    displayName: user.displayName || user.email || 'ผู้ใช้งาน Google',
+    displayName: user.displayName || user.email || 'ผู้ใช้งาน Sripatum University',
     photoURL: user.photoURL || null,
   };
+}
+
+function sanitizeDriveId(rawId?: string | null): string {
+  const cleaned = (rawId || '').trim();
+  if (!cleaned) return DEFAULT_DRIVE_FOLDER_ID;
+  const extracted = extractDriveFolderId(cleaned);
+  if (extracted && /^[a-zA-Z0-9_-]+$/.test(extracted)) {
+    return extracted;
+  }
+  return DEFAULT_DRIVE_FOLDER_ID;
+}
+
+function assertAuthorizedSpuSession(): string {
+  const auth = getFirebaseAuth();
+  const activeEmail = cachedVerifiedEmail || auth.currentUser?.email || '';
+  if (!isAllowedSpuEmail(activeEmail)) {
+    cachedAccessToken = null;
+    cachedVerifiedEmail = null;
+    if (auth.currentUser) {
+      void signOut(auth).catch(() => {});
+    }
+    throw new GoogleDriveUploadError(
+      `กรุณาเข้าสู่ระบบด้วยอีเมลของ${REQUIRED_ORG_NAME_TH} (@${REQUIRED_GOOGLE_EMAIL_DOMAIN}) ก่อนอ่านหรือบันทึกไฟล์เข้า Google Drive`,
+      'UNAUTHENTICATED',
+      401
+    );
+  }
+  return activeEmail;
+}
+
+async function verifyTokenEmailWithGoogle(accessToken: string): Promise<string | null> {
+  try {
+    const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { email?: string };
+    return typeof data.email === 'string' && data.email.trim() ? data.email.trim() : null;
+  } catch {
+    return null;
+  }
 }
 
 async function extractDriveApiErrorMessage(response: Response): Promise<string> {
@@ -136,21 +194,23 @@ function throwMappedDriveError(
   if (status === 401) {
     cachedAccessToken = null;
     throw new GoogleDriveUploadError(
-      'สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google" เพื่อเชื่อมต่อใหม่แล้วลองอีกครั้ง',
+      `สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google (@${REQUIRED_GOOGLE_EMAIL_DOMAIN})" เพื่อเชื่อมต่อใหม่แล้วลองอีกครั้ง`,
       'UNAUTHENTICATED',
       401
     );
   }
   if (status === 404) {
+    const activeEmail = cachedVerifiedEmail || getFirebaseAuth().currentUser?.email || '';
     throw new GoogleDriveUploadError(
-      `ไม่พบโฟลเดอร์หรือไฟล์ปลายทางใน Google Drive (ID: ${folderId || '-'}) หรือบัญชี Google นี้ยังไม่ได้รับสิทธิ์เข้าถึงโฟลเดอร์ดังกล่าว`,
+      `ไม่พบโฟลเดอร์หรือไฟล์ปลายทางใน Google Drive (ID: ${folderId || '-'}) หรือบัญชี ${activeEmail || `@${REQUIRED_GOOGLE_EMAIL_DOMAIN}`} ยังไม่ได้รับสิทธิ์เข้าถึงโฟลเดอร์ดังกล่าว`,
       'FOLDER_NOT_FOUND',
       404
     );
   }
   if (status === 403) {
+    const activeEmail = cachedVerifiedEmail || getFirebaseAuth().currentUser?.email || '';
     throw new GoogleDriveUploadError(
-      `บัญชี Google นี้ไม่มีสิทธิ์อ่านหรือเขียนในโฟลเดอร์ Google Drive ปลายทาง กรุณาตรวจสอบสิทธิ์ Editor ของโฟลเดอร์ (${apiErrorMessage || '403 Forbidden'})`,
+      `บัญชี ${activeEmail || `@${REQUIRED_GOOGLE_EMAIL_DOMAIN}`} ไม่มีสิทธิ์อ่านหรือเขียนในโฟลเดอร์ Google Drive ปลายทาง กรุณาตรวจสอบสิทธิ์ Editor ของโฟลเดอร์ (${apiErrorMessage || '403 Forbidden'})`,
       'FORBIDDEN',
       403
     );
@@ -163,7 +223,8 @@ function throwMappedDriveError(
 }
 
 /**
- * Subscribe to Firebase Auth state. Automatically clears the in-memory OAuth access token on sign-out.
+ * Subscribe to Firebase Auth state. Automatically clears non-@spu.ac.th sessions and
+ * clears the in-memory OAuth access token on sign-out.
  */
 export function subscribeGoogleWorkspaceAuth(
   onChange: (profile: GoogleAccountProfile | null, hasAccessToken: boolean) => void
@@ -172,6 +233,14 @@ export function subscribeGoogleWorkspaceAuth(
   return onAuthStateChanged(auth, (user) => {
     if (!user) {
       cachedAccessToken = null;
+      cachedVerifiedEmail = null;
+      onChange(null, false);
+      return;
+    }
+    if (!isAllowedSpuEmail(user.email)) {
+      cachedAccessToken = null;
+      cachedVerifiedEmail = null;
+      void signOut(auth).catch(() => {});
       onChange(null, false);
       return;
     }
@@ -180,6 +249,14 @@ export function subscribeGoogleWorkspaceAuth(
 }
 
 export function getCachedGoogleAccessToken(): string | null {
+  if (!cachedAccessToken) return null;
+  const auth = getFirebaseAuth();
+  const activeEmail = cachedVerifiedEmail || auth.currentUser?.email || '';
+  if (!isAllowedSpuEmail(activeEmail)) {
+    cachedAccessToken = null;
+    cachedVerifiedEmail = null;
+    return null;
+  }
   return cachedAccessToken;
 }
 
@@ -188,7 +265,8 @@ export function clearCachedGoogleAccessToken(): void {
 }
 
 /**
- * Opens the Google OAuth popup requesting Google Drive scope and caches the access token in memory.
+ * Opens the Google OAuth popup restricted to Sripatum University (@spu.ac.th),
+ * requesting Google Drive scope and caching the access token strictly in memory.
  */
 export async function signInWithGoogleDrive(forceConsent = false): Promise<{
   profile: GoogleAccountProfile;
@@ -205,6 +283,7 @@ export async function signInWithGoogleDrive(forceConsent = false): Promise<{
       provider.addScope(scope);
     }
     provider.setCustomParameters({
+      hd: REQUIRED_GOOGLE_EMAIL_DOMAIN,
       prompt: forceConsent ? 'consent select_account' : 'select_account',
     });
 
@@ -213,30 +292,55 @@ export async function signInWithGoogleDrive(forceConsent = false): Promise<{
     const accessToken = credential?.accessToken;
 
     if (!accessToken) {
+      await signOut(auth).catch(() => {});
       throw new Error(
-        'ไม่สามารถรับสิทธิ์เข้าถึง Google Drive (Access Token) ได้ กรุณาลองลงชื่อเข้าใช้และอนุญาตสิทธิ์ Google Drive อีกครั้ง'
+        'ไม่สามารถรับสิทธิ์เข้าถึง Google Drive (Access Token) ได้ กรุณาลองลงชื่อเข้าใช้ด้วยอีเมล @spu.ac.th และอนุญาตสิทธิ์ Google Drive อีกครั้ง'
+      );
+    }
+
+    const tokenEmail = await verifyTokenEmailWithGoogle(accessToken);
+    const resolvedEmail = (tokenEmail || result.user.email || '').trim();
+
+    if (!isAllowedSpuEmail(resolvedEmail)) {
+      cachedAccessToken = null;
+      cachedVerifiedEmail = null;
+      await signOut(auth).catch(() => {});
+      throw new GoogleDriveUploadError(
+        `อนุญาตให้เข้าสู่ระบบและบันทึกไฟล์ด้วยอีเมลของ${REQUIRED_ORG_NAME_TH} (@${REQUIRED_GOOGLE_EMAIL_DOMAIN}) เท่านั้น — บัญชี "${resolvedEmail || 'ไม่ทราบอีเมล'}" ไม่ได้รับอนุญาต กรุณาเลือกบัญชี @${REQUIRED_GOOGLE_EMAIL_DOMAIN} แล้วลองใหม่`,
+        'FORBIDDEN',
+        403
       );
     }
 
     cachedAccessToken = accessToken;
-    const profile = toAccountProfile(result.user);
-    if (!profile) {
+    cachedVerifiedEmail = resolvedEmail;
+    const baseProfile = toAccountProfile(result.user);
+    if (!baseProfile) {
       throw new Error('ไม่พบข้อมูลบัญชี Google หลังลงชื่อเข้าใช้');
     }
+    const profile: GoogleAccountProfile = {
+      ...baseProfile,
+      email: resolvedEmail,
+    };
     return { profile, accessToken };
   } catch (err: unknown) {
+    if (err instanceof GoogleDriveUploadError) {
+      throw err;
+    }
     const code = (err as { code?: string })?.code;
     const rawMsg = err instanceof Error ? err.message : String(err);
     if (rawMsg.toLowerCase().includes('access_denied') || code === 'auth/operation-not-allowed') {
       throw new Error(
-        `บัญชีอีเมลนี้ยังไม่ได้รับอนุญาตในรายชื่อ Test users ของโปรเจกต์ ${firebaseConfig.projectId} (Error 403: access_denied) — กรุณาเพิ่มอีเมลใน Google Cloud Console > Google Auth Platform > Audience > Test users หรือใช้บัญชีผู้สร้างโปรเจกต์ที่ได้รับอนุญาตแล้ว`
+        `บัญชีอีเมล @${REQUIRED_GOOGLE_EMAIL_DOMAIN} นี้ยังไม่ได้รับอนุญาตในรายชื่อ Test users ของโปรเจกต์ ${firebaseConfig.projectId} (Error 403: access_denied) — กรุณาเพิ่มอีเมล @${REQUIRED_GOOGLE_EMAIL_DOMAIN} ใน Google Cloud Console > Google Auth Platform > Audience > Test users (หรือกด Publish App เป็น In production) แล้วลองใหม่อีกครั้ง`
       );
     }
     if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-      throw new Error('ยกเลิกการลงชื่อเข้าใช้ Google (หน้าต่างถูกปิดก่อนเสร็จสิ้น — หากขึ้น Error 403: access_denied กรุณาเพิ่มอีเมลใน Test users ของ Google Cloud Console ก่อน)');
+      throw new Error(
+        `ยกเลิกการลงชื่อเข้าใช้ Google (กรุณาเลือกบัญชี @${REQUIRED_GOOGLE_EMAIL_DOMAIN} ให้เสร็จสิ้น — หากขึ้น Error 403: access_denied กรุณาเพิ่มอีเมล @${REQUIRED_GOOGLE_EMAIL_DOMAIN} ใน Test users ของ Google Cloud Console ก่อน)`
+      );
     }
     if (code === 'auth/popup-blocked') {
-      throw new Error('เบราว์เซอร์บล็อกหน้าต่างป๊อปอัป กรุณาอนุญาตป๊อปอัปแล้วลองคลิก Sign in with Google อีกครั้ง');
+      throw new Error('เบราว์เซอร์บล็อกหน้าต่างป๊อปอัป กรุณาอนุญาตป๊อปอัปแล้วลองคลิก Sign in with Google (@spu.ac.th) อีกครั้ง');
     }
     if (code === 'auth/unauthorized-domain') {
       throw new Error(
@@ -251,6 +355,7 @@ export async function signInWithGoogleDrive(forceConsent = false): Promise<{
 
 export async function signOutGoogleDrive(): Promise<void> {
   cachedAccessToken = null;
+  cachedVerifiedEmail = null;
   const auth = getFirebaseAuth();
   await signOut(auth);
 }
@@ -287,39 +392,55 @@ export function buildDriveFolderUrl(folderId: string): string {
 }
 
 /**
- * Checks whether the signed-in Google account can read and write inside a target Google Drive folder.
+ * Checks whether the signed-in @spu.ac.th Google account can read and write inside a target Google Drive folder,
+ * transparently resolving Google Drive folder shortcuts when present.
  */
 export async function verifyDriveFolderAccess(params: {
   accessToken: string;
   folderId?: string | null;
 }): Promise<DriveFolderAccessInfo> {
+  assertAuthorizedSpuSession();
   const { accessToken } = params;
-  const targetFolderId = params.folderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
+  const targetFolderId = sanitizeDriveId(params.folderId);
 
-  const url =
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetFolderId)}` +
-    '?supportsAllDrives=true&fields=id,name,mimeType,webViewLink,capabilities(canListChildren,canAddChildren,canEdit)';
+  const fetchMeta = async (id: string) => {
+    const url =
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}` +
+      '?supportsAllDrives=true&fields=id,name,mimeType,webViewLink,shortcutDetails(targetId,targetMimeType),capabilities(canListChildren,canAddChildren,canEdit)';
 
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
 
-  if (!res.ok) {
-    const apiErr = await extractDriveApiErrorMessage(res);
-    throwMappedDriveError(res.status, apiErr, 'ไม่สามารถตรวจสอบสิทธิ์โฟลเดอร์ Google Drive ได้', targetFolderId);
-  }
+    if (!res.ok) {
+      const apiErr = await extractDriveApiErrorMessage(res);
+      throwMappedDriveError(res.status, apiErr, 'ไม่สามารถตรวจสอบสิทธิ์โฟลเดอร์ Google Drive ได้', id);
+    }
 
-  const data = (await res.json()) as {
-    id: string;
-    name?: string;
-    mimeType?: string;
-    webViewLink?: string;
-    capabilities?: {
-      canListChildren?: boolean;
-      canAddChildren?: boolean;
-      canEdit?: boolean;
+    return (await res.json()) as {
+      id: string;
+      name?: string;
+      mimeType?: string;
+      webViewLink?: string;
+      shortcutDetails?: {
+        targetId?: string;
+        targetMimeType?: string;
+      };
+      capabilities?: {
+        canListChildren?: boolean;
+        canAddChildren?: boolean;
+        canEdit?: boolean;
+      };
     };
   };
+
+  let data = await fetchMeta(targetFolderId);
+  if (
+    data.mimeType === 'application/vnd.google-apps.shortcut' &&
+    data.shortcutDetails?.targetId
+  ) {
+    data = await fetchMeta(data.shortcutDetails.targetId);
+  }
 
   const isFolder = data.mimeType === 'application/vnd.google-apps.folder';
   return {
@@ -340,8 +461,9 @@ export async function listDriveFolderFiles(params: {
   accessToken: string;
   folderId?: string | null;
 }): Promise<DriveFileEntry[]> {
+  assertAuthorizedSpuSession();
   const { accessToken } = params;
-  const targetFolderId = params.folderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
+  const targetFolderId = sanitizeDriveId(params.folderId);
 
   const query = `'${targetFolderId}' in parents and trashed = false`;
   const url =
@@ -416,6 +538,7 @@ export async function readDriveFileText(params: {
   fileId: string;
   mimeType: string;
 }): Promise<string> {
+  assertAuthorizedSpuSession();
   const { accessToken, fileId, mimeType } = params;
   let url = '';
   if (
@@ -450,6 +573,7 @@ export async function downloadDriveFileBlob(params: {
   fileName: string;
   mimeType: string;
 }): Promise<{ blob: Blob; downloadName: string; resolvedMimeType: string }> {
+  assertAuthorizedSpuSession();
   const { accessToken, fileId, fileName, mimeType } = params;
   let url = '';
   let downloadName = fileName;
@@ -493,6 +617,7 @@ export async function updateDriveFileContent(params: {
   content: string;
   mimeType?: string;
 }): Promise<{ id: string; name: string; modifiedTime?: string }> {
+  assertAuthorizedSpuSession();
   const { accessToken, fileId, content, mimeType = 'text/plain; charset=UTF-8' } = params;
   const url =
     `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}` +
@@ -523,9 +648,10 @@ export async function createDriveSubfolder(params: {
   parentFolderId?: string | null;
   folderName: string;
 }): Promise<{ id: string; name: string; webViewLink: string }> {
+  assertAuthorizedSpuSession();
   const { accessToken, folderName } = params;
-  const parentId = params.parentFolderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
-  const cleanName = folderName.trim();
+  const parentId = sanitizeDriveId(params.parentFolderId);
+  const cleanName = folderName.replace(/[/\\\r\n]+/g, ' ').trim();
   if (!cleanName) {
     throw new GoogleDriveUploadError('กรุณาระบุชื่อโฟลเดอร์ย่อย', 'UPLOAD_FAILED');
   }
@@ -560,6 +686,142 @@ export async function createDriveSubfolder(params: {
 }
 
 /**
+ * Shared Drive v3 upload engine:
+ * - Uses `uploadType=resumable` for payloads > 4 MB (Drive `multipart` has a strict 5 MB limit)
+ * - Uses RFC 2387 `multipart/related` (binary Blob) for <= 4 MB and automatically retries via resumable on 413/400.
+ */
+async function uploadBlobViaDriveV3(params: {
+  accessToken: string;
+  fileName: string;
+  blob: Blob;
+  sourceMimeType: string;
+  targetMimeType: string;
+  folderId: string | null;
+  errorContext: string;
+}): Promise<UploadedGoogleDocResult> {
+  assertAuthorizedSpuSession();
+  const { accessToken, fileName, blob, sourceMimeType, targetMimeType, folderId, errorContext } = params;
+
+  const metadata: { name: string; mimeType: string; parents?: string[] } = {
+    name: fileName,
+    mimeType: targetMimeType,
+  };
+  if (folderId) {
+    metadata.parents = [folderId];
+  }
+
+  const uploadResumable = async (): Promise<Response> => {
+    const initRes = await fetch(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,webViewLink,parents',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': sourceMimeType,
+          'X-Upload-Content-Length': String(blob.size),
+        },
+        body: JSON.stringify(metadata),
+      }
+    );
+
+    if (!initRes.ok) {
+      return initRes;
+    }
+
+    const uploadLocation = initRes.headers.get('location');
+    if (!uploadLocation) {
+      throw new GoogleDriveUploadError(
+        'ไม่สามารถเริ่มต้นช่องทางอัปโหลดแบบ Resumable ของ Google Drive ได้ (ไม่พบ Location URL)',
+        'UPLOAD_FAILED',
+        initRes.status
+      );
+    }
+
+    return fetch(uploadLocation, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': sourceMimeType,
+      },
+      body: blob,
+    });
+  };
+
+  const uploadMultipart = async (): Promise<Response> => {
+    const boundary = `-------spu_drive_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const multipartBody = new Blob(
+      [
+        `--${boundary}\r\n`,
+        'Content-Type: application/json; charset=UTF-8\r\n\r\n',
+        JSON.stringify(metadata),
+        `\r\n--${boundary}\r\n`,
+        `Content-Type: ${sourceMimeType}\r\n\r\n`,
+        blob,
+        `\r\n--${boundary}--\r\n`,
+      ],
+      { type: `multipart/related; boundary=${boundary}` }
+    );
+
+    return fetch(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink,parents',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+        },
+        body: multipartBody,
+      }
+    );
+  };
+
+  let response: Response;
+  if (blob.size > MULTIPART_MAX_BYTES) {
+    response = await uploadResumable();
+  } else {
+    response = await uploadMultipart();
+    if (!response.ok && (response.status === 413 || response.status === 400 || response.status >= 500)) {
+      response = await uploadResumable();
+    }
+  }
+
+  if (!response.ok) {
+    const apiErr = await extractDriveApiErrorMessage(response);
+    throwMappedDriveError(response.status, apiErr, errorContext, folderId);
+  }
+
+  const created = (await response.json()) as {
+    id: string;
+    name?: string;
+    webViewLink?: string;
+    parents?: string[];
+  };
+
+  if (!created?.id) {
+    throw new GoogleDriveUploadError(
+      'Google Drive ไม่ได้ส่งรหัสไฟล์กลับมาหลังอัปโหลด',
+      'UPLOAD_FAILED',
+      response.status
+    );
+  }
+
+  const fallbackLink =
+    targetMimeType === 'application/vnd.google-apps.presentation'
+      ? `https://docs.google.com/presentation/d/${created.id}/edit`
+      : targetMimeType === 'application/vnd.google-apps.document'
+        ? `https://docs.google.com/document/d/${created.id}/edit`
+        : `https://drive.google.com/file/d/${created.id}/view`;
+
+  return {
+    id: created.id,
+    name: created.name || fileName,
+    webViewLink: created.webViewLink || fallbackLink,
+    folderId: created.parents?.[0] || folderId,
+    uploadedAt: new Date().toISOString(),
+  };
+}
+
+/**
  * Uploads A4 formatted HTML (including embedded base64 PNG illustrations) directly to Google Drive
  * as a native Google Docs file (`application/vnd.google-apps.document`) inside the target folder,
  * and returns the Google Docs webViewLink URL.
@@ -572,84 +834,18 @@ export async function uploadHtmlAsGoogleDoc(params: {
 }): Promise<UploadedGoogleDocResult> {
   const { accessToken, title, htmlContent, folderId } = params;
   const cleanTitle = title.trim() || 'เอกสารประกอบการสอน';
-  const cleanFolderId =
-    folderId === null ? null : folderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
+  const cleanFolderId = folderId === null ? null : sanitizeDriveId(folderId);
+  const htmlBlob = new Blob([htmlContent], { type: 'text/html; charset=UTF-8' });
 
-  const metadata: {
-    name: string;
-    mimeType: string;
-    parents?: string[];
-  } = {
-    name: cleanTitle,
-    mimeType: 'application/vnd.google-apps.document',
-  };
-
-  if (cleanFolderId) {
-    metadata.parents = [cleanFolderId];
-  }
-
-  const boundary = `-------tqf_gdocs_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  const multipartBody = [
-    `--${boundary}`,
-    'Content-Type: application/json; charset=UTF-8',
-    '',
-    JSON.stringify(metadata),
-    `--${boundary}`,
-    'Content-Type: text/html; charset=UTF-8',
-    '',
-    htmlContent,
-    `--${boundary}--`,
-    '',
-  ].join('\r\n');
-
-  const uploadUrl =
-    'https://www.googleapis.com/upload/drive/v3/files' +
-    '?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink,parents';
-
-  const response = await fetch(uploadUrl, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': `multipart/related; boundary=${boundary}`,
-    },
-    body: multipartBody,
+  return uploadBlobViaDriveV3({
+    accessToken,
+    fileName: cleanTitle,
+    blob: htmlBlob,
+    sourceMimeType: 'text/html; charset=UTF-8',
+    targetMimeType: 'application/vnd.google-apps.document',
+    folderId: cleanFolderId,
+    errorContext: 'ไม่สามารถส่งเอกสารไปยัง Google Drive ได้',
   });
-
-  if (!response.ok) {
-    const apiErrorMessage = await extractDriveApiErrorMessage(response);
-    throwMappedDriveError(
-      response.status,
-      apiErrorMessage,
-      'ไม่สามารถส่งเอกสารไปยัง Google Drive ได้',
-      cleanFolderId
-    );
-  }
-
-  const created = (await response.json()) as {
-    id: string;
-    name?: string;
-    webViewLink?: string;
-    parents?: string[];
-  };
-
-  if (!created?.id) {
-    throw new GoogleDriveUploadError(
-      'Google Drive ไม่ได้ส่งรหัสเอกสาร (Document ID) กลับมา',
-      'UPLOAD_FAILED',
-      response.status
-    );
-  }
-
-  const webViewLink =
-    created.webViewLink || `https://docs.google.com/document/d/${created.id}/edit`;
-
-  return {
-    id: created.id,
-    name: created.name || cleanTitle,
-    webViewLink,
-    folderId: created.parents?.[0] || cleanFolderId,
-    uploadedAt: new Date().toISOString(),
-  };
 }
 
 /**
@@ -661,6 +857,7 @@ export async function deleteGoogleDriveFile(params: {
   accessToken: string;
   fileId: string;
 }): Promise<{ outcome: 'deleted' | 'trashed' | 'already_missing' }> {
+  assertAuthorizedSpuSession();
   const { accessToken, fileId } = params;
   const cleanId = fileId.trim();
   if (!cleanId) {
@@ -687,7 +884,7 @@ export async function deleteGoogleDriveFile(params: {
   if (deleteRes.status === 401) {
     cachedAccessToken = null;
     throw new GoogleDriveUploadError(
-      'สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google" เพื่อเชื่อมต่อใหม่แล้วลองลบอีกครั้ง',
+      `สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google (@${REQUIRED_GOOGLE_EMAIL_DOMAIN})" เพื่อเชื่อมต่อใหม่แล้วลองลบอีกครั้ง`,
       'UNAUTHENTICATED',
       401
     );
@@ -713,7 +910,7 @@ export async function deleteGoogleDriveFile(params: {
     if (trashRes.status === 401) {
       cachedAccessToken = null;
       throw new GoogleDriveUploadError(
-        'สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google" เพื่อเชื่อมต่อใหม่แล้วลองลบอีกครั้ง',
+        `สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google (@${REQUIRED_GOOGLE_EMAIL_DOMAIN})" เพื่อเชื่อมต่อใหม่แล้วลองลบอีกครั้ง`,
         'UNAUTHENTICATED',
         401
       );
@@ -743,9 +940,11 @@ export async function ensureDriveSubfolder(params: {
   folderName: string;
   parentFolderId?: string | null;
 }): Promise<string> {
+  assertAuthorizedSpuSession();
   const { accessToken, folderName } = params;
-  const resolvedParentId = params.parentFolderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
-  const safeName = folderName.trim().replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const resolvedParentId = sanitizeDriveId(params.parentFolderId);
+  const cleanDisplayName = folderName.replace(/[/\\\r\n]+/g, ' ').trim() || 'รายวิชาทั่วไป';
+  const safeName = cleanDisplayName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   const parentClause = resolvedParentId ? ` and '${resolvedParentId}' in parents` : '';
   const query = `mimeType = 'application/vnd.google-apps.folder' and name = '${safeName}' and trashed = false${parentClause}`;
 
@@ -760,7 +959,7 @@ export async function ensureDriveSubfolder(params: {
   if (searchRes.status === 401) {
     cachedAccessToken = null;
     throw new GoogleDriveUploadError(
-      'สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google" เพื่อเชื่อมต่อใหม่',
+      `สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google (@${REQUIRED_GOOGLE_EMAIL_DOMAIN})" เพื่อเชื่อมต่อใหม่`,
       'UNAUTHENTICATED',
       401
     );
@@ -774,7 +973,7 @@ export async function ensureDriveSubfolder(params: {
   }
 
   const createBody: { name: string; mimeType: string; parents?: string[] } = {
-    name: folderName.trim(),
+    name: cleanDisplayName,
     mimeType: 'application/vnd.google-apps.folder',
   };
   if (resolvedParentId) {
@@ -798,7 +997,7 @@ export async function ensureDriveSubfolder(params: {
     if (createRes.status === 401) {
       cachedAccessToken = null;
       throw new GoogleDriveUploadError(
-        'สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google" เพื่อเชื่อมต่อใหม่',
+        `สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google (@${REQUIRED_GOOGLE_EMAIL_DOMAIN})" เพื่อเชื่อมต่อใหม่`,
         'UNAUTHENTICATED',
         401
       );
@@ -807,12 +1006,12 @@ export async function ensureDriveSubfolder(params: {
       throwMappedDriveError(
         createRes.status,
         apiErr,
-        `ไม่สามารถสร้างโฟลเดอร์ย่อย "${folderName}" ในโฟลเดอร์ปลายทางได้`,
+        `ไม่สามารถสร้างโฟลเดอร์ย่อย "${cleanDisplayName}" ในโฟลเดอร์ปลายทางได้`,
         resolvedParentId
       );
     }
     throw new GoogleDriveUploadError(
-      `ไม่สามารถสร้างโฟลเดอร์ "${folderName}" บน Google Drive ได้ (${createRes.status}): ${apiErr || 'ไม่ทราบสาเหตุ'}`,
+      `ไม่สามารถสร้างโฟลเดอร์ "${cleanDisplayName}" บน Google Drive ได้ (${createRes.status}): ${apiErr || 'ไม่ทราบสาเหตุ'}`,
       'UPLOAD_FAILED',
       createRes.status
     );
@@ -823,8 +1022,9 @@ export async function ensureDriveSubfolder(params: {
 }
 
 /**
- * Resolves the `รหัสวิชา / สัปดาห์ที่ X` nested folder structure inside the user's Root Folder
- * (defaults to DEFAULT_DRIVE_FOLDER_ID when rootFolderId is not specified).
+ * Resolves the `รหัสวิชา / สัปดาห์ที่ X` nested folder structure inside the target SPU Root Folder
+ * (`DEFAULT_DRIVE_FOLDER_ID = 1n0mmreWwsAqHM-boBJQPOe279yyceRZu`), verifying folder access and
+ * resolving shortcuts automatically before creating subfolders.
  */
 export async function ensureCourseWeekDriveFolder(params: {
   accessToken: string;
@@ -832,9 +1032,33 @@ export async function ensureCourseWeekDriveFolder(params: {
   courseFolderName: string;
   weekFolderName?: string | null;
 }): Promise<{ folderId: string; folderPath: string }> {
+  const activeEmail = assertAuthorizedSpuSession();
   const { accessToken, courseFolderName, weekFolderName } = params;
-  const resolvedRootId = params.rootFolderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
-  const cleanCourse = courseFolderName.trim() || 'รายวิชาทั่วไป';
+  const requestedRootId = sanitizeDriveId(params.rootFolderId);
+
+  const rootAccess = await verifyDriveFolderAccess({
+    accessToken,
+    folderId: requestedRootId,
+  });
+
+  if (!rootAccess.isFolder) {
+    throw new GoogleDriveUploadError(
+      `ลิงก์ปลายทาง (${requestedRootId}) ไม่ใช่โฟลเดอร์ Google Drive กรุณาตรวจสอบลิงก์โฟลเดอร์อีกครั้ง`,
+      'FOLDER_NOT_FOUND',
+      400
+    );
+  }
+
+  if (!rootAccess.canWrite) {
+    throw new GoogleDriveUploadError(
+      `บัญชี ${activeEmail} มีสิทธิ์อ่านเท่านั้น ยังไม่มีสิทธิ์เขียน (Editor) ในโฟลเดอร์ "${rootAccess.name}" (${rootAccess.webViewLink}) กรุณาขอสิทธิ์ Editor ในโฟลเดอร์นี้ก่อนบันทึกไฟล์`,
+      'FORBIDDEN',
+      403
+    );
+  }
+
+  const resolvedRootId = rootAccess.id;
+  const cleanCourse = courseFolderName.replace(/[/\\\r\n]+/g, ' ').trim() || 'รายวิชาทั่วไป';
   const courseId = await ensureDriveSubfolder({
     accessToken,
     folderName: cleanCourse,
@@ -842,7 +1066,7 @@ export async function ensureCourseWeekDriveFolder(params: {
   });
 
   if (weekFolderName?.trim()) {
-    const cleanWeek = weekFolderName.trim();
+    const cleanWeek = weekFolderName.replace(/[/\\\r\n]+/g, ' ').trim();
     const weekId = await ensureDriveSubfolder({
       accessToken,
       folderName: cleanWeek,
@@ -855,8 +1079,8 @@ export async function ensureCourseWeekDriveFolder(params: {
 }
 
 /**
- * Uploads any binary or text file (e.g., .pptx, .pdf, .docx, .txt, .json) to Google Drive inside the target folder
- * using spec-compliant RFC 2387 `multipart/related` framing (required by Drive REST API v3 uploadType=multipart).
+ * Uploads any binary or text file (e.g., .pptx, .pdf, .docx, .txt, .json) to Google Drive inside the target folder.
+ * Automatically uses `uploadType=resumable` for payloads > 4 MB and RFC 2387 `multipart/related` for smaller files.
  * Optionally set `targetMimeType` (e.g. 'application/vnd.google-apps.presentation') to convert on Drive.
  */
 export async function uploadBinaryFileToGoogleDrive(params: {
@@ -868,81 +1092,17 @@ export async function uploadBinaryFileToGoogleDrive(params: {
   folderId?: string | null;
 }): Promise<UploadedGoogleDocResult> {
   const { accessToken, fileName, blob, mimeType, targetMimeType } = params;
-  const cleanFolderId = params.folderId?.trim() || DEFAULT_DRIVE_FOLDER_ID;
+  const cleanFolderId = sanitizeDriveId(params.folderId);
   const resolvedSourceMime = mimeType || blob.type || 'application/octet-stream';
   const resolvedTargetMime = targetMimeType || resolvedSourceMime;
 
-  const metadata: { name: string; mimeType: string; parents?: string[] } = {
-    name: fileName,
-    mimeType: resolvedTargetMime,
-  };
-  if (cleanFolderId) {
-    metadata.parents = [cleanFolderId];
-  }
-
-  const boundary = `-------drive_bin_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  const multipartBody = new Blob(
-    [
-      `--${boundary}\r\n`,
-      'Content-Type: application/json; charset=UTF-8\r\n\r\n',
-      JSON.stringify(metadata),
-      `\r\n--${boundary}\r\n`,
-      `Content-Type: ${resolvedSourceMime}\r\n\r\n`,
-      blob,
-      `\r\n--${boundary}--\r\n`,
-    ],
-    { type: `multipart/related; boundary=${boundary}` }
-  );
-
-  const response = await fetch(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink,parents',
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': `multipart/related; boundary=${boundary}`,
-      },
-      body: multipartBody,
-    }
-  );
-
-  if (!response.ok) {
-    const apiErr = await extractDriveApiErrorMessage(response);
-    throwMappedDriveError(
-      response.status,
-      apiErr,
-      `ไม่สามารถอัปโหลดไฟล์ "${fileName}" ไปยัง Google Drive ได้`,
-      cleanFolderId
-    );
-  }
-
-  const created = (await response.json()) as {
-    id: string;
-    name?: string;
-    webViewLink?: string;
-    parents?: string[];
-  };
-
-  if (!created?.id) {
-    throw new GoogleDriveUploadError(
-      'Google Drive ไม่ได้ส่งรหัสไฟล์กลับมาหลังอัปโหลด',
-      'UPLOAD_FAILED',
-      response.status
-    );
-  }
-
-  const fallbackLink =
-    resolvedTargetMime === 'application/vnd.google-apps.presentation'
-      ? `https://docs.google.com/presentation/d/${created.id}/edit`
-      : resolvedTargetMime === 'application/vnd.google-apps.document'
-        ? `https://docs.google.com/document/d/${created.id}/edit`
-        : `https://drive.google.com/file/d/${created.id}/view`;
-
-  return {
-    id: created.id,
-    name: created.name || fileName,
-    webViewLink: created.webViewLink || fallbackLink,
-    folderId: created.parents?.[0] || cleanFolderId,
-    uploadedAt: new Date().toISOString(),
-  };
+  return uploadBlobViaDriveV3({
+    accessToken,
+    fileName,
+    blob,
+    sourceMimeType: resolvedSourceMime,
+    targetMimeType: resolvedTargetMime,
+    folderId: cleanFolderId,
+    errorContext: `ไม่สามารถอัปโหลดไฟล์ "${fileName}" ไปยัง Google Drive ได้`,
+  });
 }

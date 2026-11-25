@@ -95,6 +95,52 @@
     line-height: 1.15 !important;
   }
 
+  .stage5-kanit-doc,
+  .stage5-kanit-doc .academic-markdown {
+    font-family: "Kanit", "IBM Plex Sans Thai", sans-serif !important;
+    font-size: 12pt !important;
+    line-height: 1.45 !important;
+  }
+
+  .stage5-kanit-doc h1,
+  .stage5-kanit-doc h2,
+  .stage5-kanit-doc .academic-markdown h1,
+  .stage5-kanit-doc .academic-markdown h2,
+  .stage5-kanit-doc .academic-markdown h3 {
+    font-family: "Kanit", "IBM Plex Sans Thai", sans-serif !important;
+    font-size: 14pt !important;
+    font-weight: 700 !important;
+    text-align: left !important;
+    text-indent: 0 !important;
+    line-height: 1.35 !important;
+  }
+
+  .stage5-kanit-doc h3,
+  .stage5-kanit-doc h4,
+  .stage5-kanit-doc .academic-markdown h4 {
+    font-family: "Kanit", "IBM Plex Sans Thai", sans-serif !important;
+    font-size: 12pt !important;
+    font-weight: 700 !important;
+    text-align: left !important;
+    text-indent: 0 !important;
+    line-height: 1.4 !important;
+  }
+
+  .stage5-kanit-doc p,
+  .stage5-kanit-doc .academic-markdown p.academic-body-para,
+  .stage5-kanit-doc .academic-markdown ul,
+  .stage5-kanit-doc .academic-markdown ol,
+  .stage5-kanit-doc .academic-markdown li,
+  .stage5-kanit-doc .academic-markdown blockquote,
+  .stage5-kanit-doc .academic-markdown table,
+  .stage5-kanit-doc .academic-markdown th,
+  .stage5-kanit-doc .academic-markdown td,
+  .stage5-kanit-doc figcaption {
+    font-family: "Kanit", "IBM Plex Sans Thai", sans-serif !important;
+    font-size: 12pt !important;
+    line-height: 1.45 !important;
+  }
+
   .a4-section-break {
     break-before: page;
   }

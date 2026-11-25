@@ -49,12 +49,85 @@ const app = express();
 const PORT =
   process.env.NODE_ENV === 'production' ? Number(process.env.PORT) || 3000 : 3000;
 
+const MAX_UPLOAD_BYTES = 31 * 1024 * 1024; // Just under nginx 32M limit
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 31 * 1024 * 1024, // Just under nginx 32M limit
+    fileSize: MAX_UPLOAD_BYTES,
   },
 });
+
+const optionalSingleFileUpload: express.RequestHandler = (req, res, next) => {
+  if (req.is('multipart/form-data')) {
+    upload.single('file')(req, res, next);
+    return;
+  }
+  next();
+};
+
+interface ResolvedUploadedFile {
+  buffer: Buffer;
+  mimeType: string;
+  originalName: string;
+  fileSize: number;
+}
+
+function resolveUploadedFile(
+  req: express.Request
+): { file: ResolvedUploadedFile } | { error: string; status: number } | null {
+  if (req.file) {
+    const originalName = /[^\u0000-\u00ff]/.test(req.file.originalname)
+      ? req.file.originalname
+      : Buffer.from(req.file.originalname, 'latin1').toString('utf8');
+    return {
+      file: {
+        buffer: req.file.buffer,
+        mimeType: req.file.mimetype || 'application/octet-stream',
+        originalName: path.basename(originalName) || 'document',
+        fileSize: req.file.size,
+      },
+    };
+  }
+
+  const body = req.body as {
+    fileName?: unknown;
+    mimeType?: unknown;
+    fileBase64?: unknown;
+  } | null;
+
+  if (!body || typeof body.fileBase64 !== 'string' || !body.fileBase64.trim()) {
+    return null;
+  }
+
+  const rawName = typeof body.fileName === 'string' ? body.fileName.trim() : '';
+  const safeName = path.basename(rawName.replace(/[\0\r\n]/g, '')).slice(0, 255) || 'document';
+  const safeMime =
+    typeof body.mimeType === 'string' && body.mimeType.trim()
+      ? body.mimeType.trim().slice(0, 150)
+      : 'application/octet-stream';
+
+  const cleanedBase64 = body.fileBase64.includes(',')
+    ? body.fileBase64.slice(body.fileBase64.indexOf(',') + 1)
+    : body.fileBase64;
+
+  const buffer = Buffer.from(cleanedBase64.trim(), 'base64');
+  if (buffer.length === 0) {
+    return { error: 'ไฟล์ที่ส่งมาไม่มีข้อมูล กรุณาเลือกไฟล์ใหม่อีกครั้ง', status: 400 };
+  }
+  if (buffer.length > MAX_UPLOAD_BYTES) {
+    return { error: 'ไฟล์มีขนาดใหญ่เกิน 31 MB', status: 413 };
+  }
+
+  return {
+    file: {
+      buffer,
+      mimeType: safeMime,
+      originalName: safeName,
+      fileSize: buffer.length,
+    },
+  };
+}
 
 interface ExtractionJob {
   jobId: string;
@@ -82,6 +155,15 @@ function cleanupOldJobs() {
 
 app.use(express.json({ limit: '31mb' }));
 
+// Prevent browsers/proxies from caching API responses or sniffing HTML
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  next();
+});
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, hasApiKey: hasGeminiApiKey() });
 });
@@ -95,20 +177,23 @@ app.get('/api/jobs/:jobId', (req, res) => {
   res.json(job);
 });
 
-app.post('/api/extract/tqf', upload.single('file'), (req, res) => {
+app.post('/api/extract/tqf', optionalSingleFileUpload, (req, res) => {
   cleanupOldJobs();
-  if (!req.file) {
+  const resolved = resolveUploadedFile(req);
+  if (!resolved) {
     res.status(400).json({ error: 'กรุณาอัปโหลดไฟล์ PDF ของ มคอ.' });
     return;
   }
+  if ('error' in resolved) {
+    res.status(resolved.status).json({ error: resolved.error });
+    return;
+  }
 
-  const originalName = /[^\u0000-\u00ff]/.test(req.file.originalname)
-    ? req.file.originalname
-    : Buffer.from(req.file.originalname, 'latin1').toString('utf8');
+  const { buffer: fileBuffer, mimeType, originalName, fileSize } = resolved.file;
   const lowerName = originalName.toLowerCase();
   const isPdfOrDocx =
-    req.file.mimetype === 'application/pdf' ||
-    req.file.mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    mimeType === 'application/pdf' ||
+    mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
     lowerName.endsWith('.pdf') ||
     lowerName.endsWith('.docx');
 
@@ -118,9 +203,6 @@ app.post('/api/extract/tqf', upload.single('file'), (req, res) => {
   }
 
   const jobId = crypto.randomUUID();
-  const fileBuffer = req.file.buffer;
-  const mimeType = req.file.mimetype;
-  const fileSize = req.file.size;
 
   const job: ExtractionJob = {
     jobId,
@@ -166,20 +248,20 @@ app.post('/api/extract/tqf', upload.single('file'), (req, res) => {
   });
 });
 
-app.post('/api/extract/syllabus', upload.single('file'), (req, res) => {
+app.post('/api/extract/syllabus', optionalSingleFileUpload, (req, res) => {
   cleanupOldJobs();
-  if (!req.file) {
+  const resolved = resolveUploadedFile(req);
+  if (!resolved) {
     res.status(400).json({ error: 'กรุณาอัปโหลดไฟล์คอร์สซิลลาบัส' });
     return;
   }
+  if ('error' in resolved) {
+    res.status(resolved.status).json({ error: resolved.error });
+    return;
+  }
 
-  const originalName = /[^\u0000-\u00ff]/.test(req.file.originalname)
-    ? req.file.originalname
-    : Buffer.from(req.file.originalname, 'latin1').toString('utf8');
+  const { buffer: fileBuffer, mimeType, originalName, fileSize } = resolved.file;
   const jobId = crypto.randomUUID();
-  const fileBuffer = req.file.buffer;
-  const mimeType = req.file.mimetype;
-  const fileSize = req.file.size;
 
   const job: ExtractionJob = {
     jobId,
@@ -193,8 +275,10 @@ app.post('/api/extract/syllabus', upload.single('file'), (req, res) => {
   jobs.set(jobId, job);
 
   let tqfWeeklyPlan: TqfWeeklyPlanItem[] | undefined;
-  const rawTqfWeekly = typeof req.body?.tqfWeeklyPlan === 'string' ? req.body.tqfWeeklyPlan : '';
-  if (rawTqfWeekly.trim()) {
+  const rawTqfWeekly = req.body?.tqfWeeklyPlan;
+  if (Array.isArray(rawTqfWeekly)) {
+    tqfWeeklyPlan = rawTqfWeekly as TqfWeeklyPlanItem[];
+  } else if (typeof rawTqfWeekly === 'string' && rawTqfWeekly.trim()) {
     try {
       const parsed = JSON.parse(rawTqfWeekly);
       if (Array.isArray(parsed)) {
@@ -963,7 +1047,17 @@ app.use((err: unknown, req: express.Request, res: express.Response, next: expres
     res.status(400).json({ error: `ข้อผิดพลาดในการอัปโหลดไฟล์: ${err.message}` });
     return;
   }
-  if (req.path.startsWith('/api')) {
+  const errObj = err as { type?: string; status?: number; statusCode?: number; message?: string } | null;
+  const isApiReq = req.path.startsWith('/api') || req.originalUrl.startsWith('/api');
+  if (isApiReq) {
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413 || errObj?.statusCode === 413) {
+      res.status(413).json({ error: 'ข้อมูลที่ส่งมีขนาดใหญ่เกิน 31 MB กรุณาลดขนาดไฟล์หรือข้อมูลแล้วลองใหม่' });
+      return;
+    }
+    if (errObj?.status === 400 || errObj?.statusCode === 400) {
+      res.status(400).json({ error: `รูปแบบข้อมูลที่ส่งไม่ถูกต้อง: ${errObj.message || 'Bad Request'}` });
+      return;
+    }
     const message = err instanceof Error ? err.message : 'เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์';
     res.status(500).json({ error: message });
     return;
@@ -978,11 +1072,22 @@ async function startServer() {
       server: { middlewareMode: true },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    // Guard so no /api request can ever be served index.html by Vite SPA fallback
+    app.use((req, res, next) => {
+      if (req.path.startsWith('/api') || req.originalUrl.startsWith('/api')) {
+        res.status(404).json({ error: 'ไม่พบ API endpoint ที่ร้องขอ' });
+        return;
+      }
+      vite.middlewares(req, res, next);
+    });
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api') || req.originalUrl.startsWith('/api')) {
+        res.status(404).json({ error: 'ไม่พบ API endpoint ที่ร้องขอ' });
+        return;
+      }
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

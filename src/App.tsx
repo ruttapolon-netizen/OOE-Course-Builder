@@ -61,6 +61,13 @@ import {
   type WeeklyStageBundle,
 } from './types/studio';
 import { alignSyllabusWithTqfWeeklyLo } from './utils/alignWeeklyLo';
+import {
+  ApiHtmlResponseError,
+  fetchApiJson,
+  fileToBase64,
+  parseApiJsonResponse,
+  pollApiJob,
+} from './utils/apiClient';
 import { downloadTextFile } from './utils/exportHelpers';
 import {
   buildSlidesPptxBlob,
@@ -80,6 +87,7 @@ import {
   DEFAULT_DRIVE_FOLDER_ID,
   DEFAULT_DRIVE_FOLDER_URL,
   GoogleDriveUploadError,
+  buildDriveFolderUrl,
   deleteGoogleDriveFile,
   ensureCourseWeekDriveFolder,
   getCachedGoogleAccessToken,
@@ -447,73 +455,21 @@ export default function App() {
     };
   }, [project.tqfData, project.syllabusData]);
 
-  // API Helpers
+  // API Helpers (resilient against proxy HTML interstitials / transient disconnects)
   const parseApiJson = async <T,>(response: Response, fallbackError: string): Promise<T> => {
-    const rawText = await response.text();
-    const trimmed = rawText.trim();
-    let parsed: unknown = null;
-    if (trimmed) {
-      try {
-        parsed = JSON.parse(trimmed);
-      } catch {
-        if (trimmed.startsWith('<')) {
-          if (response.status === 413) {
-            throw new Error('ไฟล์มีขนาดใหญ่เกินขีดจำกัด (แนะนำไม่เกิน 20 MB)');
-          }
-          if (response.status === 502 || response.status === 504) {
-            throw new Error('เซิร์ฟเวอร์ประมวลผลนานเกินกำหนด (Timeout) กรุณาลองใหม่อีกครั้ง');
-          }
-          throw new Error(
-            `การเชื่อมต่อ API ได้รับหน้า HTML กลับมาแทนข้อมูล JSON (HTTP ${response.status}) กรุณารีเฟรชหน้าเว็บแล้วลองใหม่`
-          );
-        }
-        throw new Error(`รูปแบบข้อมูลตอบกลับไม่ถูกต้อง: ${trimmed.slice(0, 120)}`);
-      }
-    }
-    if (!response.ok) {
-      const errMsg =
-        typeof parsed === 'object' &&
-        parsed !== null &&
-        'error' in parsed &&
-        typeof (parsed as { error?: unknown }).error === 'string'
-          ? (parsed as { error: string }).error
-          : `${fallbackError} (HTTP ${response.status})`;
-      throw new Error(errMsg);
-    }
-    if (!parsed || typeof parsed !== 'object') {
-      throw new Error(fallbackError);
-    }
-    return parsed as T;
+    return parseApiJsonResponse<T>(response, fallbackError);
   };
 
   const pollExtractionJob = async <T,>(
     jobId: string,
     onStageUpdate: (stage: string) => void
   ): Promise<{ data: T; extractedAt: string }> => {
-    const maxPolls = 180;
-    for (let i = 0; i < maxPolls; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 1200));
-      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
-      const job = await parseApiJson<{
-        status: 'processing' | 'completed' | 'error';
-        stage?: string;
-        data?: T;
-        extractedAt?: string;
-        error?: string;
-      }>(res, 'ไม่สามารถตรวจสอบสถานะการประมวลผลได้');
-
-      if (job.stage) onStageUpdate(job.stage);
-      if (job.status === 'completed' && job.data) {
-        return {
-          data: job.data,
-          extractedAt: job.extractedAt || new Date().toISOString(),
-        };
-      }
-      if (job.status === 'error') {
-        throw new Error(job.error || 'เกิดข้อผิดพลาดระหว่างประมวลผล');
-      }
-    }
-    throw new Error('การประมวลผลใช้เวลานานเกินกำหนด กรุณาลองใหม่อีกครั้ง');
+    return pollApiJob<T>(jobId, {
+      onStageUpdate,
+      fallbackError: 'ไม่สามารถตรวจสอบสถานะการประมวลผลได้',
+      maxPolls: 180,
+      intervalMs: 1200,
+    });
   };
 
   const runStudioJob = async <T,>(
@@ -522,12 +478,20 @@ export default function App() {
     fallbackError: string,
     onStage: (msg: string) => void
   ): Promise<T> => {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const start = await parseApiJson<{ jobId: string; stage?: string }>(res, fallbackError);
+    const start = await fetchApiJson<{ jobId: string; stage?: string }>(
+      endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      fallbackError,
+      {
+        onRetry: (attempt, max) => {
+          onStage(`เซิร์ฟเวอร์กำลังเตรียมพร้อม กำลังเชื่อมต่อใหม่อัตโนมัติ (${attempt}/${max})...`);
+        },
+      }
+    );
     if (start.stage) onStage(start.stage);
     const result = await pollExtractionJob<T>(start.jobId, onStage);
     return result.data;
@@ -545,13 +509,54 @@ export default function App() {
     setTqfError(null);
 
     try {
-      const formData = new FormData();
-      formData.append('file', file);
-      const response = await fetch('/api/extract/tqf', { method: 'POST', body: formData });
-      const startPayload = await parseApiJson<{ jobId: string; stage?: string }>(
-        response,
-        'ไม่สามารถเริ่มต้นสกัดข้อมูลจากไฟล์ มคอ.3 ได้'
-      );
+      const buildTqfFormData = () => {
+        const fd = new FormData();
+        fd.append('file', file);
+        return fd;
+      };
+
+      let startPayload: { jobId: string; stage?: string };
+      try {
+        startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+          '/api/extract/tqf',
+          () => ({ method: 'POST', body: buildTqfFormData() }),
+          'ไม่สามารถเริ่มต้นสกัดข้อมูลจากไฟล์ มคอ.3 ได้',
+          {
+            warmSession: true,
+            maxRetries: 2,
+            onRetry: (attempt, max) => {
+              setTqfStageMsg(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+            },
+          }
+        );
+      } catch (uploadErr) {
+        if (uploadErr instanceof ApiHtmlResponseError && file.size <= 22 * 1024 * 1024) {
+          setTqfStageMsg('กำลังสลับช่องทางอัปโหลดสำรอง (JSON) เพื่อส่งไฟล์ มคอ.3...');
+          const fileBase64 = await fileToBase64(file);
+          startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+            '/api/extract/tqf',
+            () => ({
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                fileName: file.name,
+                mimeType: file.type || 'application/pdf',
+                fileBase64,
+              }),
+            }),
+            'ไม่สามารถเริ่มต้นสกัดข้อมูลจากไฟล์ มคอ.3 ได้',
+            {
+              warmSession: true,
+              maxRetries: 3,
+              onRetry: (attempt, max) => {
+                setTqfStageMsg(`กำลังส่งไฟล์ผ่านช่องทางสำรองใหม่อัตโนมัติ (${attempt}/${max})...`);
+              },
+            }
+          );
+        } else {
+          throw uploadErr;
+        }
+      }
       if (startPayload.stage) setTqfStageMsg(startPayload.stage);
       const result = await pollExtractionJob<TqfExtractedData>(startPayload.jobId, setTqfStageMsg);
       const normalized = normalizeTqfData(result.data);
@@ -632,19 +637,59 @@ export default function App() {
     setSylError(null);
 
     try {
-      const formData = new FormData();
-      formData.append('file', file);
-      if (project.tqfData?.teachingAndAssessmentPlan.weeklyPlan.length) {
-        formData.append(
-          'tqfWeeklyPlan',
-          JSON.stringify(project.tqfData.teachingAndAssessmentPlan.weeklyPlan)
+      const tqfWeeklyPlan = project.tqfData?.teachingAndAssessmentPlan.weeklyPlan || [];
+      const buildSyllabusFormData = () => {
+        const fd = new FormData();
+        fd.append('file', file);
+        if (tqfWeeklyPlan.length) {
+          fd.append('tqfWeeklyPlan', JSON.stringify(tqfWeeklyPlan));
+        }
+        return fd;
+      };
+
+      let startPayload: { jobId: string; stage?: string };
+      try {
+        startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+          '/api/extract/syllabus',
+          () => ({ method: 'POST', body: buildSyllabusFormData() }),
+          'ไม่สามารถเริ่มต้นสกัดข้อมูลจาก Course Schedule ได้',
+          {
+            warmSession: true,
+            maxRetries: 2,
+            onRetry: (attempt, max) => {
+              setSylStageMsg(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+            },
+          }
         );
+      } catch (uploadErr) {
+        if (uploadErr instanceof ApiHtmlResponseError && file.size <= 22 * 1024 * 1024) {
+          setSylStageMsg('กำลังสลับช่องทางอัปโหลดสำรอง (JSON) เพื่อส่งไฟล์ Course Schedule...');
+          const fileBase64 = await fileToBase64(file);
+          startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+            '/api/extract/syllabus',
+            () => ({
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                fileName: file.name,
+                mimeType: file.type || 'application/octet-stream',
+                fileBase64,
+                tqfWeeklyPlan: tqfWeeklyPlan.length ? tqfWeeklyPlan : undefined,
+              }),
+            }),
+            'ไม่สามารถเริ่มต้นสกัดข้อมูลจาก Course Schedule ได้',
+            {
+              warmSession: true,
+              maxRetries: 3,
+              onRetry: (attempt, max) => {
+                setSylStageMsg(`กำลังส่งไฟล์ผ่านช่องทางสำรองใหม่อัตโนมัติ (${attempt}/${max})...`);
+              },
+            }
+          );
+        } else {
+          throw uploadErr;
+        }
       }
-      const response = await fetch('/api/extract/syllabus', { method: 'POST', body: formData });
-      const startPayload = await parseApiJson<{ jobId: string; stage?: string }>(
-        response,
-        'ไม่สามารถเริ่มต้นสกัดข้อมูลจาก Course Schedule ได้'
-      );
       if (startPayload.stage) setSylStageMsg(startPayload.stage);
       const result = await pollExtractionJob<SyllabusExtractedData>(
         startPayload.jobId,
@@ -1061,16 +1106,19 @@ export default function App() {
     }
   };
 
-  // Google Drive Auth handlers
+  // Google Drive Auth handlers (Sripatum University @spu.ac.th only)
   const handleDriveSignIn = async (forceConsent = false) => {
     setDriveAuthLoading(true);
     setDriveAuthError(null);
+    setDriveUploadError(null);
     try {
       const { profile } = await signInWithGoogleDrive(forceConsent);
       setDriveAccount(profile);
       setDriveHasToken(true);
     } catch (err) {
-      setDriveAuthError(err instanceof Error ? err.message : 'ไม่สามารถลงชื่อเข้าใช้ Google ได้');
+      const msg = err instanceof Error ? err.message : 'ไม่สามารถลงชื่อเข้าใช้ Google (@spu.ac.th) ได้';
+      setDriveAuthError(msg);
+      setDriveUploadError(msg);
     } finally {
       setDriveAuthLoading(false);
     }
@@ -1529,7 +1577,10 @@ export default function App() {
   const nextStageMeta = STUDIO_STAGES.find((s) => s.stage === activeStage + 1);
   const activeStageStatus = getStageStatus(activeStage);
   const activeStageTargetFolder =
-    activeStage >= 5 ? `${courseCode} / สัปดาห์ที่ ${selectedWeek}` : `${courseCode}`;
+    activeStage >= 6 ? `${courseCode} / สัปดาห์ที่ ${selectedWeek}` : `${courseCode}`;
+  const activeDriveRootFolderUrl = buildDriveFolderUrl(
+    project.driveSettings.rootFolderId || DEFAULT_DRIVE_FOLDER_ID
+  );
 
   // Stage 2 inline schedule editing helpers
   const updateSyllabusWeekRow = (
@@ -1748,6 +1799,34 @@ export default function App() {
             <span className="hidden sm:inline">บันทึกงาน (.json)</span>
           </button>
 
+          {(!driveAccount || !driveHasToken) && (
+            <button
+              type="button"
+              disabled={driveAuthLoading}
+              onClick={() => {
+                void handleDriveSignIn(false).then(() => {
+                  if (!getCachedGoogleAccessToken()) {
+                    setDriveModalOpen(true);
+                  }
+                });
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+              title="เข้าสู่ระบบด้วยอีเมลมหาวิทยาลัยศรีปทุม (@spu.ac.th)"
+            >
+              {driveAuthLoading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-700" />
+              ) : (
+                <svg viewBox="0 0 48 48" className="w-3.5 h-3.5 shrink-0" aria-hidden="true">
+                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                </svg>
+              )}
+              <span className="hidden md:inline">Sign in (@spu.ac.th)</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setDriveModalOpen(true)}
@@ -1759,7 +1838,7 @@ export default function App() {
           >
             <Cloud className="w-3.5 h-3.5" />
             <span className="hidden md:inline">
-              {driveAccount && driveHasToken ? 'Drive พร้อมใช้งาน' : 'Google Drive'}
+              {driveAccount && driveHasToken ? driveAccount.email : 'Google Drive'}
             </span>
           </button>
 
@@ -2516,6 +2595,11 @@ export default function App() {
             hasContent={Boolean(getStageCurrentData(activeStage))}
             hasDriveSave={activeStageMeta.hasDriveSave}
             targetFolderPath={activeStageTargetFolder}
+            targetFolderUrl={activeDriveRootFolderUrl}
+            driveAccountEmail={driveAccount?.email || null}
+            driveHasToken={driveHasToken}
+            driveAuthLoading={driveAuthLoading}
+            onDriveSignIn={() => handleDriveSignIn(false)}
             isManualEditing={manualEditStage === activeStage}
             onToggleManualEdit={() =>
               setManualEditStage((prev) => (prev === activeStage ? null : activeStage))

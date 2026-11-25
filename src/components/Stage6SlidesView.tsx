@@ -43,6 +43,7 @@ import {
   type Stage6ParsedWeekOption,
   type Stage6SlidesData,
 } from '../types/studio';
+import { fetchApiJson, pollApiJob } from '../utils/apiClient';
 import type { GoogleAccountProfile } from '../utils/googleDriveDocs';
 
 export interface Stage6GenerateRequest {
@@ -397,51 +398,46 @@ export function Stage6SlidesView({
         formData.append('pastedText', pastedText.trim());
       }
 
-      const startRes = await fetch('/api/studio/stage6-parse-source', {
-        method: 'POST',
-        body: formData,
-      });
-      const startJson = (await startRes.json()) as {
+      const startJson = await fetchApiJson<{
         jobId?: string;
         stage?: string;
         error?: string;
-      };
-      if (!startRes.ok || !startJson.jobId) {
+      }>(
+        '/api/studio/stage6-parse-source',
+        {
+          method: 'POST',
+          body: formData,
+        },
+        'ไม่สามารถเริ่มวิเคราะห์เอกสารได้',
+        {
+          onRetry: (attempt, max) => {
+            setParseStageMsg(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+          },
+        }
+      );
+      if (!startJson.jobId) {
         throw new Error(startJson.error || 'ไม่สามารถเริ่มวิเคราะห์เอกสารได้');
       }
 
       if (startJson.stage) setParseStageMsg(startJson.stage);
 
-      for (let attempt = 0; attempt < 180; attempt++) {
-        await new Promise((r) => setTimeout(r, 1500));
-        const pollRes = await fetch(`/api/jobs/${startJson.jobId}`);
-        const pollJson = (await pollRes.json()) as {
-          status?: string;
-          stage?: string;
-          error?: string;
-          data?: {
-            courseTitle: string;
-            extractedSummary: string;
-            weeks: Stage6ParsedWeekOption[];
-          };
-        };
-        if (!pollRes.ok) {
-          throw new Error(pollJson.error || 'ไม่สามารถตรวจสอบสถานะการวิเคราะห์เอกสารได้');
-        }
-        if (pollJson.stage) setParseStageMsg(pollJson.stage);
-        if (pollJson.status === 'completed' && pollJson.data) {
-          setCustomParsedDoc(pollJson.data);
-          if (pollJson.data.weeks.length > 0) {
-            onSelectWeek(pollJson.data.weeks[0].weekNumber);
-          }
-          setSourcePanelOpen(false);
-          return;
-        }
-        if (pollJson.status === 'error') {
-          throw new Error(pollJson.error || 'เกิดข้อผิดพลาดระหว่างวิเคราะห์เอกสาร');
-        }
+      const polled = await pollApiJob<{
+        courseTitle: string;
+        extractedSummary: string;
+        weeks: Stage6ParsedWeekOption[];
+      }>(startJson.jobId, {
+        onStageUpdate: setParseStageMsg,
+        fallbackError: 'ไม่สามารถตรวจสอบสถานะการวิเคราะห์เอกสารได้',
+        maxPolls: 180,
+        intervalMs: 1500,
+      });
+
+      setCustomParsedDoc(polled.data);
+      if (polled.data.weeks.length > 0) {
+        onSelectWeek(polled.data.weeks[0].weekNumber);
       }
-      throw new Error('ใช้เวลาวิเคราะห์เอกสารนานเกินกำหนด กรุณาลองใหม่อีกครั้ง');
+      setSourcePanelOpen(false);
+      return;
     } catch (err) {
       setParseError(err instanceof Error ? err.message : 'ไม่สามารถวิเคราะห์เอกสารได้');
     } finally {
@@ -521,13 +517,11 @@ export function Stage6SlidesView({
     setCc0Loading(true);
     setCc0Error(null);
     try {
-      const res = await fetch(
-        `/api/studio/stage6-cc0-search?q=${encodeURIComponent(q)}&limit=12`
+      const json = await fetchApiJson<{ images?: Cc0ImageCandidate[]; error?: string }>(
+        `/api/studio/stage6-cc0-search?q=${encodeURIComponent(q)}&limit=12`,
+        { method: 'GET' },
+        'ไม่สามารถค้นหารูปภาพ CC0 ได้'
       );
-      const json = (await res.json()) as { images?: Cc0ImageCandidate[]; error?: string };
-      if (!res.ok) {
-        throw new Error(json.error || 'ไม่สามารถค้นหารูปภาพ CC0 ได้');
-      }
       setCc0Results(json.images || []);
       if (!json.images || json.images.length === 0) {
         setCc0Error('ไม่พบรูปภาพ CC0 ที่ตรงกับคำค้น ลองใช้คำภาษาอังกฤษที่กว้างขึ้น เช่น "business meeting" หรือ "students laptop"');
@@ -2357,7 +2351,7 @@ export function Stage6SlidesView({
                     />
                   </svg>
                 )}
-                <span>Sign in with Google</span>
+                <span>Sign in with Google (@spu.ac.th)</span>
               </button>
             )}
 

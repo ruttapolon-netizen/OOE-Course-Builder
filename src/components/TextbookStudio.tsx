@@ -64,6 +64,7 @@ import {
   uploadHtmlAsGoogleDoc,
   type GoogleAccountProfile,
 } from '../utils/googleDriveDocs';
+import { fetchApiJson, pollApiJob } from '../utils/apiClient';
 import { parseUploadedProjectJson, type ParsedUploadedProject } from '../utils/projectFile';
 import { normalizeThaiAcademicMarkdown } from '../utils/thaiTypography';
 import { AcademicMarkdown, type FigureRegenerateRequest } from './AcademicMarkdown';
@@ -207,7 +208,7 @@ function buildSubtopicMarkdown(
 ): string {
   const parts: string[] = [
     `# ${blueprint.title}`,
-    `**รายวิชา:** ${config.courseLabel}  \n**สัปดาห์:** ${config.weekLabel}  \n**หัวข้อหลักประจำสัปดาห์:** ${config.mainTopic}  \n**หัวข้อย่อย:** ${blueprint.subtopicTitle}  \n**ภาษาและกลุ่มผู้เรียน:** ${config.communicationLanguage} · ${config.learnerAudience}  \n**เป้าหมายความยาวเฉพาะหัวข้อย่อยนี้:** ไม่น้อยกว่า ${blueprint.targetPages} หน้า A4 (ฟอนต์ TH Sarabun New 16 pt)`,
+    `**รายวิชา:** ${config.courseLabel}  \n**สัปดาห์:** ${config.weekLabel}  \n**หัวข้อหลักประจำสัปดาห์:** ${config.mainTopic}  \n**หัวข้อย่อย:** ${blueprint.subtopicTitle}  \n**ภาษาและกลุ่มผู้เรียน:** ${config.communicationLanguage} · ${config.learnerAudience}  \n**เป้าหมายความยาวเฉพาะหัวข้อย่อยนี้:** ไม่น้อยกว่า ${blueprint.targetPages} หน้า A4 (ฟอนต์ Kanit หัวข้อหลักตัวหนา 14 pt · หัวข้อย่อยตัวหนา 12 pt · ตัวอ่าน 12 pt)`,
     `## โครงร่างเอกสาร แผนผังจำนวนหน้า และแผนภาพประกอบ (เฟสที่ 1)\n\n${blueprint.blueprintMarkdown}`,
   ];
   for (const sec of [...sections].sort((a, b) => a.number - b.number)) {
@@ -405,12 +406,12 @@ async function markdownWithIllustrationsToWordHtml(
       const finalAiPrompt = aiImagePrompt || matched?.aiImagePrompt || '';
 
       const metaLines = [
-        `<figcaption style="margin-top:6pt; font-size:14pt; text-align:left;"><strong>ตำแหน่งวางภาพที่ ${escapeHtml(parsedId)}: ${escapeHtml(parsedTitle)}</strong><br/><em>คำบรรยายใต้ภาพ:</em> ${escapeHtml(finalCaption)}</figcaption>`,
+        `<figcaption style="margin-top:6pt; font-family:'Kanit', sans-serif; font-size:12pt; text-align:left;"><strong>ตำแหน่งวางภาพที่ ${escapeHtml(parsedId)}: ${escapeHtml(parsedTitle)}</strong><br/><em>คำบรรยายใต้ภาพ:</em> ${escapeHtml(finalCaption)}</figcaption>`,
         finalCc0
-          ? `<div style="margin-top:3pt; font-size:12pt; color:#475569; text-align:left;"><em>คำค้นหาภาพ CC0 (Wikimedia Commons / Rawpixel / PxHere):</em> "${escapeHtml(finalCc0)}"</div>`
+          ? `<div style="margin-top:3pt; font-family:'Kanit', sans-serif; font-size:12pt; color:#475569; text-align:left;"><em>คำค้นหาภาพ CC0 (Wikimedia Commons / Rawpixel / PxHere):</em> "${escapeHtml(finalCc0)}"</div>`
           : '',
         finalAiPrompt
-          ? `<div style="margin-top:2pt; font-size:11.5pt; color:#475569; text-align:left;"><em>AI Image Prompt:</em> "${escapeHtml(finalAiPrompt)}"</div>`
+          ? `<div style="margin-top:2pt; font-family:'Kanit', sans-serif; font-size:12pt; color:#475569; text-align:left;"><em>AI Image Prompt:</em> "${escapeHtml(finalAiPrompt)}"</div>`
           : '',
       ]
         .filter(Boolean)
@@ -554,6 +555,7 @@ function wrapWordDocumentHtml(title: string, bodyHtml: string): string {
 <head>
 <meta charset="utf-8" />
 <title>${escapeHtml(title)}</title>
+<link href="https://fonts.googleapis.com/css2?family=Kanit:wght@400;500;600;700&display=swap" rel="stylesheet" />
 <!--[if gte mso 9]>
 <xml>
   <w:WordDocument>
@@ -579,33 +581,18 @@ div.WordSection1 {
   page: WordSection1;
 }
 body {
-  font-family: "TH Sarabun New", "Sarabun", sans-serif;
-  font-size: 16pt;
-  line-height: 1.15;
+  font-family: "Kanit", sans-serif;
+  font-size: 12pt;
+  line-height: 1.4;
   color: #0f172a;
   margin: 0;
   padding: 0;
 }
 h1 {
-  font-family: "TH Sarabun New", "Sarabun", sans-serif;
-  font-size: 20pt;
+  font-family: "Kanit", sans-serif;
+  font-size: 14pt;
   font-weight: bold;
-  line-height: 1.15;
-  color: #0f172a;
-  text-align: left;
-  text-indent: 0;
-  margin-top: 16pt;
-  margin-bottom: 8pt;
-  page-break-after: avoid;
-}
-.doc-cover h1 {
-  text-align: center;
-}
-h2 {
-  font-family: "TH Sarabun New", "Sarabun", sans-serif;
-  font-size: 18pt;
-  font-weight: bold;
-  line-height: 1.15;
+  line-height: 1.35;
   color: #0f172a;
   text-align: left;
   text-indent: 0;
@@ -613,11 +600,26 @@ h2 {
   margin-bottom: 6pt;
   page-break-after: avoid;
 }
-h3 {
-  font-family: "TH Sarabun New", "Sarabun", sans-serif;
-  font-size: 16pt;
+.doc-cover h1 {
+  text-align: center;
+}
+h2 {
+  font-family: "Kanit", sans-serif;
+  font-size: 14pt;
   font-weight: bold;
-  line-height: 1.15;
+  line-height: 1.35;
+  color: #0f172a;
+  text-align: left;
+  text-indent: 0;
+  margin-top: 12pt;
+  margin-bottom: 6pt;
+  page-break-after: avoid;
+}
+h3 {
+  font-family: "Kanit", sans-serif;
+  font-size: 12pt;
+  font-weight: bold;
+  line-height: 1.4;
   color: #0f172a;
   text-align: left;
   text-indent: 0;
@@ -626,10 +628,10 @@ h3 {
   page-break-after: avoid;
 }
 h4 {
-  font-family: "TH Sarabun New", "Sarabun", sans-serif;
-  font-size: 16pt;
+  font-family: "Kanit", sans-serif;
+  font-size: 12pt;
   font-weight: bold;
-  line-height: 1.15;
+  line-height: 1.4;
   color: #1e293b;
   text-align: left;
   text-indent: 0;
@@ -638,10 +640,10 @@ h4 {
   page-break-after: avoid;
 }
 p, p.body-para {
-  font-family: "TH Sarabun New", "Sarabun", sans-serif;
-  font-size: 16pt;
+  font-family: "Kanit", sans-serif;
+  font-size: 12pt;
   font-weight: normal;
-  line-height: 1.15;
+  line-height: 1.4;
   text-align: justify;
   text-justify: inter-character;
   text-indent: 1.25cm;
@@ -657,9 +659,9 @@ p.no-indent, header p, .doc-cover p, blockquote p, th p, td p, figcaption p {
   text-align: center;
 }
 ul, ol {
-  font-family: "TH Sarabun New", "Sarabun", sans-serif;
-  font-size: 16pt;
-  line-height: 1.15;
+  font-family: "Kanit", sans-serif;
+  font-size: 12pt;
+  line-height: 1.4;
   margin-top: 0;
   margin-bottom: 6pt;
   padding-left: 1.25cm;
@@ -667,9 +669,9 @@ ul, ol {
   text-indent: 0;
 }
 li {
-  font-family: "TH Sarabun New", "Sarabun", sans-serif;
-  font-size: 16pt;
-  line-height: 1.15;
+  font-family: "Kanit", sans-serif;
+  font-size: 12pt;
+  line-height: 1.4;
   text-align: left;
   text-indent: 0;
   margin-bottom: 3pt;
@@ -678,9 +680,9 @@ table {
   border-collapse: collapse;
   width: 100%;
   margin: 10pt 0;
-  font-family: "TH Sarabun New", "Sarabun", sans-serif;
-  font-size: 15pt;
-  line-height: 1.15;
+  font-family: "Kanit", sans-serif;
+  font-size: 12pt;
+  line-height: 1.35;
 }
 th, td {
   border: 1px solid #64748b;
@@ -688,8 +690,9 @@ th, td {
   vertical-align: top;
   text-align: left;
   text-indent: 0;
-  font-size: 15pt;
-  line-height: 1.15;
+  font-family: "Kanit", sans-serif;
+  font-size: 12pt;
+  line-height: 1.35;
 }
 th {
   background-color: #f1f5f9;
@@ -704,8 +707,9 @@ figure {
   page-break-inside: avoid;
 }
 figcaption {
-  font-size: 14pt;
-  line-height: 1.15;
+  font-family: "Kanit", sans-serif;
+  font-size: 12pt;
+  line-height: 1.35;
   color: #334155;
   margin-top: 6pt;
   text-align: left;
@@ -716,6 +720,8 @@ blockquote {
   background: #f8fafc;
   padding: 8pt 10pt;
   margin: 8pt 0;
+  font-family: "Kanit", sans-serif;
+  font-size: 12pt;
   text-align: left;
   text-indent: 0;
 }
@@ -725,7 +731,7 @@ pre {
   padding: 8pt 10pt;
   margin: 8pt 0;
   font-family: "Consolas", "Courier New", monospace;
-  font-size: 12pt;
+  font-size: 11pt;
   line-height: 1.25;
   white-space: pre-wrap;
   text-align: left;
@@ -1482,17 +1488,22 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     );
 
     try {
-      const startRes = await fetch('/api/generate/textbook/obe-analysis', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tqfData: tqf,
-          syllabusData: syllabus,
-        }),
-      });
-      const startPayload = await parseApiJson<{ jobId: string; stage?: string }>(
-        startRes,
-        'ไม่สามารถเริ่มวิเคราะห์ตาราง CLO / LO / SLO แบบ OBE ได้'
+      const startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+        '/api/generate/textbook/obe-analysis',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tqfData: tqf,
+            syllabusData: syllabus,
+          }),
+        },
+        'ไม่สามารถเริ่มวิเคราะห์ตาราง CLO / LO / SLO แบบ OBE ได้',
+        {
+          onRetry: (attempt, max) => {
+            setStageMessage(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+          },
+        }
       );
       if (startPayload.stage) setStageMessage(startPayload.stage);
 
@@ -1516,25 +1527,13 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
   };
 
   const pollJob = async <T,>(jobId: string): Promise<T> => {
-    for (let i = 0; i < 240; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-      const pollRes = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
-      const job = await parseApiJson<{
-        status: 'processing' | 'completed' | 'error';
-        stage?: string;
-        data?: T;
-        error?: string;
-      }>(pollRes, 'ไม่สามารถติดตามสถานะการสร้างตำราคำสอนได้');
-
-      if (job.stage) setStageMessage(job.stage);
-      if (job.status === 'completed' && job.data) {
-        return job.data;
-      }
-      if (job.status === 'error') {
-        throw new Error(job.error || 'เกิดข้อผิดพลาดระหว่างสร้างตำราคำสอน');
-      }
-    }
-    throw new Error('การสร้างตำราใช้เวลานานเกินกำหนด กรุณาลองใหม่อีกครั้ง');
+    const result = await pollApiJob<T>(jobId, {
+      onStageUpdate: setStageMessage,
+      fallbackError: 'ไม่สามารถติดตามสถานะการสร้างตำราคำสอนได้',
+      maxPolls: 240,
+      intervalMs: 1500,
+    });
+    return result.data;
   };
 
   // Low-level Phase 1 Blueprint helper that returns updated weekRecords map
@@ -1548,18 +1547,23 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       `${config.weekLabel} · หัวข้อย่อยที่ ${subIdx + 1}: กำลังวางโครงร่าง ≥ ${config.targetPages} หน้า A4 สำหรับ "${config.activeSubtopicTitle}"...`
     );
 
-    const startRes = await fetch('/api/generate/textbook/blueprint', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        config,
-        tqfData: tqf,
-        syllabusData: syllabus,
-      }),
-    });
-    const startPayload = await parseApiJson<{ jobId: string; stage?: string }>(
-      startRes,
-      'ไม่สามารถเริ่มต้นเฟสที่ 1 (วางโครงร่างตำราเรียน) ได้'
+    const startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+      '/api/generate/textbook/blueprint',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          config,
+          tqfData: tqf,
+          syllabusData: syllabus,
+        }),
+      },
+      'ไม่สามารถเริ่มต้นเฟสที่ 1 (วางโครงร่างตำราเรียน) ได้',
+      {
+        onRetry: (attempt, max) => {
+          setStageMessage(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+        },
+      }
     );
     if (startPayload.stage) setStageMessage(startPayload.stage);
 
@@ -1622,22 +1626,26 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       .map((s) => `- ${s.title}: ${s.markdown.slice(0, 420).replace(/\n+/g, ' ')}...`)
       .join('\n');
 
-    const startRes = await fetch('/api/generate/textbook/chapter', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        config: rec.config,
-        blueprint: rec.blueprint,
-        chapterNumber,
-        previousChaptersSummary,
-        tqfData: tqf,
-        syllabusData: syllabus,
-      }),
-    });
-
-    const startPayload = await parseApiJson<{ jobId: string; stage?: string }>(
-      startRes,
-      `ไม่สามารถเริ่มเขียนตอนที่ ${chapterNumber} ได้`
+    const startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+      '/api/generate/textbook/chapter',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          config: rec.config,
+          blueprint: rec.blueprint,
+          chapterNumber,
+          previousChaptersSummary,
+          tqfData: tqf,
+          syllabusData: syllabus,
+        }),
+      },
+      `ไม่สามารถเริ่มเขียนตอนที่ ${chapterNumber} ได้`,
+      {
+        onRetry: (attempt, max) => {
+          setStageMessage(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+        },
+      }
     );
     if (startPayload.stage) setStageMessage(startPayload.stage);
 
@@ -2045,19 +2053,19 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     setRegeneratingFigureKey(key);
     setErrorMessage(null);
     try {
-      const startRes = await fetch('/api/generate/textbook/illustration', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...req,
-          courseLabel: activeRecord.config.courseLabel,
-          weekLabel: activeRecord.config.weekLabel,
-          subtopicTitle: activeRecord.subtopicTitle,
-          chapterTitle,
-        }),
-      });
-      const startPayload = await parseApiJson<{ jobId: string }>(
-        startRes,
+      const startPayload = await fetchApiJson<{ jobId: string }>(
+        '/api/generate/textbook/illustration',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...req,
+            courseLabel: activeRecord.config.courseLabel,
+            weekLabel: activeRecord.config.weekLabel,
+            subtopicTitle: activeRecord.subtopicTitle,
+            chapterTitle,
+          }),
+        },
         `ไม่สามารถสร้างภาพที่ ${req.figureId} ใหม่ได้`
       );
       const updatedIll = await pollJob<TextbookIllustration>(startPayload.jobId);
@@ -2142,10 +2150,10 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     const coverAndTocHtml =
       `<section>` +
       `<div class="doc-cover" style="text-align:center; padding-top:36pt; padding-bottom:24pt; border-bottom:2px solid #0f172a;">` +
-      `<div style="font-size:16pt; color:#475569; text-align:center;">เอกสารประกอบการสอนฉบับสมบูรณ์ครบทุกสัปดาห์ (มาตรฐาน มคอ. · A4 TH Sarabun New 16 pt)</div>` +
-      `<h1 style="font-size:20pt; font-weight:bold; text-align:center; margin-top:12pt;">${escapeHtml(courseDisplay)}</h1>` +
-      `<p class="no-indent" style="font-size:16pt; color:#334155; text-align:center;">รวม ${allGeneratedWeeks.length} สัปดาห์ · ${courseStats.generatedSubtopics} หัวข้อย่อย · ประมาณ ${courseStats.totalPages} หน้า A4 · ${courseStats.totalImages} ภาพประกอบวิชาการ</p>` +
-      `<p class="no-indent" style="font-size:14pt; color:#64748b; text-align:center;">เอกสารอ้างอิงหลัก: ${escapeHtml(tqfFileName)} และ ${escapeHtml(syllabusFileName)}</p>` +
+      `<div style="font-family:'Kanit', sans-serif; font-size:12pt; color:#475569; text-align:center;">เอกสารประกอบการสอนฉบับสมบูรณ์ครบทุกสัปดาห์ (มาตรฐาน มคอ. · A4 ฟอนต์ Kanit หัวข้อหลัก 14 pt · หัวข้อย่อย 12 pt · ตัวอ่าน 12 pt)</div>` +
+      `<h1 style="font-family:'Kanit', sans-serif; font-size:14pt; font-weight:bold; text-align:center; margin-top:12pt;">${escapeHtml(courseDisplay)}</h1>` +
+      `<p class="no-indent" style="font-family:'Kanit', sans-serif; font-size:12pt; color:#334155; text-align:center;">รวม ${allGeneratedWeeks.length} สัปดาห์ · ${courseStats.generatedSubtopics} หัวข้อย่อย · ประมาณ ${courseStats.totalPages} หน้า A4 · ${courseStats.totalImages} ภาพประกอบวิชาการ</p>` +
+      `<p class="no-indent" style="font-family:'Kanit', sans-serif; font-size:12pt; color:#64748b; text-align:center;">เอกสารอ้างอิงหลัก: ${escapeHtml(tqfFileName)} และ ${escapeHtml(syllabusFileName)}</p>` +
       `</div>` +
       `<h2 style="margin-top:20pt;">สารบัญรวมเอกสารประกอบการสอนทั้งรายวิชา</h2>` +
       `<table><thead><tr><th>สัปดาห์</th><th>หัวข้อย่อยประจำสัปดาห์</th><th>จำนวนตอน</th><th>ปริมาณเนื้อหา</th></tr></thead><tbody>${tocRows.join('')}</tbody></table>` +
@@ -2173,9 +2181,9 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
         bodySections.push(
           `<section class="a4-section-break">` +
             `<header style="border-bottom:2px solid #0f172a; padding-bottom:10pt; margin-bottom:14pt;">` +
-            `<div style="font-size:14pt; color:#1e3a8a; font-weight:bold; text-align:left;">${escapeHtml(wkLabel)} · ${escapeHtml(wkTopic)}</div>` +
+            `<div style="font-family:'Kanit', sans-serif; font-size:12pt; color:#1e3a8a; font-weight:bold; text-align:left;">${escapeHtml(wkLabel)} · ${escapeHtml(wkTopic)}</div>` +
             `<h1>${escapeHtml(rec.blueprint.title)}</h1>` +
-            `<p class="no-indent" style="font-size:15pt; color:#334155;">หัวข้อย่อยที่ ${rec.subtopicIndex + 1}: ${escapeHtml(rec.subtopicTitle)}</p>` +
+            `<p class="no-indent" style="font-family:'Kanit', sans-serif; font-size:12pt; font-weight:bold; color:#334155;">หัวข้อย่อยที่ ${rec.subtopicIndex + 1}: ${escapeHtml(rec.subtopicTitle)}</p>` +
             `</header>` +
             `<h2>ส่วนที่ 1: โครงร่างเอกสาร แผนผังจำนวนหน้า และแผนภาพประกอบ</h2>` +
             bpHtml +
@@ -2220,9 +2228,9 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
     const bodyHtml =
       `<header style="border-bottom:2px solid #0f172a; padding-bottom:10pt; margin-bottom:14pt;">` +
-      `<div style="font-size:14pt; color:#1e3a8a; font-weight:bold; text-align:left;">${escapeHtml(blueprint.weekLabel)} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1}</div>` +
+      `<div style="font-family:'Kanit', sans-serif; font-size:12pt; color:#1e3a8a; font-weight:bold; text-align:left;">${escapeHtml(blueprint.weekLabel)} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1}</div>` +
       `<h1>${escapeHtml(blueprint.title)}</h1>` +
-      `<p class="no-indent" style="font-size:15pt; color:#334155;">${escapeHtml(blueprint.subtitle)}</p>` +
+      `<p class="no-indent" style="font-family:'Kanit', sans-serif; font-size:12pt; color:#334155;">${escapeHtml(blueprint.subtitle)}</p>` +
       `</header>` +
       `<h2>ส่วนที่ 1: โครงร่างเอกสาร แผนผังจำนวนหน้า และแผนภาพประกอบ</h2>` +
       bpHtml +
@@ -3259,7 +3267,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                 <span>ส่งเอกสารคำสอนไป Google Drive (สร้างเป็น Google Docs พร้อมส่งลิงก์ URL กลับ)</span>
               </div>
               <p className="text-xs text-slate-600 leading-relaxed">
-                เชื่อมต่อบัญชี Google ของคุณเพื่อบันทึกตำราคำสอนเป็นไฟล์ <strong>Google Docs</strong> ลงในโฟลเดอร์ Google Drive ปลายทางโดยตรง และรับลิงก์ URL สำหรับเปิดอ่านหรือแชร์ทันที
+                ต้องเข้าสู่ระบบด้วยอีเมลมหาวิทยาลัยศรีปทุม (<strong>@spu.ac.th</strong>) เพื่อบันทึกตำราคำสอนเป็นไฟล์ <strong>Google Docs</strong> ลงในโฟลเดอร์ Google Drive ปลายทางโดยตรง และรับลิงก์ URL สำหรับเปิดอ่านหรือแชร์ทันที
               </p>
             </div>
 
@@ -3297,8 +3305,8 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                   )}
                   <span>
                     {googleUser && !hasGoogleToken
-                      ? 'Sign in with Google เพื่อต่ออายุสิทธิ์ Drive'
-                      : 'Sign in with Google'}
+                      ? 'Sign in with Google (@spu.ac.th) เพื่อต่ออายุสิทธิ์ Drive'
+                      : 'Sign in with Google (@spu.ac.th)'}
                   </span>
                 </button>
               )}
@@ -4565,25 +4573,25 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
         >
           <div
             ref={a4Ref}
-            className="a4-print-container w-full max-w-[210mm] mx-auto bg-white border border-slate-300 shadow-sm px-8 py-10 sm:px-[20mm] sm:py-[20mm] space-y-8"
+            className="a4-print-container stage5-kanit-doc font-['Kanit',sans-serif] w-full max-w-[210mm] mx-auto bg-white border border-slate-300 shadow-sm px-8 py-10 sm:px-[20mm] sm:py-[20mm] space-y-8"
           >
             {/* A4 Cover Header */}
             <header className="pb-6 border-b-2 border-slate-900">
-              <div className="text-xs font-medium text-slate-500">
-                ตำราประกอบการสอนฉบับสมบูรณ์ ({blueprint.weekLabel} · หัวข้อย่อยที่ {safeActiveSubtopicIdx + 1} · ขนาด A4 ฟอนต์ TH Sarabun New 16 pt)
+              <div className="text-[12pt] font-medium text-slate-500">
+                ตำราประกอบการสอนฉบับสมบูรณ์ ({blueprint.weekLabel} · หัวข้อย่อยที่ {safeActiveSubtopicIdx + 1} · ขนาด A4 ฟอนต์ Kanit หัวข้อหลักตัวหนา 14 pt · หัวข้อย่อยตัวหนา 12 pt · ตัวอ่าน 12 pt)
               </div>
-              <h1 className="mt-2 text-2xl font-bold text-slate-950 leading-snug">{blueprint.title}</h1>
-              <p className="mt-2 text-sm text-slate-700">{blueprint.subtitle}</p>
+              <h1 className="mt-2 text-[14pt] font-bold text-slate-950 leading-snug">{blueprint.title}</h1>
+              <p className="mt-2 text-[12pt] text-slate-700 leading-relaxed">{blueprint.subtitle}</p>
               {activeConfig && (
-                <div className="mt-4 text-xs text-slate-600 space-y-1">
+                <div className="mt-4 text-[12pt] text-slate-600 space-y-1 leading-relaxed">
                   <div>
-                    <strong className="text-slate-800">หัวข้อการสอนหลักประจำสัปดาห์:</strong> {activeConfig.mainTopic}
+                    <strong className="font-bold text-slate-800">หัวข้อการสอนหลักประจำสัปดาห์:</strong> {activeConfig.mainTopic}
                   </div>
                   <div>
-                    <strong className="text-slate-800">หัวข้อย่อย:</strong> {blueprint.subtopicTitle}
+                    <strong className="font-bold text-slate-800">หัวข้อย่อย:</strong> {blueprint.subtopicTitle}
                   </div>
                   <div>
-                    <strong className="text-slate-800">ภาษาและกลุ่มผู้เรียน:</strong> {activeConfig.communicationLanguage} · {activeConfig.learnerAudience}
+                    <strong className="font-bold text-slate-800">ภาษาและกลุ่มผู้เรียน:</strong> {activeConfig.communicationLanguage} · {activeConfig.learnerAudience}
                   </div>
                   <div className="text-slate-500 tabular-nums">
                     เอกสารอ้างอิงหลัก: {tqfFileName} · {syllabusFileName} · เป้าหมาย ≥ {blueprint.targetPages} หน้า A4 · ภาพประกอบ {totalIllustrationsActive} ภาพ
@@ -4594,10 +4602,10 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
             {/* Step 2 Blueprint Block */}
             <article id="tb-blueprint" className="scroll-mt-24">
-              <h2 className="text-xl font-bold text-slate-950 pb-2 mb-4 border-b border-slate-200">
+              <h2 className="text-[14pt] font-bold text-slate-950 pb-2 mb-4 border-b border-slate-200 leading-snug">
                 โครงร่างเอกสาร 20+ หน้า (≥ {blueprint.targetPages} หน้า A4) แผนการสอน 90 นาที และแผนภาพประกอบ
               </h2>
-              <AcademicMarkdown content={blueprint.blueprintMarkdown} />
+              <AcademicMarkdown content={blueprint.blueprintMarkdown} variant="stage5-kanit" />
             </article>
 
             {/* Step 3 Written Parts (Part 1, Part 2, Part 3) with Real Academic Illustrations & Grounding Sources */}
@@ -4608,7 +4616,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                 className="scroll-mt-24 pt-6 border-t border-slate-200 a4-section-break"
               >
                 <div className="flex items-baseline justify-between gap-4 pb-2 mb-4 border-b border-slate-200">
-                  <h2 className="text-xl font-bold text-slate-950">{sec.title}</h2>
+                  <h2 className="text-[14pt] font-bold text-slate-950 leading-snug">{sec.title}</h2>
                   <span className="text-xs font-mono text-slate-500 tabular-nums whitespace-nowrap no-print">
                     {(sec.wordCount || 0).toLocaleString()} คำ · {sec.illustrations?.length || 0} ภาพประกอบ
                   </span>
@@ -4616,6 +4624,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                 <AcademicMarkdown
                   content={sec.markdown}
                   illustrations={sec.illustrations || []}
+                  variant="stage5-kanit"
                   onRegenerateIllustration={(req) =>
                     void handleRegenerateIllustration(sec.number, sec.title, req)
                   }
@@ -4815,22 +4824,9 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                 </div>
               </div>
 
-              <label className="flex items-start gap-2 text-xs text-slate-600 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={pendingDriveUpload.saveToMyDriveRoot}
-                  onChange={(e) =>
-                    setPendingDriveUpload({
-                      ...pendingDriveUpload,
-                      saveToMyDriveRoot: e.target.checked,
-                    })
-                  }
-                  className="mt-0.5 rounded border-slate-300 text-blue-800 focus:ring-blue-700"
-                />
-                <span>
-                  หากไม่มีสิทธิ์แก้ไขในโฟลเดอร์ที่แชร์ ให้บันทึกไว้ที่ <strong>My Drive</strong> ของฉันแทน
-                </span>
-              </label>
+              <div className="text-[11px] text-slate-600 bg-blue-50/70 border border-blue-200 rounded-lg px-3 py-2">
+                ระบบจะบันทึกไฟล์เข้าสู่โฟลเดอร์ปลายทางด้านบนโดยตรงด้วยบัญชี <strong>@spu.ac.th</strong> ที่เชื่อมต่ออยู่
+              </div>
             </div>
 
             <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2.5">

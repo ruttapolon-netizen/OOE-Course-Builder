@@ -17,6 +17,7 @@ interface AcademicMarkdownProps {
   illustrations?: TextbookIllustration[];
   onRegenerateIllustration?: (req: FigureRegenerateRequest) => void;
   regeneratingFigureId?: string | null;
+  variant?: 'default' | 'stage5-kanit';
 }
 
 function renderInline(text: string): React.ReactNode[] {
@@ -79,7 +80,9 @@ export const AcademicMarkdown: React.FC<AcademicMarkdownProps> = ({
   illustrations = [],
   onRegenerateIllustration,
   regeneratingFigureId,
+  variant = 'default',
 }) => {
+  const isStage5Kanit = variant === 'stage5-kanit';
   const lines = normalizeThaiAcademicMarkdown(content).replace(/\r\n/g, '\n').split('\n');
   const blocks: React.ReactNode[] = [];
   let i = 0;
@@ -220,8 +223,12 @@ export const AcademicMarkdown: React.FC<AcademicMarkdownProps> = ({
 
           <figcaption className="px-4 py-3 bg-white space-y-1.5">
             <div className="flex items-start justify-between gap-3">
-              <div className="text-xs text-slate-800 leading-relaxed space-y-0.5">
-                <div className="font-semibold text-slate-950">
+              <div
+                className={`${
+                  isStage5Kanit ? 'text-[12pt] leading-[1.45]' : 'text-xs leading-relaxed'
+                } text-slate-800 space-y-0.5`}
+              >
+                <div className="font-bold text-slate-950">
                   ตำแหน่งวางภาพที่ {parsedId}: {parsedTitle}
                 </div>
                 {effectiveCaption && effectiveCaption !== parsedTitle && (
@@ -284,19 +291,34 @@ export const AcademicMarkdown: React.FC<AcademicMarkdownProps> = ({
       const headingText = headingMatch[2];
       if (level === 1) {
         blocks.push(
-          <h2 key={keyCounter++} className="text-[20px] font-bold text-slate-950 text-left indent-0 mt-7 mb-2.5 leading-snug">
+          <h2
+            key={keyCounter++}
+            className={`${
+              isStage5Kanit ? 'text-[14pt]' : 'text-[20px]'
+            } font-bold text-slate-950 text-left indent-0 mt-6 mb-2 leading-snug`}
+          >
             {renderInline(headingText)}
           </h2>
         );
       } else if (level === 2) {
         blocks.push(
-          <h3 key={keyCounter++} className="text-[18px] font-bold text-slate-900 text-left indent-0 mt-6 mb-2 leading-snug">
+          <h3
+            key={keyCounter++}
+            className={`${
+              isStage5Kanit ? 'text-[14pt]' : 'text-[18px]'
+            } font-bold text-slate-900 text-left indent-0 mt-5 mb-2 leading-snug`}
+          >
             {renderInline(headingText)}
           </h3>
         );
       } else {
         blocks.push(
-          <h4 key={keyCounter++} className="text-[16px] font-bold text-slate-900 text-left indent-0 mt-4 mb-1.5 leading-snug">
+          <h4
+            key={keyCounter++}
+            className={`${
+              isStage5Kanit ? 'text-[12pt]' : 'text-[16px]'
+            } font-bold text-slate-900 text-left indent-0 mt-4 mb-1.5 leading-snug`}
+          >
             {renderInline(headingText)}
           </h4>
         );
@@ -316,7 +338,11 @@ export const AcademicMarkdown: React.FC<AcademicMarkdownProps> = ({
       }
       blocks.push(
         <div key={keyCounter++} className="my-4 overflow-x-auto border border-slate-300 rounded-md">
-          <table className="w-full text-left border-collapse text-[13px] leading-relaxed">
+          <table
+            className={`w-full text-left border-collapse ${
+              isStage5Kanit ? 'text-[12pt] leading-[1.45]' : 'text-[13px] leading-relaxed'
+            }`}
+          >
             <thead>
               <tr className="bg-slate-100 border-b border-slate-300 text-slate-800 font-semibold">
                 {headers.map((h, hIdx) => (
@@ -356,7 +382,9 @@ export const AcademicMarkdown: React.FC<AcademicMarkdownProps> = ({
       blocks.push(
         <blockquote
           key={keyCounter++}
-          className="my-3 px-4 py-3 bg-slate-50 border border-slate-200 rounded-md text-sm text-slate-800 text-left indent-0 leading-relaxed space-y-1.5"
+          className={`my-3 px-4 py-3 bg-slate-50 border border-slate-200 rounded-md ${
+            isStage5Kanit ? 'text-[12pt] leading-[1.5]' : 'text-sm leading-relaxed'
+          } text-slate-800 text-left indent-0 space-y-1.5`}
         >
           {quoteLines.map((ql, idx) => (
             <p key={idx} className="text-left indent-0">{renderInline(ql)}</p>
@@ -384,7 +412,12 @@ export const AcademicMarkdown: React.FC<AcademicMarkdownProps> = ({
         }
       }
       blocks.push(
-        <ul key={keyCounter++} className="mt-0 mb-[6pt] space-y-1 text-sm text-slate-800 text-left indent-0 leading-[1.45] pl-6 list-disc">
+        <ul
+          key={keyCounter++}
+          className={`mt-0 mb-[6pt] space-y-1 ${
+            isStage5Kanit ? 'text-[12pt] leading-[1.5]' : 'text-sm leading-[1.45]'
+          } text-slate-800 text-left indent-0 pl-6 list-disc`}
+        >
           {items.map((item, idx) => (
             <li key={idx} className={item.checked !== null ? 'list-none -ml-6 flex items-start gap-2 text-left indent-0' : 'text-left indent-0'}>
               {item.checked !== null && (
@@ -411,7 +444,12 @@ export const AcademicMarkdown: React.FC<AcademicMarkdownProps> = ({
         i++;
       }
       blocks.push(
-        <ol key={keyCounter++} className="mt-0 mb-[6pt] space-y-1 text-sm text-slate-800 text-left indent-0 leading-[1.45] pl-6 list-decimal">
+        <ol
+          key={keyCounter++}
+          className={`mt-0 mb-[6pt] space-y-1 ${
+            isStage5Kanit ? 'text-[12pt] leading-[1.5]' : 'text-sm leading-[1.45]'
+          } text-slate-800 text-left indent-0 pl-6 list-decimal`}
+        >
           {items.map((item, idx) => (
             <li key={idx} className="text-left indent-0">{renderInline(item)}</li>
           ))}
@@ -456,12 +494,22 @@ export const AcademicMarkdown: React.FC<AcademicMarkdownProps> = ({
     blocks.push(
       <p
         key={keyCounter++}
-        className="academic-body-para mt-0 mb-[6pt] text-sm text-slate-800 leading-[1.45] indent-[1.25cm] text-justify [text-justify:inter-character]"
+        className={`academic-body-para mt-0 mb-[6pt] ${
+          isStage5Kanit ? 'text-[12pt] leading-[1.5]' : 'text-sm leading-[1.45]'
+        } text-slate-800 indent-[1.25cm] text-justify [text-justify:inter-character]`}
       >
         {renderInline(paraLines.join(' '))}
       </p>
     );
   }
 
-  return <div className="academic-markdown">{blocks}</div>;
+  return (
+    <div
+      className={
+        isStage5Kanit ? "academic-markdown stage5-kanit-markdown font-['Kanit',sans-serif]" : 'academic-markdown'
+      }
+    >
+      {blocks}
+    </div>
+  );
 };

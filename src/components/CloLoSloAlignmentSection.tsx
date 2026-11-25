@@ -21,6 +21,7 @@ import type {
   SyllabusExtractedData,
   TqfExtractedData,
 } from '../types/document';
+import { fetchApiJson } from '../utils/apiClient';
 import { downloadTextFile } from '../utils/exportHelpers';
 
 interface CloLoSloAlignmentSectionProps {
@@ -516,19 +517,23 @@ export const CloLoSloAlignmentSection: React.FC<CloLoSloAlignmentSectionProps> =
       setAnalyzeStage('กำลังส่งข้อมูล CLO, LO และ SLO เพื่อวิเคราะห์ความสัมพันธ์...');
 
       try {
-        const response = await fetch('/api/analyze/clo-lo-slo', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            rawInputText: trimmedInput,
-            customDefinitions,
-            customScaleCriteria,
-          }),
-        });
-
-        const started = await parseApiJson<{ jobId: string; stage?: string }>(
-          response,
-          'ไม่สามารถเริ่มต้นการวิเคราะห์ความสัมพันธ์ CLO, LO และ SLO ได้'
+        const started = await fetchApiJson<{ jobId: string; stage?: string }>(
+          '/api/analyze/clo-lo-slo',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              rawInputText: trimmedInput,
+              customDefinitions,
+              customScaleCriteria,
+            }),
+          },
+          'ไม่สามารถเริ่มต้นการวิเคราะห์ความสัมพันธ์ CLO, LO และ SLO ได้',
+          {
+            onRetry: (attempt, max) => {
+              setAnalyzeStage(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+            },
+          }
         );
         if (started.stage) setAnalyzeStage(started.stage);
 

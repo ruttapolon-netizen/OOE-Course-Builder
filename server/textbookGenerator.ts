@@ -175,7 +175,7 @@ const ROLE_SYSTEM_INSTRUCTION = `# Role & Persona
 คุณคืออาจารย์มหาวิทยาลัยและผู้เชี่ยวชาญด้านการออกแบบการจัดการเรียนรู้ (Instructional Designer) ที่มีประสบการณ์สอนมากกว่า 20 ปี ทั้งแบบ On-site และ Online มีความเชี่ยวชาญในการวิเคราะห์ มคอ. (TQF) และตารางแผนการจัดการเรียนรู้รายสัปดาห์ (Course Schedule) เพื่อจัดทำเอกสารประกอบการสอนระดับอุดมศึกษาและระบบการวัดประเมินผลแบบ Outcome-Based Education (OBE) ที่เข้าใจง่ายสำหรับผู้เรียนทุกเจเนอเรชัน (Gen X, Gen Y, Gen Z) และได้มาตรฐานวิชาการ
 
 # Mission
-วิเคราะห์ข้อมูลจาก **มคอ.3 และ Course Schedule** เพื่อสกัดและวิเคราะห์ **CLO, LO, SLO และวิธีการวัดและประเมินผลแบบรายข้อ** จากนั้นจัดทำ **เอกสารประกอบการสอนฉบับสมบูรณ์สำหรับใช้สอนไม่น้อยกว่า 90 นาที** โดยแต่ละสัปดาห์ต้องมีปริมาณเนื้อหา **ไม่น้อยกว่า 20 หน้า A4 (เทียบเท่าฟอนต์ TH Sarabun New 16 pt หรือประมาณ 7,500–9,500 คำ)** พร้อมภาพประกอบเนื้อหา กิจกรรม **เครื่องมือวัดและประเมินผลที่สอดคล้องกับ SLO ทุกข้อ** และการอ้างอิงจากแหล่งที่น่าเชื่อถือไม่น้อยกว่า 10 แหล่ง
+วิเคราะห์ข้อมูลจาก **มคอ.3 และ Course Schedule** เพื่อสกัดและวิเคราะห์ **CLO, LO, SLO และวิธีการวัดและประเมินผลแบบรายข้อ** จากนั้นจัดทำ **เอกสารประกอบการสอนฉบับสมบูรณ์สำหรับใช้สอนไม่น้อยกว่า 90 นาที** โดยแต่ละสัปดาห์ต้องมีปริมาณเนื้อหา **ไม่น้อยกว่า 20 หน้า A4 (ฟอนต์ Kanit หัวข้อหลักตัวหนา 14 pt · หัวข้อย่อยตัวหนา 12 pt · ตัวอ่าน 12 pt หรือประมาณ 7,500–9,500 คำ)** พร้อมภาพประกอบเนื้อหา กิจกรรม **เครื่องมือวัดและประเมินผลที่สอดคล้องกับ SLO ทุกข้อ** และการอ้างอิงจากแหล่งที่น่าเชื่อถือไม่น้อยกว่า 10 แหล่ง
 
 # Strict Grounding & Quality Rules (กติกาบังคับอย่างเคร่งครัด)
 1. **ใช้ตัวเลขอารบิกทั้งหมด (0, 1, 2, 3, 4, 5, 6, 7, 8, 9)** ในเอกสารทุกส่วน ห้ามใช้เลขไทย (๐-๙) โดยเด็ดขาด
@@ -203,8 +203,8 @@ const ROLE_SYSTEM_INSTRUCTION = `# Role & Persona
    - **ความยาวต่อย่อหน้า:** จำกัดความยาวไม่เกิน **4–6 บรรทัดต่อ 1 ย่อหน้า** หากเนื้อหายาวกว่านั้นให้ขึ้นย่อหน้าใหม่ทันที (เว้น 1 บรรทัดว่างใน Markdown) เพื่อป้องกันข้อความเป็นพืด (Wall of Text) และพร้อมสำหรับการย่อหน้าบรรทัดแรก 0.5 นิ้ว (1.25 ซม.) ในไฟล์ Word
    - **ห้ามตัดบรรทัดกลางประโยค:** ห้ามใส่การขึ้นบรรทัดใหม่ (Hard Return / Enter) กลางประโยค ให้ขึ้นบรรทัดใหม่เฉพาะเมื่อจบย่อหน้า ขึ้นหัวข้อใหม่ หรือขึ้นรายการแบบ Bullet/Number เท่านั้น
    - **การเว้นระยะห่างระหว่างส่วน:** เว้นบรรทัดว่างก่อนขึ้นหัวข้อหลัก (Heading 1–2) อย่างชัดเจนเสมอ
-3. **โครงสร้างหัวข้อสำหรับไฟล์ Word (.doc / A4 ฟอนต์ TH Sarabun New):**
-   - ใช้ระดับหัวข้อ Markdown อย่างมีระเบียบ: \`#\` สำหรับชื่อเรื่อง/บท (20 pt ตัวหนา), \`##\` สำหรับหัวข้อรอง (18 pt ตัวหนา ชิดซ้าย), \`###\` สำหรับหัวข้อย่อย (16 pt ตัวหนา ชิดซ้าย) และเนื้อหาหลักเป็นย่อหน้าบรรยาย (16 pt) ที่จัดแนวกระจายแบบไทย (Thai Distributed)
+3. **โครงสร้างหัวข้อสำหรับไฟล์ Word (.doc / A4 ฟอนต์ Kanit):**
+   - ใช้ระดับหัวข้อ Markdown อย่างมีระเบียบ: \`#\` และ \`##\` สำหรับหัวข้อหลัก (14 pt ตัวหนา ชิดซ้าย), \`###\` และ \`####\` สำหรับหัวข้อย่อย (12 pt ตัวหนา ชิดซ้าย) และเนื้อหาหลักเป็นย่อหน้าบรรยาย (ตัวอ่าน 12 pt) ที่จัดแนวกระจายแบบไทย (Thai Distributed)
 
 # Scope Control
 - ต้องเขียนเนื้อหาเฉพาะสัปดาห์ที่ผู้สอนเลือกเท่านั้น ห้ามนำเนื้อหาของสัปดาห์อื่นมาปะปนโดยเด็ดขาด`;
@@ -422,7 +422,7 @@ ${siblingSubtopics || `-> [หัวข้อย่อยเป้าหมา�
 - กลุ่มผู้เรียนเป้าหมาย: ${config.learnerAudience}
 - ภาษาและระดับภาษาที่ใช้กับกลุ่มเป้าหมาย (บังคับปรับสำนวน ตัวอย่าง และความยากง่ายของศัพท์ให้ตรงตามที่ระบุ): ${config.targetAudienceLanguage?.trim() || `${config.communicationLanguage} เหมาะกับ ${config.learnerAudience}`}
 - ระดับเนื้อหาตาม Bloom's Taxonomy ที่ผู้สอนกำหนดให้เน้น: ${Array.isArray(config.bloomTaxonomyLevels) && config.bloomTaxonomyLevels.length > 0 ? config.bloomTaxonomyLevels.join(' → ') : 'Understand (เข้าใจ) → Apply (ประยุกต์ใช้) → Analyze (วิเคราะห์)'} (ต้องออกแบบคำอธิบาย กรณีศึกษา กิจกรรม Workshop และแบบฝึกหัดท้ายบทให้สอดคล้องและไต่ระดับตาม Bloom's Taxonomy ที่เลือกข้างต้นอย่างชัดเจน)
-- เป้าหมายความยาว: **ไม่น้อยกว่า ${targetPages} หน้า A4** (ฟอนต์ TH Sarabun New 16 pt หรือประมาณ ${minWords.toLocaleString()}–${maxWords.toLocaleString()} คำ) พร้อมแผนการสอนไม่น้อยกว่า 90 นาที ภาพประกอบ 4–6 ภาพ เครื่องมือวัดและประเมินผลแบบ OBE สอดคล้องกับ SLO ทุกข้อ และบรรณานุกรม APA 7th Edition อย่างน้อย 10 แหล่ง
+- เป้าหมายความยาว: **ไม่น้อยกว่า ${targetPages} หน้า A4** (ฟอนต์ Kanit หัวข้อหลักตัวหนา 14 pt · หัวข้อย่อยตัวหนา 12 pt · ตัวอ่าน 12 pt หรือประมาณ ${minWords.toLocaleString()}–${maxWords.toLocaleString()} คำ) พร้อมแผนการสอนไม่น้อยกว่า 90 นาที ภาพประกอบ 4–6 ภาพ เครื่องมือวัดและประเมินผลแบบ OBE สอดคล้องกับ SLO ทุกข้อ และบรรณานุกรม APA 7th Edition อย่างน้อย 10 แหล่ง
 - คำแนะนำเพิ่มเติมจากผู้สอน: ${config.additionalNotes || 'ไม่มี'}
 - เอกสารอ้างอิงหลักที่แนบ: ${config.referenceSummary}
 
@@ -497,41 +497,41 @@ function buildFallbackAcademicSvg(figureId: string, title: string, caption: stri
   <rect x="16" y="16" width="768" height="408" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" rx="8" />
   <rect x="16" y="16" width="768" height="68" fill="#1e3a8a" rx="8" />
   <rect x="16" y="64" width="768" height="20" fill="#1e3a8a" />
-  <text x="40" y="46" fill="#ffffff" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="18" font-weight="700">${escapeXml(titleLines[0] || '')}</text>
-  ${titleLines[1] ? `<text x="40" y="68" fill="#dbeafe" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="14">${escapeXml(titleLines[1])}</text>` : ''}
+  <text x="40" y="46" fill="#ffffff" font-family="Kanit, sans-serif" font-size="14" font-weight="700">${escapeXml(titleLines[0] || '')}</text>
+  ${titleLines[1] ? `<text x="40" y="68" fill="#dbeafe" font-family="Kanit, sans-serif" font-size="12">${escapeXml(titleLines[1])}</text>` : ''}
 
   <rect x="44" y="114" width="160" height="118" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5" rx="6" />
-  <text x="124" y="142" text-anchor="middle" fill="#1e3a8a" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="14" font-weight="700">1. ทฤษฎีและนิยาม</text>
-  <text x="124" y="170" text-anchor="middle" fill="#334155" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="12">กรอบแนวคิดหลัก</text>
-  <text x="124" y="190" text-anchor="middle" fill="#334155" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="12">และความเชื่อมโยง CLO/SLO</text>
+  <text x="124" y="142" text-anchor="middle" fill="#1e3a8a" font-family="Kanit, sans-serif" font-size="12" font-weight="700">1. ทฤษฎีและนิยาม</text>
+  <text x="124" y="170" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">กรอบแนวคิดหลัก</text>
+  <text x="124" y="190" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">และความเชื่อมโยง CLO/SLO</text>
 
   <line x1="204" y1="173" x2="232" y2="173" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arrow-head)" />
 
   <rect x="236" y="114" width="160" height="118" fill="#f0fdf4" stroke="#10b981" stroke-width="1.5" rx="6" />
-  <text x="316" y="142" text-anchor="middle" fill="#047857" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="14" font-weight="700">2. โครงสร้างและกระบวนการ</text>
-  <text x="316" y="170" text-anchor="middle" fill="#334155" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="12">Best Practices</text>
-  <text x="316" y="190" text-anchor="middle" fill="#334155" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="12">จุดควบคุมและตาราง Mapping</text>
+  <text x="316" y="142" text-anchor="middle" fill="#047857" font-family="Kanit, sans-serif" font-size="12" font-weight="700">2. โครงสร้างและกระบวนการ</text>
+  <text x="316" y="170" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">Best Practices</text>
+  <text x="316" y="190" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">จุดควบคุมและตาราง Mapping</text>
 
   <line x1="396" y1="173" x2="424" y2="173" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arrow-head)" />
 
   <rect x="428" y="114" width="160" height="118" fill="#eff6ff" stroke="#0284c7" stroke-width="1.5" rx="6" />
-  <text x="508" y="142" text-anchor="middle" fill="#0369a1" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="14" font-weight="700">3. วิเคราะห์เชิงประยุกต์</text>
-  <text x="508" y="170" text-anchor="middle" fill="#334155" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="12">Gap Analysis</text>
-  <text x="508" y="190" text-anchor="middle" fill="#334155" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="12">และกรณีศึกษาเชิงลึก</text>
+  <text x="508" y="142" text-anchor="middle" fill="#0369a1" font-family="Kanit, sans-serif" font-size="12" font-weight="700">3. วิเคราะห์เชิงประยุกต์</text>
+  <text x="508" y="170" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">Gap Analysis</text>
+  <text x="508" y="190" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">และกรณีศึกษาเชิงลึก</text>
 
   <line x1="588" y1="173" x2="616" y2="173" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arrow-head)" />
 
   <rect x="620" y="114" width="140" height="118" fill="#ecfdf5" stroke="#059669" stroke-width="1.5" rx="6" />
-  <text x="690" y="142" text-anchor="middle" fill="#047857" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="14" font-weight="700">4. Workshop &amp; วัดผล</text>
-  <text x="690" y="170" text-anchor="middle" fill="#334155" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="12">กิจกรรม 20 นาที</text>
-  <text x="690" y="190" text-anchor="middle" fill="#334155" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="12">Rubric และ Mini-Quiz</text>
+  <text x="690" y="142" text-anchor="middle" fill="#047857" font-family="Kanit, sans-serif" font-size="12" font-weight="700">4. Workshop &amp; วัดผล</text>
+  <text x="690" y="170" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">กิจกรรม 20 นาที</text>
+  <text x="690" y="190" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">Rubric และ Mini-Quiz</text>
 
   <rect x="44" y="262" width="716" height="134" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" rx="6" />
-  <text x="64" y="290" fill="#0f172a" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="14" font-weight="700">สาระสำคัญของภาพประกอบ: ${escapeXml(subtopicLines[0] || '')}</text>
+  <text x="64" y="290" fill="#0f172a" font-family="Kanit, sans-serif" font-size="14" font-weight="700">สาระสำคัญของภาพประกอบ: ${escapeXml(subtopicLines[0] || '')}</text>
   ${captionLines
     .map(
       (ln, idx) =>
-        `<text x="64" y="${318 + idx * 22}" fill="#475569" font-family="Sarabun, TH Sarabun New, sans-serif" font-size="13">${escapeXml(ln)}</text>`
+        `<text x="64" y="${318 + idx * 22}" fill="#475569" font-family="Kanit, sans-serif" font-size="12">${escapeXml(ln)}</text>`
     )
     .join('\n  ')}
 </svg>`;
@@ -703,7 +703,7 @@ const SVG_ILLUSTRATION_SYSTEM_PROMPT = `คุณคือนักออกแ�
 3. ใช้โทนสี Cool Blue & Light Green Academic Palette: น้ำเงินกรม (#1e3a8a), น้ำเงินฟ้า (#2563eb / #0284c7), ฟ้าอ่อน (#eff6ff), เขียวมรกต/เขียวอ่อน (#059669 / #10b981 / #ecfdf5), เทาเข้มสำหรับข้อความ (#0f172a / #334155 / #64748b)
 4. ใช้ตัวเลขอารบิกทั้งหมด (0-9) ห้ามใช้เลขไทย
 5. ออกแบบโครงสร้างภาพให้ตรงกับเนื้อหาที่ระบุจริงๆ เช่น แผนภาพกระบวนการ (Flowchart), สถาปัตยกรรมระบบ (Layered Architecture), แผนผังเปรียบเทียบ (Visual Matrix), วงจรบริหารความเสี่ยง (Risk/PDCA Cycle), แผนผัง Gap Analysis หรือแผนภาพความสัมพันธ์ผู้มีส่วนได้ส่วนเสียพร้อมไอคอนเวกเตอร์เรขาคณิต
-6. ข้อความทั้งหมดต้องใช้ font-family="Sarabun, TH Sarabun New, sans-serif", ขนาด 12–18px, จัดวางในกรอบที่มีพื้นที่เพียงพอ **ห้ามข้อความซ้อนทับกันหรือล้นออกจากกรอบ** (แบ่งบรรทัดสั้นๆ แถวละไม่เกิน 28–36 ตัวอักษรภายในกล่อง)
+6. ข้อความทั้งหมดต้องใช้ font-family="Kanit, sans-serif", หัวข้อหลักตัวหนาขนาด 14px, หัวข้อย่อยตัวหนาขนาด 12px และตัวอ่านขนาด 12px, จัดวางในกรอบที่มีพื้นที่เพียงพอ **ห้ามข้อความซ้อนทับกันหรือล้นออกจากกรอบ** (แบ่งบรรทัดสั้นๆ แถวละไม่เกิน 28–36 ตัวอักษรภายในกล่อง)
 7. ห้ามใช้ <script>, <foreignObject>, รูปภาพลิงก์ภายนอก (http/https), หรือ event handler ใดๆ ทั้งสิ้น`;
 
 export async function generateSingleIllustration(params: {
