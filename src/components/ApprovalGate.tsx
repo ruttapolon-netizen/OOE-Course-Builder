@@ -50,6 +50,7 @@ interface ApprovalGateProps {
   onExportWord?: () => void;
   onExportPptx?: () => Promise<void> | void;
   onExportMarkdown?: () => void;
+  hidePrintPdf?: boolean;
   nextStageLabel?: string;
   onGoToNextStage?: () => void;
   manualEditHint?: string;
@@ -84,6 +85,7 @@ export const ApprovalGate: React.FC<ApprovalGateProps> = ({
   onExportWord,
   onExportPptx,
   onExportMarkdown,
+  hidePrintPdf = false,
   nextStageLabel,
   onGoToNextStage,
   manualEditHint,
@@ -453,14 +455,16 @@ export const ApprovalGate: React.FC<ApprovalGateProps> = ({
                       <span>Markdown (.md)</span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => window.print()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Printer className="w-3.5 h-3.5 text-slate-600" />
-                    <span>พิมพ์ / PDF</span>
-                  </button>
+                  {!hidePrintPdf && (
+                    <button
+                      type="button"
+                      onClick={() => window.print()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Printer className="w-3.5 h-3.5 text-slate-600" />
+                      <span>พิมพ์ / PDF</span>
+                    </button>
+                  )}
                 </div>
 
                 {/* Saved Google Drive Records for this Stage */}

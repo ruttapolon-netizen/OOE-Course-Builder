@@ -10,9 +10,12 @@ import {
   FileSpreadsheet,
   LayoutList,
   ListOrdered,
+  Loader2,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   Undo2,
   X,
@@ -36,6 +39,10 @@ interface TqfViewerProps {
   isStepConfirmed?: boolean;
   onUpdateData: (updated: TqfExtractedData) => void;
   onProceedToSyllabus?: () => void;
+  onEnsureWeeklyLo?: () => Promise<void>;
+  isEnsuringWeeklyLo?: boolean;
+  ensureWeeklyLoMessage?: string;
+  ensureWeeklyLoError?: string | null;
 }
 
 const FieldRow: React.FC<{ label: string; value: string | string[] | undefined }> = ({ label, value }) => {
@@ -56,6 +63,10 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
   isStepConfirmed = false,
   onUpdateData,
   onProceedToSyllabus,
+  onEnsureWeeklyLo,
+  isEnsuringWeeklyLo = false,
+  ensureWeeklyLoMessage,
+  ensureWeeklyLoError,
 }) => {
   const [viewMode, setViewMode] = useState<'structured' | 'json'>('structured');
   const [searchQuery, setSearchQuery] = useState('');
@@ -197,6 +208,24 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
       .filter(({ item }) => !query || matchesQuery(item));
   }, [data.teachingAndAssessmentPlan.weeklyPlan, query]);
 
+  const weeklyLoStats = useMemo(() => {
+    const weeks = data.teachingAndAssessmentPlan.weeklyPlan || [];
+    let missingCount = 0;
+    let bloomCount = 0;
+    let recheckCount = 0;
+    for (const w of weeks) {
+      const los = (w.learningOutcomes || []).map((s) => s.trim()).filter(Boolean);
+      if (los.length === 0) {
+        missingCount += 1;
+      } else if (w.learningOutcomeSource === 'bloom_generated') {
+        bloomCount += 1;
+      } else if (w.learningOutcomeSource === 'document_recheck') {
+        recheckCount += 1;
+      }
+    }
+    return { total: weeks.length, missingCount, bloomCount, recheckCount };
+  }, [data.teachingAndAssessmentPlan.weeklyPlan]);
+
   const filteredClos = useMemo(() => {
     if (!query) return data.aimsAndObjectives.clos;
     return data.aimsAndObjectives.clos.filter((c) => matchesQuery(c));
@@ -248,12 +277,16 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
       ? [...draftWeek.learningOutcomes, pendingLo]
       : draftWeek.learningOutcomes;
 
+    const cleanedLos = combinedLos.map((l) => l.trim()).filter(Boolean);
     const nextPlan = [...data.teachingAndAssessmentPlan.weeklyPlan];
     nextPlan[editingIndex] = {
       ...draftWeek,
       week: draftWeek.week.trim() || `สัปดาห์ที่ ${editingIndex + 1}`,
       topic: draftWeek.topic.trim(),
-      learningOutcomes: combinedLos.map((l) => l.trim()).filter(Boolean),
+      learningOutcomes: cleanedLos,
+      ...(cleanedLos.length === 0
+        ? { learningOutcomeSource: undefined, bloomTaxonomyLevel: undefined }
+        : {}),
     };
     onUpdateData({
       ...data,
@@ -655,6 +688,88 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
               </div>
             </div>
 
+            {onEnsureWeeklyLo && (weeklyLoStats.missingCount > 0 || isEnsuringWeeklyLo || ensureWeeklyLoError) && (
+              <div
+                className={`rounded-xl border px-4 py-3.5 space-y-2.5 ${
+                  ensureWeeklyLoError
+                    ? 'bg-red-50/70 border-red-200'
+                    : 'bg-amber-50/70 border-amber-200'
+                }`}
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    {isEnsuringWeeklyLo ? (
+                      <Loader2 className="w-4 h-4 text-blue-700 animate-spin shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertCircle
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${
+                          ensureWeeklyLoError ? 'text-red-600' : 'text-amber-600'
+                        }`}
+                      />
+                    )}
+                    <div className="space-y-0.5 text-xs">
+                      {isEnsuringWeeklyLo ? (
+                        <div className="font-medium text-slate-900">
+                          {ensureWeeklyLoMessage || 'กำลังตรวจสอบ LO ประจำสัปดาห์ใน มคอ.3 และสร้าง CLO ตามหลักการ Bloom\'s Taxonomy...'}
+                        </div>
+                      ) : (
+                        <>
+                          <div className="font-semibold text-slate-900">
+                            พบ {weeklyLoStats.missingCount} สัปดาห์ที่ยังไม่มี LO ประจำสัปดาห์
+                          </div>
+                          <p className="text-slate-700 leading-relaxed">
+                            ระบบจะดำเนินการตรวจสอบเอกสาร มคอ.3 ใหม่อีกครั้ง และหากยังไม่พบจะสร้าง CLO ประจำสัปดาห์โดยอาศัยหลักการ Bloom&apos;s Taxonomy ให้อัตโนมัติ
+                          </p>
+                        </>
+                      )}
+                      {ensureWeeklyLoError && (
+                        <p className="text-red-700 font-medium pt-0.5">{ensureWeeklyLoError}</p>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isEnsuringWeeklyLo}
+                    onClick={() => void onEnsureWeeklyLo()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-800 hover:bg-blue-900 disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                  >
+                    {isEnsuringWeeklyLo ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>ตรวจสอบ LO ใหม่ / สร้าง CLO ด้วย Bloom&apos;s Taxonomy</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {(weeklyLoStats.bloomCount > 0 || weeklyLoStats.recheckCount > 0) && !isEnsuringWeeklyLo && (
+              <div className="rounded-lg border border-blue-200 bg-blue-50/55 px-4 py-2.5 flex items-start gap-2.5 text-xs text-slate-700 leading-relaxed">
+                <Sparkles className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
+                <div>
+                  {weeklyLoStats.recheckCount > 0 && (
+                    <span>
+                      ตรวจสอบ มคอ.3 ซ้ำและพบ LO ประจำสัปดาห์เพิ่มเติม{' '}
+                      <strong className="font-semibold text-slate-900 tabular-nums">
+                        {weeklyLoStats.recheckCount} สัปดาห์
+                      </strong>
+                      {weeklyLoStats.bloomCount > 0 ? ' · ' : ''}
+                    </span>
+                  )}
+                  {weeklyLoStats.bloomCount > 0 && (
+                    <span>
+                      ไม่พบ LO ประจำสัปดาห์ในเอกสารต้นฉบับจำนวน{' '}
+                      <strong className="font-semibold text-slate-900 tabular-nums">
+                        {weeklyLoStats.bloomCount} สัปดาห์
+                      </strong>{' '}
+                      ระบบจึงสร้าง CLO ประจำสัปดาห์โดยอาศัยหลักการ Bloom&apos;s Taxonomy ให้เรียบร้อยแล้ว (สามารถกด &ldquo;แก้ไข&rdquo; เพื่อปรับแต่งได้ทุกสัปดาห์)
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
             {isAddingWeek && newWeekDraft && (
               <div className="border border-blue-300 bg-blue-50/35 rounded-xl p-5 space-y-4">
                 <div className="flex items-center justify-between gap-3">
@@ -1033,16 +1148,31 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
                           </td>
                           <td className="py-3 px-3">
                             {rowLos.length > 0 ? (
-                              <ul className="space-y-1 text-xs text-slate-800 leading-relaxed">
-                                {rowLos.map((lo, loIdx) => (
-                                  <li key={loIdx} className="flex items-start gap-1.5">
-                                    <span className="text-blue-800 font-mono shrink-0">•</span>
-                                    <span>{lo}</span>
-                                  </li>
-                                ))}
-                              </ul>
+                              <div className="space-y-1.5">
+                                {item.learningOutcomeSource === 'bloom_generated' && (
+                                  <div className="text-[11px] font-medium text-blue-800 bg-blue-50 border border-blue-200/80 rounded px-2 py-0.5 w-fit">
+                                    สร้าง CLO ประจำสัปดาห์ (Bloom&apos;s Taxonomy
+                                    {item.bloomTaxonomyLevel ? `: ${item.bloomTaxonomyLevel}` : ''})
+                                  </div>
+                                )}
+                                {item.learningOutcomeSource === 'document_recheck' && (
+                                  <div className="text-[11px] font-medium text-teal-800 bg-teal-50 border border-teal-200/80 rounded px-2 py-0.5 w-fit">
+                                    พบจากการตรวจสอบ มคอ.3 ซ้ำ
+                                  </div>
+                                )}
+                                <ul className="space-y-1 text-xs text-slate-800 leading-relaxed">
+                                  {rowLos.map((lo, loIdx) => (
+                                    <li key={loIdx} className="flex items-start gap-1.5">
+                                      <span className="text-blue-800 font-mono shrink-0">•</span>
+                                      <span>{lo}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
                             ) : (
-                              <span className="text-xs text-amber-700">ยังไม่ได้ระบุ LO (กดแก้ไขเพื่อระบุ)</span>
+                              <span className="text-xs text-amber-700">
+                                ไม่พบ LO ประจำสัปดาห์ (กดปุ่มตรวจสอบใหม่/สร้างด้วย Bloom&apos;s Taxonomy หรือแก้ไข)
+                              </span>
                             )}
                           </td>
                           <td className="py-3 px-3 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">

@@ -565,7 +565,7 @@ export const DriveSettingsModal: React.FC<DriveSettingsModalProps> = ({
               จัดการและเชื่อมต่อ Google Drive (อ่าน / เขียน / อัปโหลดไฟล์)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              โฟลเดอร์หลักปลายทาง: <code className="text-slate-700">{parsedFolderId}</code> — รองรับการอ่าน เขียน แก้ไข อัปโหลด และสร้างโฟลเดอร์ย่อย รหัสวิชา / สัปดาห์ที่ X
+              โฟลเดอร์หลักปลายทาง: <code className="text-slate-700">{parsedFolderId}</code> — รองรับการอ่าน เขียน แก้ไข อัปโหลด และสร้างโฟลเดอร์รายวิชาพร้อมโฟลเดอร์ย่อย 01–08 ตามขั้นตอนอัตโนมัติ
             </p>
           </div>
           <button

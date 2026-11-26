@@ -123,6 +123,14 @@ export function normalizeTqfData(rawInput: unknown): TqfExtractedData {
             week: asStr(w?.week) || `สัปดาห์ที่ ${idx + 1}`,
             topic: asStr(w?.topic),
             learningOutcomes: asStrArr(w?.learningOutcomes),
+            ...(w?.learningOutcomeSource === 'document' ||
+            w?.learningOutcomeSource === 'document_recheck' ||
+            w?.learningOutcomeSource === 'bloom_generated'
+              ? { learningOutcomeSource: w.learningOutcomeSource }
+              : {}),
+            ...(asStr(w?.bloomTaxonomyLevel).trim()
+              ? { bloomTaxonomyLevel: asStr(w?.bloomTaxonomyLevel).trim() }
+              : {}),
             hours: asStr(w?.hours),
             activitiesAndMedia: asStr(w?.activitiesAndMedia),
             instructor: asStr(w?.instructor),
@@ -236,6 +244,7 @@ export function normalizeSyllabusData(rawInput: unknown): SyllabusExtractedData 
           readings: asStr(w?.readings),
           instructor: asStr(w?.instructor),
           learningOutcomes: asStrArr(w?.learningOutcomes),
+          ...(w?.customLearningOutcomes === true ? { customLearningOutcomes: true } : {}),
         }))
       : [],
     gradingAndEvaluation: {

@@ -17,6 +17,21 @@ export const DEFAULT_DRIVE_FOLDER_URL =
 export const REQUIRED_GOOGLE_EMAIL_DOMAIN = 'spu.ac.th';
 export const REQUIRED_ORG_NAME_TH = 'มหาวิทยาลัยศรีปทุม (Sripatum University)';
 
+export const STAGE_DRIVE_SUBFOLDER_NAMES: Record<number, string> = {
+  3: '01-ตาราง CLO, LO, SLO และ Mapping',
+  4: '02-โครงสร้างเนื้อหาการสอน',
+  5: '03-สร้างเอกสารประกอบการสอนประจำสัปดาห์',
+  6: '04-สไลด์ประกอบการสอน',
+  7: '05-สร้างแผนการสอนประจำสัปดาห์',
+  8: '06-ชุดข้อสอบ',
+  9: '07-กิจกรรม',
+  10: '08-Storyboard',
+};
+
+export function getStageDriveSubfolderName(stage: number): string | null {
+  return STAGE_DRIVE_SUBFOLDER_NAMES[stage] ?? null;
+}
+
 export const GOOGLE_CLOUD_PROJECT_ID = firebaseConfig.projectId;
 export const OAUTH_TEST_USERS_CONSOLE_URL = `https://console.cloud.google.com/auth/audience?project=${encodeURIComponent(firebaseConfig.projectId)}`;
 
@@ -1079,6 +1094,113 @@ export async function ensureCourseWeekDriveFolder(params: {
 }
 
 /**
+ * Ensures the course folder (e.g. `ACB`) and all standard numbered stage subfolders
+ * (`01-ตาราง CLO, LO, SLO และ Mapping` .. `08-Storyboard`) exist inside the target SPU Root Folder,
+ * then returns the target stage's subfolder ID and display path (`ACB / 01-...`).
+ */
+export async function ensureCourseStageDriveFolder(params: {
+  accessToken: string;
+  rootFolderId?: string | null;
+  courseFolderName: string;
+  stageNumber: number;
+}): Promise<{ folderId: string; folderPath: string; courseFolderId: string }> {
+  const activeEmail = assertAuthorizedSpuSession();
+  const { accessToken, courseFolderName, stageNumber } = params;
+  const requestedRootId = sanitizeDriveId(params.rootFolderId);
+
+  const rootAccess = await verifyDriveFolderAccess({
+    accessToken,
+    folderId: requestedRootId,
+  });
+
+  if (!rootAccess.isFolder) {
+    throw new GoogleDriveUploadError(
+      `ลิงก์ปลายทาง (${requestedRootId}) ไม่ใช่โฟลเดอร์ Google Drive กรุณาตรวจสอบลิงก์โฟลเดอร์อีกครั้ง`,
+      'FOLDER_NOT_FOUND',
+      400
+    );
+  }
+
+  if (!rootAccess.canWrite) {
+    throw new GoogleDriveUploadError(
+      `บัญชี ${activeEmail} มีสิทธิ์อ่านเท่านั้น ยังไม่มีสิทธิ์เขียน (Editor) ในโฟลเดอร์ "${rootAccess.name}" (${rootAccess.webViewLink}) กรุณาขอสิทธิ์ Editor ในโฟลเดอร์นี้ก่อนบันทึกไฟล์`,
+      'FORBIDDEN',
+      403
+    );
+  }
+
+  const resolvedRootId = rootAccess.id;
+  const cleanCourse = courseFolderName.replace(/[/\\\r\n]+/g, ' ').trim() || 'รายวิชาทั่วไป';
+  const courseFolderId = await ensureDriveSubfolder({
+    accessToken,
+    folderName: cleanCourse,
+    parentFolderId: resolvedRootId,
+  });
+
+  // List existing subfolders inside the course folder in a single Drive API request
+  const existingByName = new Map<string, string>();
+  const listQuery = `mimeType = 'application/vnd.google-apps.folder' and trashed = false and '${courseFolderId}' in parents`;
+  const listUrl =
+    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(listQuery)}` +
+    '&corpora=allDrives&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name)&pageSize=100';
+
+  const listRes = await fetch(listUrl, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (listRes.status === 401) {
+    cachedAccessToken = null;
+    throw new GoogleDriveUploadError(
+      `สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google (@${REQUIRED_GOOGLE_EMAIL_DOMAIN})" เพื่อเชื่อมต่อใหม่`,
+      'UNAUTHENTICATED',
+      401
+    );
+  }
+  if (listRes.ok) {
+    const data = (await listRes.json()) as { files?: Array<{ id: string; name: string }> };
+    for (const f of data.files || []) {
+      if (f.id && f.name && !existingByName.has(f.name)) {
+        existingByName.set(f.name, f.id);
+      }
+    }
+  }
+
+  // Ensure all 8 standard stage subfolders (01–08) exist inside the course folder
+  const orderedStageNames = Object.keys(STAGE_DRIVE_SUBFOLDER_NAMES)
+    .map(Number)
+    .sort((a, b) => a - b)
+    .map((st) => STAGE_DRIVE_SUBFOLDER_NAMES[st]);
+
+  for (const subName of orderedStageNames) {
+    if (!existingByName.has(subName)) {
+      const createdId = await ensureDriveSubfolder({
+        accessToken,
+        folderName: subName,
+        parentFolderId: courseFolderId,
+      });
+      existingByName.set(subName, createdId);
+    }
+  }
+
+  const targetStageSubfolder = getStageDriveSubfolderName(stageNumber);
+  if (targetStageSubfolder) {
+    const targetId =
+      existingByName.get(targetStageSubfolder) ||
+      (await ensureDriveSubfolder({
+        accessToken,
+        folderName: targetStageSubfolder,
+        parentFolderId: courseFolderId,
+      }));
+    return {
+      folderId: targetId,
+      folderPath: `${cleanCourse} / ${targetStageSubfolder}`,
+      courseFolderId,
+    };
+  }
+
+  return { folderId: courseFolderId, folderPath: cleanCourse, courseFolderId };
+}
+
+/**
  * Uploads any binary or text file (e.g., .pptx, .pdf, .docx, .txt, .json) to Google Drive inside the target folder.
  * Automatically uses `uploadType=resumable` for payloads > 4 MB and RFC 2387 `multipart/related` for smaller files.
  * Optionally set `targetMimeType` (e.g. 'application/vnd.google-apps.presentation') to convert on Drive.
@@ -1106,3 +1228,72 @@ export async function uploadBinaryFileToGoogleDrive(params: {
     errorContext: `ไม่สามารถอัปโหลดไฟล์ "${fileName}" ไปยัง Google Drive ได้`,
   });
 }
+
+/**
+ * Exports a Google Docs file from Google Drive directly as a .docx (Word) or .pdf Blob
+ * using Drive API v3 `files.export`.
+ */
+export async function exportGoogleDocAsBlob(params: {
+  accessToken: string;
+  fileId: string;
+  format?: 'docx' | 'pdf';
+}): Promise<Blob> {
+  assertAuthorizedSpuSession();
+  const { accessToken, fileId, format = 'docx' } = params;
+  const cleanId = sanitizeDriveId(fileId);
+  if (!cleanId) {
+    throw new GoogleDriveUploadError('ไม่พบรหัสไฟล์ Google Docs ที่ต้องการดาวน์โหลด', 'UPLOAD_FAILED');
+  }
+
+  const mimeType =
+    format === 'pdf'
+      ? 'application/pdf'
+      : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+
+  const exportUrl =
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanId)}/export` +
+    `?mimeType=${encodeURIComponent(mimeType)}`;
+
+  const res = await fetch(exportUrl, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+
+  if (res.ok) {
+    return res.blob();
+  }
+
+  if (res.status === 401) {
+    cachedAccessToken = null;
+    throw new GoogleDriveUploadError(
+      `สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google (@${REQUIRED_GOOGLE_EMAIL_DOMAIN})" เพื่อเชื่อมต่อใหม่แล้วลองดาวน์โหลดอีกครั้ง`,
+      'UNAUTHENTICATED',
+      401
+    );
+  }
+
+  const apiErr = await extractDriveApiErrorMessage(res);
+  if (res.status === 404) {
+    throw new GoogleDriveUploadError(
+      `ไม่พบไฟล์ Google Docs รหัส ${cleanId} บน Google Drive (อาจถูกลบหรือย้ายออกไปแล้ว)`,
+      'FOLDER_NOT_FOUND',
+      404
+    );
+  }
+  if (res.status === 403) {
+    throw new GoogleDriveUploadError(
+      `ไม่มีสิทธิ์ดาวน์โหลดไฟล์จาก Google Drive (${apiErr || '403 Forbidden'})`,
+      'FORBIDDEN',
+      403
+    );
+  }
+
+  throw new GoogleDriveUploadError(
+    `ไม่สามารถดาวน์โหลดไฟล์จาก Google Docs ได้ (${res.status}): ${apiErr || 'ไม่ทราบสาเหตุ'}`,
+    'UPLOAD_FAILED',
+    res.status
+  );
+}
+

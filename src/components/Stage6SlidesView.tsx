@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -15,11 +17,13 @@ import {
   FolderOpen,
   Image as ImageIcon,
   LayoutTemplate,
+  ListOrdered,
   Loader2,
   Mic,
   Palette,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   Sparkles,
@@ -30,13 +34,20 @@ import {
   X,
 } from 'lucide-react';
 import {
+  buildScaledOutlineSections,
+  SLIDE_OUTLINE_TEMPLATES,
   SLIDE_THEME_PRESETS,
+  STAGE6_BODY_FONT_SIZE_PT,
+  STAGE6_MAX_SLIDES,
+  STAGE6_MIN_SLIDES,
   type Cc0ImageCandidate,
   type DriveSavedRecord,
   type SlideDesignConfig,
   type SlideFontFamily,
   type SlideItem,
   type SlideLayoutType,
+  type SlideOutlineSection,
+  type SlideOutlineTemplateId,
   type SlidePhaseType,
   type SlideThemeConfig,
   type SlideThemePresetId,
@@ -52,6 +63,18 @@ export interface Stage6GenerateRequest {
   customWeekTitle?: string;
   customSubtopics?: string[];
   customSourceText?: string;
+}
+
+export interface Stage6OutlineGenerateRequest {
+  weekNumber: number;
+  targetSlideCount: number;
+  outlineTemplateId: SlideOutlineTemplateId;
+  customWeekTitle?: string;
+  customSubtopics?: string[];
+  customSourceText?: string;
+  audience?: string;
+  bloomLevels?: string[];
+  onStage?: (msg: string) => void;
 }
 
 export interface Stage6DriveUploadRequest {
@@ -76,6 +99,7 @@ interface Stage6SlidesViewProps {
   error: string | null;
   isManualEditing: boolean;
   onGenerate: (req: Stage6GenerateRequest) => void;
+  onGenerateOutline?: (req: Stage6OutlineGenerateRequest) => Promise<SlideOutlineSection[]>;
   onChange: (updated: Stage6SlidesData) => void;
   onDownloadPptx: (
     onProgress?: (percent: number, statusText: string) => void
@@ -126,7 +150,19 @@ const LAYOUT_OPTIONS: Array<{ id: SlideLayoutType; label: string }> = [
   { id: 'split-screen', label: 'Split-Screen' },
   { id: 'big-stat', label: 'Big Stat / Quote' },
   { id: 'comparison-table', label: 'ตารางเปรียบเทียบ' },
+  { id: 'card-grid', label: 'การ์ดสรุป (Card Grid)' },
+  { id: 'process-steps', label: 'ขั้นตอนปฏิบัติ (Steps)' },
+  { id: 'dark-focus', label: 'เน้นประเด็นพื้นเข้ม (Dark)' },
 ];
+
+const OUTLINE_TEMPLATE_ORDER: SlideOutlineTemplateId[] = [
+  'academic-obe',
+  'tech-seminar',
+  'corporate-gray',
+  'standard-4phase',
+];
+
+const SLIDE_COUNT_PRESETS = [15, 25, 35, 50, 70, 90];
 
 const PHASE_OPTIONS: SlidePhaseType[] = [
   'Intro & Hook',
@@ -152,16 +188,187 @@ function getCssFontFamily(font: SlideFontFamily): string {
   );
 }
 
+function clampStage6SlideCount(n: number): number {
+  const num = Number.isFinite(n) ? Math.round(n) : 26;
+  return Math.min(STAGE6_MAX_SLIDES, Math.max(STAGE6_MIN_SLIDES, num));
+}
+
+function scaleSectionsPreservingContent(
+  sections: SlideOutlineSection[],
+  targetTotal: number
+): SlideOutlineSection[] {
+  const safeTotal = clampStage6SlideCount(targetTotal);
+  if (!sections || sections.length === 0) {
+    return buildScaledOutlineSections('academic-obe', safeTotal);
+  }
+  const cloned = sections.map((s) => ({
+    ...s,
+    slideCount: Math.max(1, Math.round(Number(s.slideCount) || 1)),
+  }));
+  if (cloned.length >= safeTotal) {
+    return cloned.slice(0, safeTotal).map((s) => ({ ...s, slideCount: 1 }));
+  }
+
+  const totalCurrent = cloned.reduce((sum, s) => sum + s.slideCount, 0) || cloned.length;
+  const raw = cloned.map((s) => Math.max(1, Math.round((s.slideCount / totalCurrent) * safeTotal)));
+  let diff = safeTotal - raw.reduce((a, b) => a + b, 0);
+
+  let guard = 0;
+  while (diff !== 0 && guard < 200) {
+    guard += 1;
+    if (diff > 0) {
+      let bestIdx = cloned.length > 2 ? 2 : 0;
+      let bestScore = -1;
+      for (let i = 0; i < cloned.length; i++) {
+        const bonus = cloned[i].phase === 'Core Content' ? 2 : 0;
+        const score = cloned[i].slideCount + bonus - raw[i] * 0.25;
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+      raw[bestIdx] += 1;
+      diff -= 1;
+    } else {
+      let maxIdx = -1;
+      let maxVal = 1;
+      for (let i = 0; i < raw.length; i++) {
+        if (raw[i] > maxVal) {
+          maxVal = raw[i];
+          maxIdx = i;
+        }
+      }
+      if (maxIdx < 0) break;
+      raw[maxIdx] -= 1;
+      diff += 1;
+    }
+  }
+
+  return cloned.map((s, idx) => ({ ...s, slideCount: Math.max(1, raw[idx] || 1) }));
+}
+
+function parsePreviewCard(line: string, fallbackHeading: string): { heading: string; body: string } {
+  const cleaned = String(line || '').trim();
+  const match = cleaned.match(/^([^:–—|]{2,48})[:–—|]\s*(.+)$/);
+  if (match) {
+    return { heading: match[1].trim(), body: match[2].trim() };
+  }
+  return { heading: fallbackHeading, body: cleaned };
+}
+
+function parsePreviewStep(
+  line: string,
+  index: number
+): { stepTag: string; badge: string; body: string } {
+  const cleaned = String(line || '').trim();
+  const timeMatch = cleaned.match(/(\d+\s*(?:นาที|min))/i);
+  const badge = timeMatch ? timeMatch[1] : `ขั้นที่ ${index + 1}`;
+  const withoutStepPrefix = cleaned.replace(/^(?:STEP\s*\d+|ขั้นตอนที่\s*\d+|\d+[.)])\s*[:\-–]?\s*/i, '');
+  const body = timeMatch
+    ? withoutStepPrefix.replace(timeMatch[0], '').replace(/\(\s*\)/g, '').replace(/^[:\-–\s]+/, '').trim()
+    : withoutStepPrefix;
+  return {
+    stepTag: `STEP ${index + 1}`,
+    badge,
+    body: body || cleaned,
+  };
+}
+
+function OutlineTemplateMiniPreview({ templateId }: { templateId: SlideOutlineTemplateId }) {
+  if (templateId === 'academic-obe') {
+    return (
+      <div className="w-full h-14 rounded-md bg-white border border-slate-200 overflow-hidden relative flex flex-col justify-between p-1.5">
+        <div className="flex items-center justify-between gap-1.5 flex-1">
+          <div className="space-y-1 flex-1">
+            <div className="h-1.5 w-10 rounded-full bg-amber-100 border border-amber-400" />
+            <div className="h-2 w-14 rounded-sm bg-slate-800" />
+            <div className="h-1 w-11 rounded-sm bg-slate-300" />
+          </div>
+          <div className="relative w-10 h-8 shrink-0">
+            <div className="absolute -top-0.5 -right-0.5 w-9 h-7 rounded-sm bg-amber-400" />
+            <div className="absolute bottom-0 left-0 w-9 h-7 rounded-sm bg-sky-600/80 border border-white" />
+          </div>
+        </div>
+        <div className="grid grid-cols-3 gap-0.5 h-1.5 mt-1">
+          <div className="bg-amber-400 rounded-l-sm" />
+          <div className="bg-cyan-500" />
+          <div className="bg-sky-600 rounded-r-sm" />
+        </div>
+      </div>
+    );
+  }
+  if (templateId === 'tech-seminar') {
+    return (
+      <div className="w-full h-14 rounded-md bg-[#F4F8FF] border border-blue-200 overflow-hidden p-1.5 flex flex-col justify-between">
+        <div className="flex items-center justify-between">
+          <div className="h-1.5 w-14 rounded-sm bg-[#0B4A8B]" />
+          <div className="w-2.5 h-2.5 rounded-full bg-[#0A2540]" />
+        </div>
+        <div className="grid grid-cols-3 gap-1 flex-1 items-center mt-1">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="h-7 rounded-sm bg-white border border-blue-200 overflow-hidden">
+              <div className="h-2 bg-[#0B4A8B]" />
+              <div className="p-0.5 space-y-0.5">
+                <div className="h-1 w-full bg-slate-200 rounded-xs" />
+                <div className="h-1 w-2/3 bg-slate-200 rounded-xs" />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+  if (templateId === 'corporate-gray') {
+    return (
+      <div className="w-full h-14 rounded-md bg-white border border-slate-300 overflow-hidden relative flex flex-col justify-between">
+        <div className="h-2.5 w-full bg-slate-100 border-b border-slate-200 px-1.5 flex items-center">
+          <div className="h-1 w-10 bg-slate-500 rounded-xs" />
+        </div>
+        <div className="grid grid-cols-4 flex-1">
+          <div className="bg-[#5F6B7A]" />
+          <div className="bg-[#7C8794]" />
+          <div className="bg-[#5F6B7A]" />
+          <div className="bg-[#7C8794]" />
+        </div>
+        <div className="h-2 bg-white flex items-center">
+          <div className="w-5 h-2 bg-[#5F6B7A] rounded-tr-sm" />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="w-full h-14 rounded-md bg-white border border-slate-200 overflow-hidden flex flex-col">
+      <div className="h-3.5 bg-[#EFF6FF] border-b-2 border-[#0284C7] px-1.5 flex items-center">
+        <div className="h-1.5 w-14 rounded-xs bg-[#1E3A8A]" />
+      </div>
+      <div className="flex-1 grid grid-cols-12 gap-1 p-1.5 items-center">
+        <div className="col-span-5 space-y-1">
+          <div className="h-1 w-full bg-slate-300 rounded-xs" />
+          <div className="h-1 w-4/5 bg-slate-300 rounded-xs" />
+          <div className="h-1 w-3/4 bg-slate-300 rounded-xs" />
+        </div>
+        <div className="col-span-7 h-full rounded-sm bg-blue-100 border border-blue-200" />
+      </div>
+    </div>
+  );
+}
+
 function getDefaultDesignConfig(slideCount: number): SlideDesignConfig {
-  const preset = SLIDE_THEME_PRESETS['modern-academic'];
+  const safeCount = clampStage6SlideCount(slideCount || 26);
+  const templateId: SlideOutlineTemplateId = 'academic-obe';
+  const presetId = SLIDE_OUTLINE_TEMPLATES[templateId].defaultThemePreset;
+  const preset = SLIDE_THEME_PRESETS[presetId];
   return {
     audience: 'Gen Z ปริญญาตรี ปี 1',
     languageStyle: SLIDE_LANGUAGE_STYLE_PRESETS[0],
     bloomLevels: [...DEFAULT_SLIDE_BLOOM_LEVELS],
     durationMinutes: 90,
-    targetSlideCount: Math.min(60, Math.max(5, slideCount || 26)),
+    targetSlideCount: safeCount,
+    outlineTemplateId: templateId,
+    outlineSections: buildScaledOutlineSections(templateId, safeCount),
+    bodyFontSizePt: STAGE6_BODY_FONT_SIZE_PT,
     theme: {
-      presetId: 'modern-academic',
+      presetId,
       primaryHex: preset.primaryHex,
       accentHex: preset.accentHex,
       bgHex: preset.bgHex,
@@ -206,6 +413,7 @@ export function Stage6SlidesView({
   stageMessage,
   error,
   onGenerate,
+  onGenerateOutline,
   onChange,
   onDownloadPptx,
   driveAccount,
@@ -219,19 +427,48 @@ export function Stage6SlidesView({
   onDeleteDriveRecord,
 }: Stage6SlidesViewProps) {
   // Design Configuration State
-  const [designConfig, setDesignConfig] = useState<SlideDesignConfig>(() =>
-    data?.designConfig
-      ? {
-          ...data.designConfig,
-          languageStyle: data.designConfig.languageStyle || SLIDE_LANGUAGE_STYLE_PRESETS[0],
-          bloomLevels:
-            Array.isArray(data.designConfig.bloomLevels) && data.designConfig.bloomLevels.length > 0
-              ? [...data.designConfig.bloomLevels]
-              : [...DEFAULT_SLIDE_BLOOM_LEVELS],
-          theme: { ...data.designConfig.theme },
-        }
-      : getDefaultDesignConfig(targetSlideCount || 26)
+  const [designConfig, setDesignConfig] = useState<SlideDesignConfig>(() => {
+    if (data?.designConfig) {
+      const safeCount = clampStage6SlideCount(
+        data.designConfig.targetSlideCount || targetSlideCount || 26
+      );
+      const tplId: SlideOutlineTemplateId =
+        data.designConfig.outlineTemplateId &&
+        data.designConfig.outlineTemplateId in SLIDE_OUTLINE_TEMPLATES
+          ? data.designConfig.outlineTemplateId
+          : 'academic-obe';
+      const existingSections =
+        Array.isArray(data.designConfig.outlineSections) &&
+        data.designConfig.outlineSections.length > 0
+          ? data.designConfig.outlineSections.map((s) => ({ ...s }))
+          : buildScaledOutlineSections(tplId, safeCount);
+      return {
+        ...data.designConfig,
+        targetSlideCount: safeCount,
+        outlineTemplateId: tplId,
+        outlineSections: existingSections,
+        bodyFontSizePt: data.designConfig.bodyFontSizePt || STAGE6_BODY_FONT_SIZE_PT,
+        languageStyle: data.designConfig.languageStyle || SLIDE_LANGUAGE_STYLE_PRESETS[0],
+        bloomLevels:
+          Array.isArray(data.designConfig.bloomLevels) && data.designConfig.bloomLevels.length > 0
+            ? [...data.designConfig.bloomLevels]
+            : [...DEFAULT_SLIDE_BLOOM_LEVELS],
+        theme: { ...data.designConfig.theme },
+      };
+    }
+    return getDefaultDesignConfig(targetSlideCount || 26);
+  });
+
+  // Slide Count free-typing string state + Outline Editor state
+  const [slideCountInput, setSlideCountInput] = useState<string>(() =>
+    String(clampStage6SlideCount(data?.designConfig?.targetSlideCount || targetSlideCount || 26))
   );
+  const [outlineEditorOpen, setOutlineEditorOpen] = useState<boolean>(
+    () => !data || data.slides.length === 0
+  );
+  const [isDraftingOutline, setIsDraftingOutline] = useState(false);
+  const [outlineDraftMsg, setOutlineDraftMsg] = useState('');
+  const [outlineDraftError, setOutlineDraftError] = useState<string | null>(null);
 
   // Custom Input Panel State (Upload PDF/DOCX/TXT or Paste Text inside Stage 6)
   const [sourcePanelOpen, setSourcePanelOpen] = useState(!hasLinkedCourseDocs);
@@ -282,8 +519,25 @@ export function Stage6SlidesView({
   // Sync designConfig when switching weeks with saved deck
   useEffect(() => {
     if (data?.designConfig) {
+      const safeCount = clampStage6SlideCount(
+        data.designConfig.targetSlideCount || data.slides.length || targetSlideCount || 26
+      );
+      const tplId: SlideOutlineTemplateId =
+        data.designConfig.outlineTemplateId &&
+        data.designConfig.outlineTemplateId in SLIDE_OUTLINE_TEMPLATES
+          ? data.designConfig.outlineTemplateId
+          : 'academic-obe';
+      const existingSections =
+        Array.isArray(data.designConfig.outlineSections) &&
+        data.designConfig.outlineSections.length > 0
+          ? data.designConfig.outlineSections.map((s) => ({ ...s }))
+          : buildScaledOutlineSections(tplId, safeCount);
       setDesignConfig({
         ...data.designConfig,
+        targetSlideCount: safeCount,
+        outlineTemplateId: tplId,
+        outlineSections: existingSections,
+        bodyFontSizePt: data.designConfig.bodyFontSizePt || STAGE6_BODY_FONT_SIZE_PT,
         languageStyle: data.designConfig.languageStyle || SLIDE_LANGUAGE_STYLE_PRESETS[0],
         bloomLevels:
           Array.isArray(data.designConfig.bloomLevels) && data.designConfig.bloomLevels.length > 0
@@ -291,12 +545,32 @@ export function Stage6SlidesView({
             : [...DEFAULT_SLIDE_BLOOM_LEVELS],
         theme: { ...data.designConfig.theme },
       });
+      setSlideCountInput(String(safeCount));
     }
     setActiveSlideIndex(0);
     setCc0PickerOpen(false);
     setDriveUploadSuccessMsg(null);
     setDriveUploadError(null);
+    setOutlineDraftError(null);
   }, [data?.generatedAt, weekNumber]);
+
+  const activeTemplateId: SlideOutlineTemplateId =
+    designConfig.outlineTemplateId &&
+    designConfig.outlineTemplateId in SLIDE_OUTLINE_TEMPLATES
+      ? designConfig.outlineTemplateId
+      : 'academic-obe';
+
+  const outlineSections: SlideOutlineSection[] = useMemo(() => {
+    if (Array.isArray(designConfig.outlineSections) && designConfig.outlineSections.length > 0) {
+      return designConfig.outlineSections;
+    }
+    return buildScaledOutlineSections(activeTemplateId, designConfig.targetSlideCount || 26);
+  }, [designConfig.outlineSections, activeTemplateId, designConfig.targetSlideCount]);
+
+  const outlineTotalSlides = useMemo(
+    () => outlineSections.reduce((sum, s) => sum + Math.max(1, Number(s.slideCount) || 1), 0),
+    [outlineSections]
+  );
 
   const toggleBloomLevel = (levelId: string) => {
     setDesignConfig((prev) => {
@@ -346,12 +620,16 @@ export function Stage6SlidesView({
   const updateTheme = (updater: (prev: SlideThemeConfig) => SlideThemeConfig) => {
     setDesignConfig((prev) => {
       const nextTheme = updater(prev.theme);
-      const nextConfig: SlideDesignConfig = { ...prev, theme: nextTheme };
+      const nextConfig: SlideDesignConfig = {
+        ...prev,
+        bodyFontSizePt: prev.bodyFontSizePt || STAGE6_BODY_FONT_SIZE_PT,
+        theme: nextTheme,
+      };
       if (data) {
         onChange({
           ...data,
           designConfig: nextConfig,
-          themeNote: `${nextTheme.presetId} · ฟอนต์ ${nextTheme.fontFamily} · 16:9 Widescreen`,
+          themeNote: `${nextTheme.presetId} · ฟอนต์ ${nextTheme.fontFamily} (${STAGE6_BODY_FONT_SIZE_PT}pt) · 16:9 Widescreen`,
         });
       }
       return nextConfig;
@@ -373,6 +651,193 @@ export function Stage6SlidesView({
       surfaceHex: preset.surfaceHex,
       textHex: preset.textHex,
     }));
+  };
+
+  const applyTargetSlideCount = (nextCount: number) => {
+    const safe = clampStage6SlideCount(nextCount);
+    setSlideCountInput(String(safe));
+    setDesignConfig((prev) => {
+      const currentSections =
+        Array.isArray(prev.outlineSections) && prev.outlineSections.length > 0
+          ? prev.outlineSections
+          : buildScaledOutlineSections(prev.outlineTemplateId || 'academic-obe', safe);
+      const scaled = scaleSectionsPreservingContent(currentSections, safe);
+      return {
+        ...prev,
+        targetSlideCount: safe,
+        outlineSections: scaled,
+        bodyFontSizePt: STAGE6_BODY_FONT_SIZE_PT,
+      };
+    });
+    onChangeTargetSlideCount(safe);
+  };
+
+  const applyOutlineTemplate = (templateId: SlideOutlineTemplateId) => {
+    const tpl = SLIDE_OUTLINE_TEMPLATES[templateId];
+    const preset = SLIDE_THEME_PRESETS[tpl.defaultThemePreset];
+    setOutlineDraftError(null);
+    setDesignConfig((prev) => {
+      const safeCount = clampStage6SlideCount(prev.targetSlideCount || 26);
+      const nextSections = buildScaledOutlineSections(templateId, safeCount);
+      const nextTheme: SlideThemeConfig = {
+        ...prev.theme,
+        presetId: tpl.defaultThemePreset,
+        primaryHex: preset.primaryHex,
+        accentHex: preset.accentHex,
+        bgHex: preset.bgHex,
+        surfaceHex: preset.surfaceHex,
+        textHex: preset.textHex,
+      };
+      const nextConfig: SlideDesignConfig = {
+        ...prev,
+        outlineTemplateId: templateId,
+        outlineSections: nextSections,
+        bodyFontSizePt: STAGE6_BODY_FONT_SIZE_PT,
+        theme: nextTheme,
+      };
+      if (data) {
+        onChange({
+          ...data,
+          designConfig: nextConfig,
+          themeNote: `${tpl.shortName} · ฟอนต์ ${nextTheme.fontFamily} (${STAGE6_BODY_FONT_SIZE_PT}pt) · 16:9 Widescreen`,
+        });
+      }
+      return nextConfig;
+    });
+  };
+
+  const commitOutlineSections = (nextSections: SlideOutlineSection[], syncCount = true) => {
+    const cleaned = nextSections.map((s) => ({
+      ...s,
+      slideCount: Math.max(1, Math.min(STAGE6_MAX_SLIDES, Math.round(Number(s.slideCount) || 1))),
+    }));
+    const sum = cleaned.reduce((acc, s) => acc + s.slideCount, 0);
+    setDesignConfig((prev) => {
+      const nextTarget = syncCount ? clampStage6SlideCount(sum) : prev.targetSlideCount;
+      const nextConfig: SlideDesignConfig = {
+        ...prev,
+        targetSlideCount: nextTarget,
+        outlineSections: cleaned,
+        bodyFontSizePt: STAGE6_BODY_FONT_SIZE_PT,
+      };
+      if (data) {
+        onChange({ ...data, designConfig: nextConfig });
+      }
+      return nextConfig;
+    });
+    if (syncCount) {
+      const clamped = clampStage6SlideCount(sum);
+      setSlideCountInput(String(clamped));
+      onChangeTargetSlideCount(clamped);
+    }
+  };
+
+  const updateOutlineSection = (sectionId: string, patch: Partial<SlideOutlineSection>) => {
+    const isCountPatch = patch.slideCount !== undefined;
+    let next = outlineSections.map((s) => (s.id === sectionId ? { ...s, ...patch } : s));
+    if (isCountPatch) {
+      const otherSum = next
+        .filter((s) => s.id !== sectionId)
+        .reduce((acc, s) => acc + Math.max(1, s.slideCount), 0);
+      const maxForThis = Math.max(1, STAGE6_MAX_SLIDES - otherSum);
+      next = next.map((s) =>
+        s.id === sectionId
+          ? { ...s, slideCount: Math.max(1, Math.min(maxForThis, Math.round(Number(patch.slideCount) || 1))) }
+          : s
+      );
+    }
+    commitOutlineSections(next, isCountPatch);
+  };
+
+  const addOutlineSection = () => {
+    if (outlineSections.length >= STAGE6_MAX_SLIDES) return;
+    let baseSections = outlineSections.map((s) => ({ ...s }));
+    const currentSum = baseSections.reduce((acc, s) => acc + s.slideCount, 0);
+    let addedCount = currentSum + 2 <= STAGE6_MAX_SLIDES ? 2 : currentSum + 1 <= STAGE6_MAX_SLIDES ? 1 : 0;
+    if (addedCount === 0) {
+      // Borrow 1 slide from the largest section so total stays <= 90
+      let maxIdx = -1;
+      let maxVal = 1;
+      baseSections.forEach((s, i) => {
+        if (s.slideCount > maxVal) {
+          maxVal = s.slideCount;
+          maxIdx = i;
+        }
+      });
+      if (maxIdx < 0) return;
+      baseSections[maxIdx] = { ...baseSections[maxIdx], slideCount: baseSections[maxIdx].slideCount - 1 };
+      addedCount = 1;
+    }
+    const newSec: SlideOutlineSection = {
+      id: `sec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: `หัวข้อเพิ่มเติม ${baseSections.length + 1}`,
+      phase: 'Core Content',
+      slideCount: addedCount,
+      recommendedLayout: 'two-column',
+      description: 'ระบุประเด็นหลักหรือกิจกรรมที่ต้องการนำเสนอในส่วนนี้',
+    };
+    commitOutlineSections([...baseSections, newSec], true);
+  };
+
+  const removeOutlineSection = (sectionId: string) => {
+    if (outlineSections.length <= 1) return;
+    const next = outlineSections.filter((s) => s.id !== sectionId);
+    commitOutlineSections(next, true);
+  };
+
+  const moveOutlineSection = (index: number, direction: -1 | 1) => {
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= outlineSections.length) return;
+    const next = [...outlineSections];
+    const [item] = next.splice(index, 1);
+    next.splice(targetIdx, 0, item);
+    commitOutlineSections(next, false);
+  };
+
+  const rescaleOutlineToTarget = () => {
+    const safe = clampStage6SlideCount(designConfig.targetSlideCount || 26);
+    const scaled = scaleSectionsPreservingContent(outlineSections, safe);
+    commitOutlineSections(scaled, true);
+  };
+
+  const resetOutlineToTemplate = () => {
+    const safe = clampStage6SlideCount(designConfig.targetSlideCount || 26);
+    const fresh = buildScaledOutlineSections(activeTemplateId, safe);
+    setOutlineDraftError(null);
+    commitOutlineSections(fresh, true);
+  };
+
+  const handleAiDraftOutline = async () => {
+    if (!onGenerateOutline || isDraftingOutline) return;
+    setIsDraftingOutline(true);
+    setOutlineDraftError(null);
+    setOutlineDraftMsg('กำลังให้ AI ออกแบบโครงร่าง Outline ตามหัวข้อสัปดาห์นี้...');
+    try {
+      const safeCount = clampStage6SlideCount(designConfig.targetSlideCount || 26);
+      const generated = await onGenerateOutline({
+        weekNumber: selectedWeekOption.weekNumber,
+        targetSlideCount: safeCount,
+        outlineTemplateId: activeTemplateId,
+        customWeekTitle: selectedWeekOption.mainTopic,
+        customSubtopics: selectedWeekOption.subtopics,
+        customSourceText: customParsedDoc
+          ? `${customParsedDoc.courseTitle}\n\n${customParsedDoc.extractedSummary}`
+          : pastedText.trim() || undefined,
+        audience: designConfig.audience,
+        bloomLevels: designConfig.bloomLevels,
+        onStage: setOutlineDraftMsg,
+      });
+      if (Array.isArray(generated) && generated.length > 0) {
+        commitOutlineSections(generated, true);
+      }
+    } catch (err) {
+      setOutlineDraftError(
+        err instanceof Error ? err.message : 'ไม่สามารถร่างโครงร่างสไลด์อัตโนมัติได้'
+      );
+    } finally {
+      setIsDraftingOutline(false);
+      setOutlineDraftMsg('');
+    }
   };
 
   // Parse Uploaded / Pasted มคอ.3 / Course Syllabus inside Stage 6
@@ -448,12 +913,26 @@ export function Stage6SlidesView({
 
   // Trigger Stage 6 AI Slide Generation
   const handleTriggerGenerate = () => {
+    const desiredCount = clampStage6SlideCount(
+      outlineTotalSlides >= STAGE6_MIN_SLIDES && outlineTotalSlides <= STAGE6_MAX_SLIDES
+        ? outlineTotalSlides
+        : designConfig.targetSlideCount || 26
+    );
+    const normalizedSections = scaleSectionsPreservingContent(outlineSections, desiredCount);
+    const finalConfig: SlideDesignConfig = {
+      ...designConfig,
+      targetSlideCount: desiredCount,
+      outlineTemplateId: activeTemplateId,
+      outlineSections: normalizedSections,
+      bodyFontSizePt: STAGE6_BODY_FONT_SIZE_PT,
+    };
+    setDesignConfig(finalConfig);
+    setSlideCountInput(String(desiredCount));
+    onChangeTargetSlideCount(desiredCount);
+
     const req: Stage6GenerateRequest = {
       weekNumber: selectedWeekOption.weekNumber,
-      designConfig: {
-        ...designConfig,
-        targetSlideCount: Math.min(45, Math.max(12, designConfig.targetSlideCount || 26)),
-      },
+      designConfig: finalConfig,
       customWeekTitle: selectedWeekOption.mainTopic,
       customSubtopics: selectedWeekOption.subtopics,
       customSourceText: customParsedDoc
@@ -693,7 +1172,7 @@ export function Stage6SlidesView({
             สร้างสไลด์ประกอบการสอน 16:9 พร้อมภาพ CC0 และส่งออก PowerPoint (.pptx) ทันที
           </h2>
           <p className="text-sm text-slate-600">
-            แบ่งเนื้อหา 4 ช่วงการสอน ({phaseDurations.intro}/{phaseDurations.core}/{phaseDurations.workshop}/{phaseDurations.wrap} นาที) · สลับเลย์เอาต์ 5 รูปแบบ · ปรับแก้ข้อความและภาพ CC0 แบบ Live Preview แล้วดาวน์โหลดไฟล์ .pptx โดยไม่ต้องใช้ VBA
+            เลือกโครงร่าง Outline ได้ 4 ต้นแบบ · กำหนดได้สูงสุด {STAGE6_MAX_SLIDES} สไลด์ · ตัวหนังสือเนื้อหาอ่านขนาด {STAGE6_BODY_FONT_SIZE_PT} pt (คงขนาดหัวข้อเดิม) · สลับเลย์เอาต์ 8 รูปแบบแล้วดาวน์โหลด .pptx ได้ทันที
           </p>
         </div>
 
@@ -1052,7 +1531,7 @@ export function Stage6SlidesView({
                 </div>
               </div>
 
-              {/* Duration & Slide Count */}
+              {/* Duration & Slide Count (5-90 slides) */}
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <label className="flex items-center gap-1 text-xs font-semibold text-slate-700">
@@ -1076,17 +1555,33 @@ export function Stage6SlidesView({
                 </div>
                 <div className="space-y-1">
                   <label className="text-xs font-semibold text-slate-700 block">
-                    จำนวนหน้าสไลด์ (5–60 หน้า)
+                    จำนวนหน้าสไลด์ ({STAGE6_MIN_SLIDES}–{STAGE6_MAX_SLIDES} หน้า)
                   </label>
                   <input
                     type="number"
-                    min={5}
-                    max={60}
-                    value={designConfig.targetSlideCount}
+                    min={STAGE6_MIN_SLIDES}
+                    max={STAGE6_MAX_SLIDES}
+                    value={slideCountInput}
                     onChange={(e) => {
-                      const val = Math.min(60, Math.max(5, Number(e.target.value) || 26));
-                      setDesignConfig((prev) => ({ ...prev, targetSlideCount: val }));
-                      onChangeTargetSlideCount(val);
+                      const raw = e.target.value;
+                      setSlideCountInput(raw);
+                      const parsed = Number(raw);
+                      if (
+                        raw.trim() !== '' &&
+                        Number.isFinite(parsed) &&
+                        parsed >= STAGE6_MIN_SLIDES &&
+                        parsed <= STAGE6_MAX_SLIDES
+                      ) {
+                        applyTargetSlideCount(parsed);
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = Number(slideCountInput);
+                      applyTargetSlideCount(
+                        Number.isFinite(parsed) && slideCountInput.trim() !== ''
+                          ? parsed
+                          : designConfig.targetSlideCount || 26
+                      );
                     }}
                     className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-900 tabular-nums"
                   />
@@ -1095,14 +1590,11 @@ export function Stage6SlidesView({
 
               <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
                 <div className="flex flex-wrap items-center gap-1">
-                  {[10, 15, 20, 25, 30].map((n) => (
+                  {SLIDE_COUNT_PRESETS.map((n) => (
                     <button
                       key={n}
                       type="button"
-                      onClick={() => {
-                        setDesignConfig((prev) => ({ ...prev, targetSlideCount: n }));
-                        onChangeTargetSlideCount(n);
-                      }}
+                      onClick={() => applyTargetSlideCount(n)}
                       className={`px-2 py-1 rounded border font-semibold cursor-pointer tabular-nums ${
                         designConfig.targetSlideCount === n
                           ? 'bg-blue-700 text-white border-blue-700'
@@ -1116,6 +1608,53 @@ export function Stage6SlidesView({
                 <span className="text-slate-500 tabular-nums">
                   ~{(durationMin / Math.max(1, designConfig.targetSlideCount)).toFixed(1)} น./หน้า
                 </span>
+              </div>
+
+              {/* Outline Template Selector (Based on User Sample Decks) */}
+              <div className="space-y-2 pt-1 border-t border-slate-100">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                    <ListOrdered className="w-3.5 h-3.5 text-blue-700" />
+                    <span>ต้นแบบโครงร่างสไลด์ (Slide Outline)</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setOutlineEditorOpen((v) => !v)}
+                    className="text-[11px] font-semibold text-blue-700 hover:underline cursor-pointer"
+                  >
+                    {outlineEditorOpen ? 'ซ่อนตัวแก้ Outline' : 'ปรับแก้ Outline'}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  {OUTLINE_TEMPLATE_ORDER.map((tplId) => {
+                    const tpl = SLIDE_OUTLINE_TEMPLATES[tplId];
+                    const selected = activeTemplateId === tplId;
+                    return (
+                      <button
+                        key={tplId}
+                        type="button"
+                        onClick={() => applyOutlineTemplate(tplId)}
+                        className={`p-2 rounded-lg border text-left transition-all cursor-pointer space-y-1.5 relative ${
+                          selected
+                            ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600'
+                            : 'border-slate-200 bg-white hover:border-slate-300'
+                        }`}
+                      >
+                        <OutlineTemplateMiniPreview templateId={tplId} />
+                        <div>
+                          <div className="text-[11px] font-bold text-slate-900 leading-tight flex items-center justify-between gap-1">
+                            <span className="truncate">{tpl.shortName}</span>
+                            {selected && <Check className="w-3.5 h-3.5 text-blue-700 shrink-0" />}
+                          </div>
+                          <div className="text-[10px] text-slate-500 line-clamp-2 mt-0.5 leading-snug">
+                            {tpl.description}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               {/* 4-Phase Timing Strip */}
@@ -1260,6 +1799,10 @@ export function Stage6SlidesView({
                     </option>
                   ))}
                 </select>
+                <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 flex items-center justify-between">
+                  <span>ขนาดตัวหนังสือเนื้อหาอ่าน</span>
+                  <strong className="text-blue-800">{STAGE6_BODY_FONT_SIZE_PT} pt (คงขนาดหัวข้อเดิม)</strong>
+                </div>
               </div>
 
               {/* Generate Primary CTA */}
@@ -1328,40 +1871,261 @@ export function Stage6SlidesView({
           </div>
         </div>
 
-        {/* ================= RIGHT COLUMN: LIVE 16:9 PREVIEW & EDITOR ================= */}
+        {/* ================= RIGHT COLUMN: OUTLINE EDITOR + LIVE 16:9 PREVIEW & EDITOR ================= */}
         <div className="xl:col-span-8 space-y-4">
+          {/* INTERACTIVE SLIDE OUTLINE EDITOR PANEL */}
+          {(outlineEditorOpen || !data || slides.length === 0) && (
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                    <ListOrdered className="w-4 h-4 text-blue-700" />
+                    <span>โครงร่างสไลด์ (Outline) — {SLIDE_OUTLINE_TEMPLATES[activeTemplateId].name}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-600">
+                    {SLIDE_OUTLINE_TEMPLATES[activeTemplateId].sourceLabel} · ปรับแก้ เพิ่ม ลบ หรือจัดลำดับหัวข้อก่อนสร้างสไลด์ได้ตามต้องการ
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={`px-2.5 py-1 rounded-md text-xs font-bold tabular-nums border ${
+                      outlineTotalSlides >= STAGE6_MIN_SLIDES &&
+                      outlineTotalSlides <= STAGE6_MAX_SLIDES
+                        ? 'bg-blue-50 text-blue-800 border-blue-200'
+                        : 'bg-amber-50 text-amber-800 border-amber-300'
+                    }`}
+                  >
+                    รวม {outlineTotalSlides} / {STAGE6_MAX_SLIDES} สไลด์
+                  </span>
+                  {data && slides.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setOutlineEditorOpen(false)}
+                      className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-500 cursor-pointer"
+                      title="ซ่อนหน้าต่างโครงร่าง"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="p-4 space-y-3">
+                {/* Action Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onGenerateOutline && (
+                      <button
+                        type="button"
+                        onClick={() => void handleAiDraftOutline()}
+                        disabled={isDraftingOutline || isGenerating || !canGenerate}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 text-white hover:bg-blue-800 disabled:opacity-50 text-xs font-semibold cursor-pointer"
+                      >
+                        {isDraftingOutline ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {isDraftingOutline
+                            ? outlineDraftMsg || 'กำลังร่าง Outline...'
+                            : 'ให้ AI ปรับหัวข้อ Outline ตามสัปดาห์นี้'}
+                        </span>
+                      </button>
+                    )}
+
+                    {outlineTotalSlides !== designConfig.targetSlideCount && (
+                      <button
+                        type="button"
+                        onClick={rescaleOutlineToTarget}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100 text-xs font-semibold cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>จัดสัดส่วนให้ตรง {designConfig.targetSlideCount} หน้า</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={resetOutlineToTemplate}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>รีเซ็ตตามต้นแบบ</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={addOutlineSection}
+                    disabled={outlineSections.length >= STAGE6_MAX_SLIDES}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 text-xs font-semibold text-slate-800 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>เพิ่มหัวข้อใน Outline</span>
+                  </button>
+                </div>
+
+                {outlineDraftError && (
+                  <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2.5 flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{outlineDraftError}</span>
+                  </div>
+                )}
+
+                {/* Editable Outline Section Rows */}
+                <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+                  {outlineSections.map((sec, idx) => (
+                    <div
+                      key={sec.id}
+                      className="border border-slate-200 rounded-lg p-2.5 bg-slate-50/50 hover:bg-white transition-colors space-y-2"
+                    >
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+                        <div className="md:col-span-5 flex items-center gap-1.5">
+                          <div className="flex flex-col shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => moveOutlineSection(idx, -1)}
+                              disabled={idx === 0}
+                              className="p-0.5 text-slate-400 hover:text-slate-700 disabled:opacity-25 cursor-pointer"
+                              title="เลื่อนขึ้น"
+                            >
+                              <ArrowUp className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => moveOutlineSection(idx, 1)}
+                              disabled={idx === outlineSections.length - 1}
+                              className="p-0.5 text-slate-400 hover:text-slate-700 disabled:opacity-25 cursor-pointer"
+                              title="เลื่อนลง"
+                            >
+                              <ArrowDown className="w-3 h-3" />
+                            </button>
+                          </div>
+                          <span className="w-5 h-5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold flex items-center justify-center shrink-0 tabular-nums">
+                            {idx + 1}
+                          </span>
+                          <input
+                            type="text"
+                            value={sec.title}
+                            onChange={(e) => updateOutlineSection(sec.id, { title: e.target.value })}
+                            placeholder="ชื่อหัวข้อ/ช่วงใน Outline..."
+                            className="w-full border border-slate-300 rounded-md px-2 py-1 text-xs font-semibold text-slate-900 bg-white"
+                          />
+                        </div>
+
+                        <div className="md:col-span-3">
+                          <select
+                            value={sec.recommendedLayout}
+                            onChange={(e) =>
+                              updateOutlineSection(sec.id, {
+                                recommendedLayout: e.target.value as SlideLayoutType,
+                              })
+                            }
+                            className="w-full border border-slate-300 rounded-md px-2 py-1 text-[11px] bg-white text-slate-700"
+                          >
+                            {LAYOUT_OPTIONS.map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="md:col-span-2">
+                          <select
+                            value={sec.phase}
+                            onChange={(e) =>
+                              updateOutlineSection(sec.id, {
+                                phase: e.target.value as SlidePhaseType,
+                              })
+                            }
+                            className="w-full border border-slate-300 rounded-md px-1.5 py-1 text-[11px] bg-white text-slate-700"
+                          >
+                            {PHASE_OPTIONS.map((ph) => (
+                              <option key={ph} value={ph}>
+                                {ph}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="md:col-span-2 flex items-center gap-1.5 justify-end">
+                          <input
+                            type="number"
+                            min={1}
+                            max={STAGE6_MAX_SLIDES}
+                            value={sec.slideCount}
+                            onChange={(e) =>
+                              updateOutlineSection(sec.id, {
+                                slideCount: Math.max(1, Number(e.target.value) || 1),
+                              })
+                            }
+                            className="w-14 border border-slate-300 rounded-md px-1.5 py-1 text-xs font-bold text-slate-900 text-center bg-white tabular-nums"
+                            title="จำนวนสไลด์ในหัวข้อนี้"
+                          />
+                          <span className="text-[11px] text-slate-500 shrink-0">หน้า</span>
+                          <button
+                            type="button"
+                            onClick={() => removeOutlineSection(sec.id)}
+                            disabled={outlineSections.length <= 1}
+                            className="p-1 text-slate-400 hover:text-red-600 disabled:opacity-30 cursor-pointer"
+                            title="ลบหัวข้อนี้"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <input
+                        type="text"
+                        value={sec.description}
+                        onChange={(e) =>
+                          updateOutlineSection(sec.id, { description: e.target.value })
+                        }
+                        placeholder="รายละเอียดเนื้อหาหรือจุดเน้นในหัวข้อนี้..."
+                        className="w-full border border-slate-200 rounded-md px-2.5 py-1 text-[11px] text-slate-600 bg-white"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           {!data || slides.length === 0 ? (
-            <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-4">
-              <div className="w-14 h-14 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-center mx-auto text-blue-700">
-                <LayoutTemplate className="w-7 h-7" />
+            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-4">
+              <div className="w-12 h-12 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-center mx-auto text-blue-700">
+                <LayoutTemplate className="w-6 h-6" />
               </div>
               <div className="space-y-1.5 max-w-lg mx-auto">
                 <h3 className="text-lg font-bold text-slate-900">
-                  พร้อมออกแบบสไลด์ 16:9 สำหรับสัปดาห์ที่ {selectedWeekOption.weekNumber}
+                  พร้อมสร้างสไลด์ 16:9 สำหรับสัปดาห์ที่ {selectedWeekOption.weekNumber}
                 </h3>
                 <p className="text-sm text-slate-600">
                   หัวข้อ: <strong className="text-slate-900">{selectedWeekOption.mainTopic}</strong>
                 </p>
                 <p className="text-xs text-slate-500 leading-relaxed">
-                  เลือกโทนสี ฟอนต์ และจำนวนสไลด์ทางฝั่งซ้าย แล้วกดปุ่ม &quot;สร้างสไลด์ 16:9 พร้อมภาพ CC0&quot; เพื่อสร้างสไลด์ครบ 4 ช่วงการสอน พร้อมภาพถ่าย CC0 ถูกลิขสิทธิ์และ Speaker Notes ที่แก้ไขได้ทันที
+                  เลือกต้นแบบ Outline ด้านซ้าย ปรับแก้หัวข้อและจำนวนหน้าได้สูงสุด {STAGE6_MAX_SLIDES} หน้า แล้วกดปุ่ม &quot;สร้างสไลด์ 16:9 พร้อมภาพ CC0&quot; โดยตัวหนังสือเนื้อหาอ่านจะเป็นขนาด {STAGE6_BODY_FONT_SIZE_PT} pt อัตโนมัติ
                 </p>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 max-w-2xl mx-auto pt-2 text-left text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 max-w-2xl mx-auto pt-1 text-left text-xs">
                 <div className="border border-slate-200 rounded-lg p-3 bg-slate-50/70">
-                  <div className="font-bold text-blue-800">4 ช่วงการสอน</div>
-                  <div className="text-slate-600 mt-0.5">Intro · Core · Workshop · Q&amp;A</div>
+                  <div className="font-bold text-blue-800">4 ต้นแบบ Outline</div>
+                  <div className="text-slate-600 mt-0.5">วิชาการ · สัมมนา · เทาเรียบหรู · 4 ช่วง</div>
                 </div>
                 <div className="border border-slate-200 rounded-lg p-3 bg-slate-50/70">
-                  <div className="font-bold text-blue-800">5 เลยเอาต์หลากหลาย</div>
-                  <div className="text-slate-600 mt-0.5">Title · 2-Col · Split · Stat · Table</div>
+                  <div className="font-bold text-blue-800">สูงสุด {STAGE6_MAX_SLIDES} สไลด์</div>
+                  <div className="text-slate-600 mt-0.5">แบ่งสร้างอัตโนมัติครบทุกหัวข้อ</div>
                 </div>
                 <div className="border border-slate-200 rounded-lg p-3 bg-slate-50/70">
-                  <div className="font-bold text-blue-800">ภาพ CC0 อัตโนมัติ</div>
-                  <div className="text-slate-600 mt-0.5">เปลี่ยนภาพหรืออัปโหลดเองได้</div>
+                  <div className="font-bold text-blue-800">เนื้อหาอ่าน {STAGE6_BODY_FONT_SIZE_PT} pt</div>
+                  <div className="text-slate-600 mt-0.5">คมชัด อ่านง่าย คงขนาดหัวข้อเดิม</div>
                 </div>
                 <div className="border border-slate-200 rounded-lg p-3 bg-slate-50/70">
                   <div className="font-bold text-blue-800">ส่งออก .pptx ทันที</div>
-                  <div className="text-slate-600 mt-0.5">เปิดสอนได้จริง ไม่ต้องใช้ VBA</div>
+                  <div className="text-slate-600 mt-0.5">พร้อมภาพ CC0 และ Speaker Notes</div>
                 </div>
               </div>
             </div>
@@ -1374,18 +2138,31 @@ export function Stage6SlidesView({
                     {data.weekLabel}: {data.topicTitle}
                   </span>
                   <span className="text-slate-500">
-                    {slides.length} สไลด์ · {data.totalDurationMinutes} นาที
+                    {slides.length} สไลด์ · {data.totalDurationMinutes} นาที · เนื้อหา {STAGE6_BODY_FONT_SIZE_PT} pt
                   </span>
                   <span className="text-slate-500 hidden sm:inline">
                     Intro ({deckPhaseCounts['Intro & Hook']}) · Core ({deckPhaseCounts['Core Content']}) · Workshop ({deckPhaseCounts['Case Study & Workshop']}) · Q&amp;A ({deckPhaseCounts['Wrap-up & Q&A']})
                   </span>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setOutlineEditorOpen((v) => !v)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                      outlineEditorOpen
+                        ? 'border-blue-600 bg-blue-50 text-blue-800'
+                        : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    <ListOrdered className="w-3.5 h-3.5" />
+                    <span>{outlineEditorOpen ? 'ซ่อน Outline' : 'ปรับโครงร่าง Outline'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={addSlideAfterActive}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+                    disabled={slides.length >= STAGE6_MAX_SLIDES}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 text-xs font-semibold text-slate-700 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>เพิ่มสไลด์</span>
@@ -1407,7 +2184,7 @@ export function Stage6SlidesView({
                 <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
                   {/* Canvas Toolbar */}
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="font-bold text-slate-900">
                         สไลด์ที่ {activeSlide.slideNumber} / {slides.length}
                       </span>
@@ -1418,6 +2195,13 @@ export function Stage6SlidesView({
                       <span className="text-slate-400">·</span>
                       <span className="text-slate-600">
                         {LAYOUT_OPTIONS.find((l) => l.id === activeSlide.layout)?.label || '2 คอลัมน์'}
+                      </span>
+                      <span className="text-slate-400">·</span>
+                      <span className="text-slate-600 font-medium">
+                        ต้นแบบ: {SLIDE_OUTLINE_TEMPLATES[activeTemplateId].shortName}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[11px]">
+                        อ่าน {STAGE6_BODY_FONT_SIZE_PT} pt
                       </span>
                     </div>
 
@@ -1446,389 +2230,755 @@ export function Stage6SlidesView({
                   </div>
 
                   {/* 16:9 WIDESCREEN PREVIEW STAGE */}
-                  <div
-                    className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-300 shadow-sm relative select-text"
-                    style={{
-                      backgroundColor:
-                        activeSlide.layout === 'title'
-                          ? activeTheme.primaryHex
-                          : activeTheme.bgHex,
-                      color:
-                        activeSlide.layout === 'title' ? '#FFFFFF' : activeTheme.textHex,
-                      fontFamily: previewFontCss,
-                    }}
-                  >
-                    {/* LAYOUT 1: TITLE SLIDE */}
-                    {activeSlide.layout === 'title' && (
-                      <div className="w-full h-full flex flex-col justify-between p-6 sm:p-8 relative">
-                        <div className="grid grid-cols-12 gap-5 items-center flex-1 min-h-0">
-                          <div
-                            className={`${
-                              activeSlide.imageUrl ? 'col-span-7' : 'col-span-12'
-                            } space-y-3`}
-                          >
-                            <div className="text-[11px] sm:text-xs font-semibold uppercase tracking-wide text-white/80">
-                              {activeSlide.slideNumber === 1
-                                ? courseLabel || data.weekLabel
-                                : `${activeSlide.phase || activeSlide.sectionTag} · ${data.weekLabel}`}
+                  {(() => {
+                    const isAcademic = activeTemplateId === 'academic-obe';
+                    const isTech = activeTemplateId === 'tech-seminar';
+                    const isCorp = activeTemplateId === 'corporate-gray';
+                    const isDarkFocus = activeSlide.layout === 'dark-focus';
+                    const canvasBg = isDarkFocus
+                      ? isTech
+                        ? '#0A2540'
+                        : isCorp
+                          ? '#4A5568'
+                          : activeTheme.primaryHex
+                      : activeSlide.layout === 'title'
+                        ? isAcademic
+                          ? '#FFFFFF'
+                          : isTech
+                            ? '#F4F8FF'
+                            : isCorp
+                              ? '#5F6B7A'
+                              : activeTheme.primaryHex
+                        : activeTheme.bgHex;
+                    const canvasText =
+                      isDarkFocus || (activeSlide.layout === 'title' && !isAcademic && !isTech)
+                        ? '#FFFFFF'
+                        : activeTheme.textHex;
+
+                    const renderTemplateFooter = (darkBg = false) => {
+                      if (isAcademic) {
+                        return (
+                          <div className="shrink-0">
+                            <div className="px-6 py-1 flex items-center justify-between text-[10px] text-slate-400">
+                              <span className="truncate">{data.weekLabel} · {data.topicTitle}</span>
+                              <span>{activeSlide.slideNumber} / {slides.length}</span>
                             </div>
-                            <h3 className="text-xl sm:text-3xl font-bold leading-snug text-white">
-                              {activeSlide.title}
-                            </h3>
-                            {activeSlide.bulletPoints.length > 0 && (
-                              <ul className="space-y-1.5 pt-1 text-xs sm:text-sm text-white/90 list-disc pl-5">
-                                {activeSlide.bulletPoints.slice(0, 4).map((bp, i) => (
-                                  <li key={i}>{bp}</li>
-                                ))}
-                              </ul>
-                            )}
+                            <div className="grid grid-cols-3 h-2 w-full">
+                              <div className="bg-[#F59E0B]" />
+                              <div className="bg-[#06B6D4]" />
+                              <div className="bg-[#0284C7]" />
+                            </div>
                           </div>
-
-                          {activeSlide.imageUrl && (
-                            <div className="col-span-5 h-full max-h-[82%] bg-white rounded-xl p-2 shadow-md flex flex-col">
-                              <img
-                                src={activeSlide.imageUrl}
-                                alt={activeSlide.imageCaption || activeSlide.title}
-                                className="w-full flex-1 object-cover rounded-lg min-h-0"
-                              />
-                              <div className="text-[9px] text-slate-500 text-right truncate pt-1 px-0.5">
-                                {activeSlide.imageCaption || activeSlide.imageCredit || 'ภาพประกอบ CC0'}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        <div
-                          className="absolute bottom-0 left-0 right-0 h-7 px-6 flex items-center justify-between text-[10px] font-medium text-white"
-                          style={{ backgroundColor: activeTheme.accentHex }}
-                        >
-                          <span className="truncate">
-                            {data.weekLabel} · {data.topicTitle} · {data.totalDurationMinutes} นาที
-                          </span>
-                          <span>
-                            {activeSlide.slideNumber} / {slides.length}
-                          </span>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* LAYOUT 2: SPLIT-SCREEN (42% Content Panel + 58% Visual Showcase) */}
-                    {activeSlide.layout === 'split-screen' && (
-                      <div className="w-full h-full grid grid-cols-12">
-                        <div
-                          className="col-span-5 h-full p-5 sm:p-6 flex flex-col justify-between border-l-8"
-                          style={{
-                            backgroundColor: activeTheme.surfaceHex,
-                            borderLeftColor: activeTheme.primaryHex,
-                          }}
-                        >
-                          <div className="space-y-2.5 overflow-hidden">
+                        );
+                      }
+                      if (isCorp) {
+                        return (
+                          <div className="flex items-end justify-between shrink-0 pt-1">
                             <div
-                              className="text-[10px] sm:text-[11px] font-bold"
-                              style={{ color: activeTheme.accentHex }}
-                            >
-                              {activeSlide.phase || activeSlide.sectionTag} · {activeSlide.durationMinutes} นาที
-                            </div>
-                            <h3
-                              className="text-base sm:text-xl font-bold leading-snug"
-                              style={{ color: activeTheme.primaryHex }}
-                            >
-                              {activeSlide.title}
-                            </h3>
-                            <ul className="space-y-1.5 text-xs sm:text-[13px] list-disc pl-4 leading-snug">
-                              {activeSlide.bulletPoints.slice(0, 5).map((bp, i) => (
-                                <li key={i}>{bp}</li>
-                              ))}
-                            </ul>
-                          </div>
-                          <div className="text-[10px] text-slate-500 truncate pt-2">
-                            {activeSlide.alignedSlo} · {data.weekLabel}
-                          </div>
-                        </div>
-
-                        <div className="col-span-7 h-full p-4 flex flex-col justify-between bg-white">
-                          {activeSlide.imageUrl ? (
-                            <div className="flex-1 min-h-0 flex flex-col rounded-xl overflow-hidden border border-slate-200">
-                              <img
-                                src={activeSlide.imageUrl}
-                                alt={activeSlide.imageCaption || activeSlide.title}
-                                className="w-full flex-1 object-cover min-h-0"
-                              />
-                              <div
-                                className="px-3 py-1.5 text-[10px] text-slate-600 text-right truncate"
-                                style={{ backgroundColor: activeTheme.surfaceHex }}
-                              >
-                                {[activeSlide.imageCaption, activeSlide.imageCredit]
-                                  .filter(Boolean)
-                                  .join(' · ') || 'ภาพประกอบ CC0'}
-                              </div>
-                            </div>
-                          ) : (
-                            <div className="flex-1 rounded-xl border border-dashed border-slate-300 flex flex-col items-center justify-center p-4 text-center text-xs text-slate-500 gap-2">
-                              <ImageIcon className="w-7 h-7 text-slate-400" />
-                              <p>{activeSlide.visualCue}</p>
-                            </div>
-                          )}
-                          <div className="text-[10px] text-slate-400 text-right pt-1.5">
-                            {activeSlide.slideNumber} / {slides.length}
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* LAYOUT 3: BIG STAT / QUOTE */}
-                    {activeSlide.layout === 'big-stat' && (
-                      <div className="w-full h-full flex flex-col">
-                        <div
-                          className="px-6 py-3 border-b-4 shrink-0"
-                          style={{
-                            backgroundColor: activeTheme.surfaceHex,
-                            borderBottomColor: activeTheme.accentHex,
-                          }}
-                        >
-                          <div
-                            className="text-[10px] font-bold"
-                            style={{ color: activeTheme.accentHex }}
-                          >
-                            {activeSlide.phase || activeSlide.sectionTag} · {activeSlide.alignedSlo} · {activeSlide.durationMinutes} นาที
-                          </div>
-                          <h3
-                            className="text-base sm:text-xl font-bold truncate"
-                            style={{ color: activeTheme.primaryHex }}
-                          >
-                            {activeSlide.title}
-                          </h3>
-                        </div>
-
-                        <div className="flex-1 min-h-0 grid grid-cols-12 gap-4 p-5 sm:p-6">
-                          <div className="col-span-5 flex flex-col gap-3 min-h-0">
-                            <div
-                              className="rounded-xl p-4 text-center text-white shrink-0"
+                              className="px-4 py-1 text-[10px] font-bold text-white rounded-tr-lg"
                               style={{ backgroundColor: activeTheme.primaryHex }}
                             >
-                              <div className="text-2xl sm:text-4xl font-extrabold leading-none">
-                                {activeSlide.bigStatValue || '100%'}
-                              </div>
-                              <div className="text-[11px] sm:text-xs text-white/85 mt-1.5">
-                                {activeSlide.bigStatLabel || activeSlide.sectionTag}
-                              </div>
+                              {activeSlide.slideNumber} / {slides.length}
                             </div>
-                            <ul className="space-y-1 text-xs sm:text-[13px] list-disc pl-4 overflow-hidden">
-                              {activeSlide.bulletPoints.slice(0, 4).map((bp, i) => (
-                                <li key={i}>{bp}</li>
-                              ))}
-                            </ul>
+                            <div
+                              className={`px-6 py-1 text-[10px] truncate ${
+                                darkBg ? 'text-white/70' : 'text-slate-400'
+                              }`}
+                            >
+                              {data.weekLabel} · {data.topicTitle}
+                            </div>
                           </div>
-
-                          <div className="col-span-7 min-h-0 flex flex-col">
-                            {activeSlide.imageUrl ? (
-                              <div
-                                className="flex-1 min-h-0 rounded-xl p-1.5 border border-slate-200 flex flex-col"
-                                style={{ backgroundColor: activeTheme.surfaceHex }}
-                              >
-                                <img
-                                  src={activeSlide.imageUrl}
-                                  alt={activeSlide.imageCaption || activeSlide.title}
-                                  className="w-full flex-1 object-cover rounded-lg min-h-0"
-                                />
-                                <div className="text-[9px] text-slate-600 text-right truncate pt-1 px-1">
-                                  {[activeSlide.imageCaption, activeSlide.imageCredit]
-                                    .filter(Boolean)
-                                    .join(' · ')}
-                                </div>
-                              </div>
-                            ) : (
-                              <div
-                                className="flex-1 rounded-xl border border-slate-200 p-4 flex items-center justify-center text-center text-xs text-slate-600"
-                                style={{ backgroundColor: activeTheme.surfaceHex }}
-                              >
-                                {activeSlide.visualCue}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="px-6 py-1.5 flex items-center justify-between text-[10px] text-slate-400 shrink-0">
+                        );
+                      }
+                      return (
+                        <div
+                          className={`px-6 py-1.5 flex items-center justify-between text-[10px] shrink-0 ${
+                            darkBg ? 'text-white/75' : 'text-slate-400'
+                          }`}
+                        >
                           <span className="truncate">{data.weekLabel} · {data.topicTitle}</span>
                           <span>{activeSlide.slideNumber} / {slides.length}</span>
                         </div>
-                      </div>
-                    )}
+                      );
+                    };
 
-                    {/* LAYOUT 4: COMPARISON TABLE */}
-                    {activeSlide.layout === 'comparison-table' && (
-                      <div className="w-full h-full flex flex-col">
-                        <div
-                          className="px-6 py-3 border-b-4 shrink-0"
-                          style={{
-                            backgroundColor: activeTheme.surfaceHex,
-                            borderBottomColor: activeTheme.accentHex,
-                          }}
-                        >
+                    const renderStandardHeader = () => (
+                      <div
+                        className={`px-6 py-3 shrink-0 ${
+                          isAcademic || isCorp ? 'border-b border-slate-200' : 'border-b-4'
+                        }`}
+                        style={{
+                          backgroundColor: isAcademic || isCorp ? activeTheme.bgHex : activeTheme.surfaceHex,
+                          borderBottomColor: isAcademic || isCorp ? undefined : activeTheme.accentHex,
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
                           <div
-                            className="text-[10px] font-bold"
+                            className="text-[10px] font-bold uppercase tracking-wide"
                             style={{ color: activeTheme.accentHex }}
                           >
                             {activeSlide.phase || activeSlide.sectionTag} · {activeSlide.alignedSlo} · {activeSlide.durationMinutes} นาที
                           </div>
-                          <h3
-                            className="text-base sm:text-xl font-bold truncate"
-                            style={{ color: activeTheme.primaryHex }}
-                          >
-                            {activeSlide.title}
-                          </h3>
-                        </div>
-
-                        <div className="flex-1 min-h-0 px-6 py-4 flex flex-col justify-between gap-3 overflow-hidden">
-                          <div className="overflow-auto rounded-lg border border-slate-200">
-                            <table className="w-full text-left border-collapse text-[11px] sm:text-xs">
-                              <thead>
-                                <tr
-                                  className="text-white"
-                                  style={{ backgroundColor: activeTheme.primaryHex }}
-                                >
-                                  {(
-                                    activeSlide.tableHeaders && activeSlide.tableHeaders.length >= 2
-                                      ? activeSlide.tableHeaders
-                                      : ['ประเด็นเปรียบเทียบ', 'แนวทางที่ 1', 'แนวทางที่ 2']
-                                  ).map((h, i) => (
-                                    <th key={i} className="px-3 py-2 font-bold border-r border-white/15 last:border-r-0">
-                                      {h}
-                                    </th>
-                                  ))}
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {(
-                                  activeSlide.tableRows && activeSlide.tableRows.length > 0
-                                    ? activeSlide.tableRows
-                                    : activeSlide.bulletPoints.slice(0, 4).map((bp, rIdx) => [
-                                        `ประเด็นที่ ${rIdx + 1}`,
-                                        bp,
-                                        'ประยุกต์ใช้จริง',
-                                      ])
-                                )
-                                  .slice(0, 5)
-                                  .map((row, rIdx) => (
-                                    <tr
-                                      key={rIdx}
-                                      style={{
-                                        backgroundColor:
-                                          rIdx % 2 === 0 ? '#FFFFFF' : activeTheme.surfaceHex,
-                                      }}
-                                    >
-                                      {row.map((cell, cIdx) => (
-                                        <td
-                                          key={cIdx}
-                                          className={`px-3 py-2 border-t border-slate-200 ${
-                                            cIdx === 0 ? 'font-bold' : ''
-                                          }`}
-                                        >
-                                          {cell}
-                                        </td>
-                                      ))}
-                                    </tr>
-                                  ))}
-                              </tbody>
-                            </table>
-                          </div>
-
-                          {activeSlide.bulletPoints.length > 0 && (
-                            <div
-                              className="text-[11px] sm:text-xs font-semibold truncate"
-                              style={{ color: activeTheme.primaryHex }}
+                          {isAcademic && (
+                            <span
+                              className="px-2 py-0.5 rounded-full text-[9px] font-bold border"
+                              style={{
+                                borderColor: activeTheme.accentHex,
+                                color: activeTheme.primaryHex,
+                                backgroundColor: activeTheme.surfaceHex,
+                              }}
                             >
-                              สรุปสำคัญ: {activeSlide.bulletPoints.slice(0, 2).join(' · ')}
-                            </div>
+                              {data.weekLabel}
+                            </span>
                           )}
                         </div>
-
-                        <div className="px-6 py-1.5 flex items-center justify-between text-[10px] text-slate-400 shrink-0">
-                          <span className="truncate">{data.weekLabel} · {data.topicTitle}</span>
-                          <span>{activeSlide.slideNumber} / {slides.length}</span>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* LAYOUT 5: TWO-COLUMN (DEFAULT — 40% Text : 60% Image & Whitespace) */}
-                    {(!activeSlide.layout || activeSlide.layout === 'two-column') && (
-                      <div className="w-full h-full flex flex-col">
-                        <div
-                          className="px-6 py-3 border-b-4 shrink-0"
-                          style={{
-                            backgroundColor: activeTheme.surfaceHex,
-                            borderBottomColor: activeTheme.accentHex,
-                          }}
+                        <h3
+                          className="text-base sm:text-xl font-bold truncate"
+                          style={{ color: isCorp ? activeTheme.textHex : activeTheme.primaryHex }}
                         >
-                          <div
-                            className="text-[10px] font-bold"
-                            style={{ color: activeTheme.accentHex }}
-                          >
-                            {activeSlide.phase || activeSlide.sectionTag} · {activeSlide.alignedSlo} · {activeSlide.durationMinutes} นาที
-                          </div>
-                          <h3
-                            className="text-base sm:text-xl font-bold truncate"
-                            style={{ color: activeTheme.primaryHex }}
-                          >
-                            {activeSlide.title}
-                          </h3>
-                        </div>
+                          {activeSlide.title}
+                        </h3>
+                      </div>
+                    );
 
-                        <div className="flex-1 min-h-0 grid grid-cols-12 gap-5 p-5 sm:p-6">
-                          {/* Left 40% Text */}
-                          <div className="col-span-5 flex flex-col justify-center overflow-hidden">
-                            <ul className="space-y-2 text-xs sm:text-sm list-disc pl-5 leading-snug">
-                              {activeSlide.bulletPoints.slice(0, 5).map((bp, i) => (
-                                <li key={i}>{bp}</li>
-                              ))}
-                            </ul>
-                          </div>
-
-                          {/* Right 60% Image & Whitespace */}
-                          <div className="col-span-7 min-h-0 flex flex-col">
-                            {activeSlide.imageUrl ? (
+                    return (
+                      <div
+                        className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-300 shadow-sm relative select-text"
+                        style={{
+                          backgroundColor: canvasBg,
+                          color: canvasText,
+                          fontFamily: previewFontCss,
+                        }}
+                      >
+                        {/* LAYOUT 1: TITLE SLIDE */}
+                        {activeSlide.layout === 'title' && (
+                          <div className="w-full h-full flex flex-col justify-between relative">
+                            {isCorp && activeSlide.imageUrl && (
+                              <img
+                                src={activeSlide.imageUrl}
+                                alt={activeSlide.imageCaption || activeSlide.title}
+                                className="absolute inset-0 w-full h-full object-cover opacity-30"
+                              />
+                            )}
+                            <div
+                              className={`flex-1 min-h-0 grid grid-cols-12 gap-5 items-center p-6 sm:p-8 relative z-10 ${
+                                isCorp ? 'bg-[#5F6B7A]/80 my-auto' : ''
+                              }`}
+                            >
                               <div
-                                className="flex-1 min-h-0 rounded-xl p-1.5 border border-slate-200 flex flex-col"
-                                style={{ backgroundColor: activeTheme.surfaceHex }}
+                                className={`${
+                                  activeSlide.imageUrl && !isCorp ? 'col-span-7' : 'col-span-12'
+                                } space-y-3`}
                               >
-                                <img
-                                  src={activeSlide.imageUrl}
-                                  alt={activeSlide.imageCaption || activeSlide.title}
-                                  className="w-full flex-1 object-cover rounded-lg min-h-0"
-                                />
-                                <div className="text-[9px] text-slate-600 text-right truncate pt-1 px-1">
-                                  {[activeSlide.imageCaption, activeSlide.imageCredit]
-                                    .filter(Boolean)
-                                    .join(' · ') || 'ภาพประกอบ CC0'}
+                                <div
+                                  className={`inline-block text-[11px] sm:text-xs font-semibold px-3 py-1 rounded-full ${
+                                    isAcademic
+                                      ? 'bg-amber-50 text-sky-800 border border-amber-400'
+                                      : isTech
+                                        ? 'bg-[#0B4A8B] text-white'
+                                        : 'bg-white/15 text-white'
+                                  }`}
+                                >
+                                  {activeSlide.slideNumber === 1
+                                    ? courseLabel || data.weekLabel
+                                    : `${activeSlide.phase || activeSlide.sectionTag} · ${data.weekLabel}`}
                                 </div>
+                                <h3
+                                  className="text-xl sm:text-3xl font-bold leading-snug"
+                                  style={{
+                                    color:
+                                      isAcademic || isTech ? activeTheme.primaryHex : '#FFFFFF',
+                                  }}
+                                >
+                                  {activeSlide.title}
+                                </h3>
+                                {activeSlide.bulletPoints.length > 0 && (
+                                  <ul
+                                    className={`space-y-1.5 pt-1 text-sm sm:text-[15px] list-disc pl-5 leading-snug ${
+                                      isAcademic || isTech ? 'text-slate-700' : 'text-white/95'
+                                    }`}
+                                  >
+                                    {activeSlide.bulletPoints.slice(0, 4).map((bp, i) => (
+                                      <li key={i}>{bp}</li>
+                                    ))}
+                                  </ul>
+                                )}
                               </div>
+
+                              {activeSlide.imageUrl && !isCorp && (
+                                <div className="col-span-5 h-full max-h-[84%] relative flex flex-col">
+                                  {isAcademic && (
+                                    <div className="absolute -top-2 -right-2 w-full h-full rounded-xl bg-[#F59E0B] pointer-events-none" />
+                                  )}
+                                  <div
+                                    className={`relative z-10 flex-1 min-h-0 bg-white rounded-xl p-1.5 shadow-md flex flex-col ${
+                                      isAcademic ? 'border-2 border-[#0284C7]' : ''
+                                    }`}
+                                  >
+                                    <img
+                                      src={activeSlide.imageUrl}
+                                      alt={activeSlide.imageCaption || activeSlide.title}
+                                      className="w-full flex-1 object-cover rounded-lg min-h-0"
+                                    />
+                                    <div className="text-[9px] text-slate-500 text-right truncate pt-1 px-0.5">
+                                      {activeSlide.imageCaption || activeSlide.imageCredit || 'ภาพประกอบ CC0'}
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+
+                            {isAcademic || isCorp || isTech ? (
+                              renderTemplateFooter(!isAcademic && !isTech)
                             ) : (
                               <div
-                                className="flex-1 rounded-xl border border-slate-200 p-4 flex flex-col items-center justify-center text-center gap-2"
-                                style={{ backgroundColor: activeTheme.surfaceHex }}
+                                className="h-7 px-6 flex items-center justify-between text-[10px] font-medium text-white shrink-0"
+                                style={{ backgroundColor: activeTheme.accentHex }}
                               >
-                                <ImageIcon
-                                  className="w-6 h-6"
-                                  style={{ color: activeTheme.accentHex }}
-                                />
-                                <div className="text-xs font-semibold text-slate-700">
-                                  แนวทางภาพประกอบ 16:9
-                                </div>
-                                <div className="text-[11px] text-slate-600">
-                                  {activeSlide.visualCue}
-                                </div>
+                                <span className="truncate">
+                                  {data.weekLabel} · {data.topicTitle} · {data.totalDurationMinutes} นาที
+                                </span>
+                                <span>
+                                  {activeSlide.slideNumber} / {slides.length}
+                                </span>
                               </div>
                             )}
                           </div>
-                        </div>
+                        )}
 
-                        <div className="px-6 py-1.5 flex items-center justify-between text-[10px] text-slate-400 shrink-0">
-                          <span className="truncate">{data.weekLabel} · {data.topicTitle}</span>
-                          <span>{activeSlide.slideNumber} / {slides.length}</span>
-                        </div>
+                        {/* LAYOUT 2: SPLIT-SCREEN */}
+                        {activeSlide.layout === 'split-screen' && (
+                          <div className="w-full h-full flex flex-col">
+                            <div className="flex-1 min-h-0 grid grid-cols-12">
+                              <div
+                                className={`col-span-5 h-full p-5 sm:p-6 flex flex-col justify-between ${
+                                  isTech ? 'bg-[#0B4A8B] text-white' : 'border-l-8'
+                                }`}
+                                style={
+                                  isTech
+                                    ? undefined
+                                    : {
+                                        backgroundColor: activeTheme.surfaceHex,
+                                        borderLeftColor: activeTheme.primaryHex,
+                                      }
+                                }
+                              >
+                                <div className="space-y-2.5 overflow-hidden">
+                                  <div
+                                    className="text-[10px] sm:text-[11px] font-bold"
+                                    style={{ color: isTech ? '#93C5FD' : activeTheme.accentHex }}
+                                  >
+                                    {activeSlide.phase || activeSlide.sectionTag} · {activeSlide.durationMinutes} นาที
+                                  </div>
+                                  <h3
+                                    className="text-base sm:text-xl font-bold leading-snug"
+                                    style={{ color: isTech ? '#FFFFFF' : activeTheme.primaryHex }}
+                                  >
+                                    {activeSlide.title}
+                                  </h3>
+                                  <ul className="space-y-1.5 text-sm sm:text-[15px] list-disc pl-5 leading-snug">
+                                    {activeSlide.bulletPoints.slice(0, 5).map((bp, i) => (
+                                      <li key={i}>{bp}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                                <div
+                                  className={`text-[10px] truncate pt-2 ${
+                                    isTech ? 'text-blue-200' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {activeSlide.alignedSlo} · {data.weekLabel}
+                                </div>
+                              </div>
+
+                              <div className="col-span-7 h-full p-4 flex flex-col justify-between bg-white">
+                                {activeSlide.imageUrl ? (
+                                  <div className="flex-1 min-h-0 flex flex-col rounded-xl overflow-hidden border border-slate-200">
+                                    <img
+                                      src={activeSlide.imageUrl}
+                                      alt={activeSlide.imageCaption || activeSlide.title}
+                                      className="w-full flex-1 object-cover min-h-0"
+                                    />
+                                    <div
+                                      className="px-3 py-1.5 text-[10px] text-slate-600 text-right truncate"
+                                      style={{ backgroundColor: activeTheme.surfaceHex }}
+                                    >
+                                      {[activeSlide.imageCaption, activeSlide.imageCredit]
+                                        .filter(Boolean)
+                                        .join(' · ') || 'ภาพประกอบ CC0'}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div className="flex-1 rounded-xl border border-dashed border-slate-300 flex flex-col items-center justify-center p-4 text-center text-sm text-slate-500 gap-2">
+                                    <ImageIcon className="w-7 h-7 text-slate-400" />
+                                    <p>{activeSlide.visualCue}</p>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            {renderTemplateFooter()}
+                          </div>
+                        )}
+
+                        {/* LAYOUT 3: BIG STAT / QUOTE */}
+                        {activeSlide.layout === 'big-stat' && (
+                          <div className="w-full h-full flex flex-col">
+                            {renderStandardHeader()}
+
+                            <div className="flex-1 min-h-0 grid grid-cols-12 gap-4 p-5 sm:p-6">
+                              <div className="col-span-5 flex flex-col gap-3 min-h-0">
+                                <div
+                                  className="rounded-xl p-4 text-center text-white shrink-0"
+                                  style={{ backgroundColor: activeTheme.primaryHex }}
+                                >
+                                  <div className="text-2xl sm:text-4xl font-extrabold leading-none">
+                                    {activeSlide.bigStatValue || '100%'}
+                                  </div>
+                                  <div className="text-xs sm:text-[13px] text-white/90 mt-1.5">
+                                    {activeSlide.bigStatLabel || activeSlide.sectionTag}
+                                  </div>
+                                </div>
+                                <ul className="space-y-1.5 text-sm sm:text-[15px] list-disc pl-5 leading-snug overflow-hidden">
+                                  {activeSlide.bulletPoints.slice(0, 4).map((bp, i) => (
+                                    <li key={i}>{bp}</li>
+                                  ))}
+                                </ul>
+                              </div>
+
+                              <div className="col-span-7 min-h-0 flex flex-col">
+                                {activeSlide.imageUrl ? (
+                                  <div
+                                    className="flex-1 min-h-0 rounded-xl p-1.5 border border-slate-200 flex flex-col"
+                                    style={{ backgroundColor: activeTheme.surfaceHex }}
+                                  >
+                                    <img
+                                      src={activeSlide.imageUrl}
+                                      alt={activeSlide.imageCaption || activeSlide.title}
+                                      className="w-full flex-1 object-cover rounded-lg min-h-0"
+                                    />
+                                    <div className="text-[9px] text-slate-600 text-right truncate pt-1 px-1">
+                                      {[activeSlide.imageCaption, activeSlide.imageCredit]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div
+                                    className="flex-1 rounded-xl border border-slate-200 p-4 flex items-center justify-center text-center text-sm text-slate-600"
+                                    style={{ backgroundColor: activeTheme.surfaceHex }}
+                                  >
+                                    {activeSlide.visualCue}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            {renderTemplateFooter()}
+                          </div>
+                        )}
+
+                        {/* LAYOUT 4: COMPARISON TABLE */}
+                        {activeSlide.layout === 'comparison-table' && (
+                          <div className="w-full h-full flex flex-col">
+                            {renderStandardHeader()}
+
+                            <div className="flex-1 min-h-0 px-6 py-4 flex flex-col justify-between gap-3 overflow-hidden">
+                              <div className="overflow-auto rounded-lg border border-slate-200">
+                                <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                                  <thead>
+                                    <tr
+                                      className="text-white text-xs"
+                                      style={{ backgroundColor: activeTheme.primaryHex }}
+                                    >
+                                      {(
+                                        activeSlide.tableHeaders && activeSlide.tableHeaders.length >= 2
+                                          ? activeSlide.tableHeaders
+                                          : ['ประเด็นเปรียบเทียบ', 'แนวทางที่ 1', 'แนวทางที่ 2']
+                                      ).map((h, i) => (
+                                        <th
+                                          key={i}
+                                          className="px-3 py-2 font-bold border-r border-white/15 last:border-r-0"
+                                        >
+                                          {h}
+                                        </th>
+                                      ))}
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {(
+                                      activeSlide.tableRows && activeSlide.tableRows.length > 0
+                                        ? activeSlide.tableRows
+                                        : activeSlide.bulletPoints.slice(0, 4).map((bp, rIdx) => [
+                                            `ประเด็นที่ ${rIdx + 1}`,
+                                            bp,
+                                            'ประยุกต์ใช้จริง',
+                                          ])
+                                    )
+                                      .slice(0, 5)
+                                      .map((row, rIdx) => (
+                                        <tr
+                                          key={rIdx}
+                                          style={{
+                                            backgroundColor:
+                                              rIdx % 2 === 0 ? '#FFFFFF' : activeTheme.surfaceHex,
+                                          }}
+                                        >
+                                          {row.map((cell, cIdx) => (
+                                            <td
+                                              key={cIdx}
+                                              className={`px-3 py-2 border-t border-slate-200 ${
+                                                cIdx === 0 ? 'font-bold' : ''
+                                              }`}
+                                            >
+                                              {cell}
+                                            </td>
+                                          ))}
+                                        </tr>
+                                      ))}
+                                  </tbody>
+                                </table>
+                              </div>
+
+                              {activeSlide.bulletPoints.length > 0 && (
+                                <div
+                                  className="text-sm font-semibold truncate"
+                                  style={{ color: activeTheme.primaryHex }}
+                                >
+                                  สรุปสำคัญ: {activeSlide.bulletPoints.slice(0, 2).join(' · ')}
+                                </div>
+                              )}
+                            </div>
+
+                            {renderTemplateFooter()}
+                          </div>
+                        )}
+
+                        {/* LAYOUT 5: CARD GRID (Academic 3-Card LO / Tech 6-Card Grid / Corporate 4-Column Slate Band) */}
+                        {activeSlide.layout === 'card-grid' && (
+                          <div className="w-full h-full flex flex-col">
+                            {renderStandardHeader()}
+
+                            <div className="flex-1 min-h-0 px-6 py-4 overflow-hidden flex items-stretch">
+                              {isCorp ? (
+                                <div className="w-full grid grid-cols-2 sm:grid-cols-4 rounded-xl overflow-hidden border border-slate-200">
+                                  {(activeSlide.bulletPoints.length > 0
+                                    ? activeSlide.bulletPoints.slice(0, 4)
+                                    : ['ประเด็นที่ 1', 'ประเด็นที่ 2', 'ประเด็นที่ 3', 'ประเด็นที่ 4']
+                                  ).map((bp, idx) => {
+                                    const card = parsePreviewCard(bp, `หัวข้อที่ ${idx + 1}`);
+                                    return (
+                                      <div
+                                        key={idx}
+                                        className="p-4 flex flex-col justify-start gap-2 text-white"
+                                        style={{
+                                          backgroundColor:
+                                            idx % 2 === 0
+                                              ? activeTheme.primaryHex
+                                              : activeTheme.accentHex,
+                                        }}
+                                      >
+                                        <div className="text-xs font-extrabold tracking-wide opacity-80">
+                                          0{idx + 1}
+                                        </div>
+                                        <div className="text-sm font-bold leading-snug">
+                                          {card.heading}
+                                        </div>
+                                        <div className="text-sm leading-snug text-white/95">
+                                          {card.body}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <div
+                                  className={`w-full grid gap-3 ${
+                                    activeSlide.bulletPoints.length <= 2
+                                      ? 'grid-cols-2'
+                                      : activeSlide.bulletPoints.length <= 3
+                                        ? 'grid-cols-3'
+                                        : 'grid-cols-2 sm:grid-cols-3'
+                                  }`}
+                                >
+                                  {(activeSlide.bulletPoints.length > 0
+                                    ? activeSlide.bulletPoints.slice(0, 6)
+                                    : ['ประเด็นที่ 1', 'ประเด็นที่ 2', 'ประเด็นที่ 3']
+                                  ).map((bp, idx) => {
+                                    const card = parsePreviewCard(
+                                      bp,
+                                      isAcademic ? `LO${idx + 1}` : `หัวข้อที่ ${idx + 1}`
+                                    );
+                                    const barColors = ['#F59E0B', '#06B6D4', '#0284C7'];
+                                    const topColor = isAcademic
+                                      ? barColors[idx % 3]
+                                      : activeTheme.primaryHex;
+                                    return (
+                                      <div
+                                        key={idx}
+                                        className="rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col shadow-xs"
+                                      >
+                                        {isTech ? (
+                                          <div
+                                            className="px-3 py-1.5 text-xs font-bold text-white truncate"
+                                            style={{ backgroundColor: activeTheme.primaryHex }}
+                                          >
+                                            {card.heading}
+                                          </div>
+                                        ) : (
+                                          <div
+                                            className="h-1.5 w-full"
+                                            style={{ backgroundColor: topColor }}
+                                          />
+                                        )}
+                                        <div className="p-3 flex-1 flex flex-col gap-1 overflow-hidden">
+                                          {!isTech && (
+                                            <div
+                                              className="text-xs font-extrabold uppercase"
+                                              style={{ color: topColor }}
+                                            >
+                                              {card.heading}
+                                            </div>
+                                          )}
+                                          <div className="text-sm sm:text-[15px] leading-snug text-slate-800">
+                                            {card.body}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+
+                            {renderTemplateFooter()}
+                          </div>
+                        )}
+
+                        {/* LAYOUT 6: PROCESS STEPS (Tech 2x2 Blue Workshop Cards / Corporate Slate Ribbon / Academic Steps) */}
+                        {activeSlide.layout === 'process-steps' && (
+                          <div className="w-full h-full flex flex-col">
+                            {renderStandardHeader()}
+
+                            <div className="flex-1 min-h-0 px-6 py-4 overflow-hidden flex items-center">
+                              {isTech ? (
+                                <div className="w-full h-full grid grid-cols-2 gap-3">
+                                  {(activeSlide.bulletPoints.length > 0
+                                    ? activeSlide.bulletPoints.slice(0, 4)
+                                    : ['ขั้นตอนที่ 1', 'ขั้นตอนที่ 2', 'ขั้นตอนที่ 3', 'ขั้นตอนที่ 4']
+                                  ).map((bp, idx) => {
+                                    const st = parsePreviewStep(bp, idx);
+                                    return (
+                                      <div
+                                        key={idx}
+                                        className="rounded-xl p-3.5 text-white flex flex-col justify-between gap-2"
+                                        style={{ backgroundColor: activeTheme.primaryHex }}
+                                      >
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="text-xs font-extrabold tracking-wider text-blue-200">
+                                            {st.stepTag}
+                                          </span>
+                                          <span className="px-2 py-0.5 rounded-full bg-white text-[#0B4A8B] text-[10px] font-bold">
+                                            {st.badge}
+                                          </span>
+                                        </div>
+                                        <p className="text-sm sm:text-[15px] leading-snug text-white">
+                                          {st.body}
+                                        </p>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              ) : isCorp ? (
+                                <div className="w-full space-y-4">
+                                  <div
+                                    className="w-full rounded-xl py-3 px-4 flex items-center justify-around"
+                                    style={{ backgroundColor: activeTheme.primaryHex }}
+                                  >
+                                    {(activeSlide.bulletPoints.length > 0
+                                      ? activeSlide.bulletPoints.slice(0, 4)
+                                      : ['1', '2', '3', '4']
+                                    ).map((_, idx) => (
+                                      <div
+                                        key={idx}
+                                        className="w-9 h-9 rounded-full bg-white text-slate-800 font-extrabold text-sm flex items-center justify-center shadow-xs"
+                                      >
+                                        0{idx + 1}
+                                      </div>
+                                    ))}
+                                  </div>
+                                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                                    {(activeSlide.bulletPoints.length > 0
+                                      ? activeSlide.bulletPoints.slice(0, 4)
+                                      : ['ขั้นตอนที่ 1', 'ขั้นตอนที่ 2', 'ขั้นตอนที่ 3', 'ขั้นตอนที่ 4']
+                                    ).map((bp, idx) => {
+                                      const st = parsePreviewStep(bp, idx);
+                                      return (
+                                        <div
+                                          key={idx}
+                                          className="text-center text-sm sm:text-[15px] leading-snug text-slate-700"
+                                        >
+                                          {st.body}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="w-full grid grid-cols-2 sm:grid-cols-4 gap-3 h-full items-stretch">
+                                  {(activeSlide.bulletPoints.length > 0
+                                    ? activeSlide.bulletPoints.slice(0, 4)
+                                    : ['ขั้นตอนที่ 1', 'ขั้นตอนที่ 2', 'ขั้นตอนที่ 3', 'ขั้นตอนที่ 4']
+                                  ).map((bp, idx) => {
+                                    const st = parsePreviewStep(bp, idx);
+                                    return (
+                                      <div
+                                        key={idx}
+                                        className="rounded-xl border border-slate-200 p-3 flex flex-col gap-2"
+                                        style={{ backgroundColor: activeTheme.surfaceHex }}
+                                      >
+                                        <div className="flex items-center justify-between">
+                                          <span
+                                            className="px-2 py-0.5 rounded-full text-[10px] font-bold text-white"
+                                            style={{ backgroundColor: activeTheme.primaryHex }}
+                                          >
+                                            {st.stepTag}
+                                          </span>
+                                          <span className="text-[10px] font-semibold text-slate-500">
+                                            {st.badge}
+                                          </span>
+                                        </div>
+                                        <p className="text-sm sm:text-[15px] leading-snug text-slate-800">
+                                          {st.body}
+                                        </p>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+
+                            {renderTemplateFooter()}
+                          </div>
+                        )}
+
+                        {/* LAYOUT 7: DARK FOCUS (Tech Dark Pain Points with White Rounded Bars / Corporate Dark Spotlight) */}
+                        {activeSlide.layout === 'dark-focus' && (
+                          <div className="w-full h-full flex flex-col justify-between">
+                            <div className="px-6 pt-5 pb-2 shrink-0">
+                              <div className="text-[10px] font-bold uppercase tracking-wider text-sky-300">
+                                {activeSlide.phase || activeSlide.sectionTag} · {activeSlide.durationMinutes} นาที
+                              </div>
+                              <h3 className="text-lg sm:text-2xl font-bold text-white truncate">
+                                {activeSlide.title}
+                              </h3>
+                            </div>
+
+                            <div className="flex-1 min-h-0 px-6 py-2 grid grid-cols-12 gap-4 items-center overflow-hidden">
+                              <div
+                                className={`${
+                                  activeSlide.imageUrl ? 'col-span-8' : 'col-span-12'
+                                } space-y-2`}
+                              >
+                                {activeSlide.bulletPoints.slice(0, 4).map((bp, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="rounded-xl bg-white text-slate-900 px-4 py-2.5 flex items-center gap-3 shadow-xs"
+                                  >
+                                    <span
+                                      className="w-6 h-6 rounded-full text-white text-xs font-extrabold flex items-center justify-center shrink-0"
+                                      style={{ backgroundColor: activeTheme.primaryHex }}
+                                    >
+                                      {idx + 1}
+                                    </span>
+                                    <span className="text-sm sm:text-[15px] leading-snug font-medium">
+                                      {bp}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+
+                              {activeSlide.imageUrl && (
+                                <div className="col-span-4 h-full max-h-[85%] rounded-xl overflow-hidden border-2 border-white/25 bg-white/10">
+                                  <img
+                                    src={activeSlide.imageUrl}
+                                    alt={activeSlide.imageCaption || activeSlide.title}
+                                    className="w-full h-full object-cover"
+                                  />
+                                </div>
+                              )}
+                            </div>
+
+                            {renderTemplateFooter(true)}
+                          </div>
+                        )}
+
+                        {/* LAYOUT 8: TWO-COLUMN (DEFAULT — 40% Text : 60% Image & Whitespace, with Academic TL;DR Box) */}
+                        {(!activeSlide.layout || activeSlide.layout === 'two-column') && (
+                          <div className="w-full h-full flex flex-col">
+                            {renderStandardHeader()}
+
+                            <div className="flex-1 min-h-0 grid grid-cols-12 gap-5 p-5 sm:p-6">
+                              {/* Left 40% Text */}
+                              <div className="col-span-5 flex flex-col justify-between gap-2 overflow-hidden">
+                                <ul className="space-y-2 text-sm sm:text-[15px] list-disc pl-5 leading-snug">
+                                  {activeSlide.bulletPoints
+                                    .slice(0, isAcademic && activeSlide.bulletPoints.length >= 4 ? 4 : 5)
+                                    .map((bp, i) => (
+                                      <li key={i}>{bp}</li>
+                                    ))}
+                                </ul>
+                                {isAcademic && activeSlide.bulletPoints.length >= 4 && (
+                                  <div className="rounded-lg bg-sky-50 border-l-4 border-[#0284C7] px-3 py-1.5 text-xs sm:text-sm text-sky-950 font-medium truncate">
+                                    <strong className="text-[#0284C7]">TL;DR:</strong>{' '}
+                                    {activeSlide.bulletPoints[activeSlide.bulletPoints.length - 1]}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Right 60% Image & Whitespace */}
+                              <div className="col-span-7 min-h-0 flex flex-col">
+                                {activeSlide.imageUrl ? (
+                                  <div
+                                    className="flex-1 min-h-0 rounded-xl p-1.5 border border-slate-200 flex flex-col"
+                                    style={{ backgroundColor: activeTheme.surfaceHex }}
+                                  >
+                                    <img
+                                      src={activeSlide.imageUrl}
+                                      alt={activeSlide.imageCaption || activeSlide.title}
+                                      className="w-full flex-1 object-cover rounded-lg min-h-0"
+                                    />
+                                    <div className="text-[9px] text-slate-600 text-right truncate pt-1 px-1">
+                                      {[activeSlide.imageCaption, activeSlide.imageCredit]
+                                        .filter(Boolean)
+                                        .join(' · ') || 'ภาพประกอบ CC0'}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div
+                                    className="flex-1 rounded-xl border border-slate-200 p-4 flex flex-col items-center justify-center text-center gap-2"
+                                    style={{ backgroundColor: activeTheme.surfaceHex }}
+                                  >
+                                    <ImageIcon
+                                      className="w-6 h-6"
+                                      style={{ color: activeTheme.accentHex }}
+                                    />
+                                    <div className="text-xs font-semibold text-slate-700">
+                                      แนวทางภาพประกอบ 16:9
+                                    </div>
+                                    <div className="text-sm text-slate-600">
+                                      {activeSlide.visualCue}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            {renderTemplateFooter()}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
+                    );
+                  })()}
 
                   {/* CC0 IMAGE ACTION STRIP FOR ACTIVE SLIDE */}
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
@@ -2163,15 +3313,17 @@ export function Stage6SlidesView({
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
                         <label className="text-[11px] font-semibold text-slate-600">
-                          ประเด็นบนสไลด์ (สูงสุด 5 ข้อ · แยกบรรทัดละ 1 ข้อ)
+                          ประเด็นบนสไลด์ (สูงสุด {activeSlide.layout === 'card-grid' ? 6 : 5} ข้อ · แยกบรรทัดละ 1 ข้อ · ขนาดอ่าน {STAGE6_BODY_FONT_SIZE_PT} pt)
                         </label>
                       </div>
                       <textarea
-                        rows={5}
+                        rows={activeSlide.layout === 'card-grid' ? 6 : 5}
                         value={activeSlide.bulletPoints.join('\n')}
                         onChange={(e) =>
                           updateSlideAt(safeActiveIdx, {
-                            bulletPoints: e.target.value.split('\n').slice(0, 5),
+                            bulletPoints: e.target.value
+                              .split('\n')
+                              .slice(0, activeSlide.layout === 'card-grid' ? 6 : 5),
                           })
                         }
                         className="w-full border border-slate-300 rounded-lg p-2.5 text-xs text-slate-800 leading-relaxed"
@@ -2279,9 +3431,15 @@ export function Stage6SlidesView({
                               ? 'ตารางเปรียบเทียบ'
                               : s.layout === 'big-stat'
                                 ? s.bigStatValue || 'Big Stat'
-                                : s.layout === 'title'
-                                  ? 'หน้าปก'
-                                  : 'สไลด์ 16:9'}
+                                : s.layout === 'card-grid'
+                                  ? 'การ์ดสรุป'
+                                  : s.layout === 'process-steps'
+                                    ? 'ขั้นตอนปฏิบัติ'
+                                    : s.layout === 'dark-focus'
+                                      ? 'พื้นเข้มเน้นประเด็น'
+                                      : s.layout === 'title'
+                                        ? 'หน้าปก'
+                                        : 'สไลด์ 16:9'}
                           </div>
                         )}
 

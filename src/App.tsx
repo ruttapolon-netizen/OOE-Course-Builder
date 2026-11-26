@@ -89,8 +89,9 @@ import {
   GoogleDriveUploadError,
   buildDriveFolderUrl,
   deleteGoogleDriveFile,
-  ensureCourseWeekDriveFolder,
+  ensureCourseStageDriveFolder,
   getCachedGoogleAccessToken,
+  getStageDriveSubfolderName,
   normalizeDriveFolderId,
   normalizeDriveFolderInput,
   signInWithGoogleDrive,
@@ -237,6 +238,9 @@ export default function App() {
   );
   const [tqfStageMsg, setTqfStageMsg] = useState('กำลังอ่านไฟล์ มคอ.3 และแยกข้อมูลโครงสร้างรายวิชา...');
   const [tqfError, setTqfError] = useState<string | null>(null);
+  const [tqfEnsuringLo, setTqfEnsuringLo] = useState(false);
+  const [tqfEnsureLoMsg, setTqfEnsureLoMsg] = useState('');
+  const [tqfEnsureLoError, setTqfEnsureLoError] = useState<string | null>(null);
 
   const [sylFile, setSylFile] = useState<File | null>(null);
   const [sylMeta, setSylMeta] = useState<UploadedDocMeta | null>(() =>
@@ -462,12 +466,13 @@ export default function App() {
 
   const pollExtractionJob = async <T,>(
     jobId: string,
-    onStageUpdate: (stage: string) => void
+    onStageUpdate: (stage: string) => void,
+    maxPolls = 180
   ): Promise<{ data: T; extractedAt: string }> => {
     return pollApiJob<T>(jobId, {
       onStageUpdate,
       fallbackError: 'ไม่สามารถตรวจสอบสถานะการประมวลผลได้',
-      maxPolls: 180,
+      maxPolls,
       intervalMs: 1200,
     });
   };
@@ -476,7 +481,8 @@ export default function App() {
     endpoint: string,
     payload: unknown,
     fallbackError: string,
-    onStage: (msg: string) => void
+    onStage: (msg: string) => void,
+    maxPolls = 180
   ): Promise<T> => {
     const start = await fetchApiJson<{ jobId: string; stage?: string }>(
       endpoint,
@@ -493,7 +499,7 @@ export default function App() {
       }
     );
     if (start.stage) onStage(start.stage);
-    const result = await pollExtractionJob<T>(start.jobId, onStage);
+    const result = await pollExtractionJob<T>(start.jobId, onStage, maxPolls);
     return result.data;
   };
 
@@ -507,6 +513,7 @@ export default function App() {
     setTqfStatus('extracting');
     setTqfStageMsg('กำลังอัปโหลดและสกัดข้อมูล มคอ.3 ด้วย Gemini Multimodal...');
     setTqfError(null);
+    setTqfEnsureLoError(null);
 
     try {
       const buildTqfFormData = () => {
@@ -610,12 +617,117 @@ export default function App() {
     void extractTqf(file);
   };
 
+  const handleEnsureTqfWeeklyLo = async () => {
+    if (!project.tqfData) return;
+    setTqfEnsuringLo(true);
+    setTqfEnsureLoError(null);
+    setTqfEnsureLoMsg(
+      tqfFile
+        ? 'กำลังตรวจสอบเอกสาร มคอ.3 ใหม่อีกครั้งเพื่อค้นหา LO ประจำสัปดาห์...'
+        : 'กำลังวิเคราะห์และสร้าง CLO ประจำสัปดาห์ตามหลักการ Bloom\'s Taxonomy...'
+    );
+
+    try {
+      let startPayload: { jobId: string; stage?: string };
+
+      if (tqfFile) {
+        const buildFormData = () => {
+          const fd = new FormData();
+          fd.append('file', tqfFile);
+          fd.append('tqfData', JSON.stringify(project.tqfData));
+          return fd;
+        };
+
+        try {
+          startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+            '/api/tqf/ensure-weekly-lo',
+            () => ({ method: 'POST', body: buildFormData() }),
+            'ไม่สามารถตรวจสอบ LO ประจำสัปดาห์ได้',
+            {
+              warmSession: true,
+              maxRetries: 2,
+              onRetry: (attempt, max) => {
+                setTqfEnsureLoMsg(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+              },
+            }
+          );
+        } catch (uploadErr) {
+          if (uploadErr instanceof ApiHtmlResponseError && tqfFile.size <= 22 * 1024 * 1024) {
+            setTqfEnsureLoMsg('กำลังสลับช่องทางส่งข้อมูลสำรอง (JSON) เพื่อตรวจสอบ มคอ.3 ซ้ำ...');
+            const fileBase64 = await fileToBase64(tqfFile);
+            startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+              '/api/tqf/ensure-weekly-lo',
+              () => ({
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  tqfData: project.tqfData,
+                  fileName: tqfFile.name,
+                  mimeType: tqfFile.type || 'application/pdf',
+                  fileBase64,
+                }),
+              }),
+              'ไม่สามารถตรวจสอบ LO ประจำสัปดาห์ได้',
+              {
+                warmSession: true,
+                maxRetries: 3,
+                onRetry: (attempt, max) => {
+                  setTqfEnsureLoMsg(`กำลังส่งข้อมูลผ่านช่องทางสำรองใหม่อัตโนมัติ (${attempt}/${max})...`);
+                },
+              }
+            );
+          } else {
+            throw uploadErr;
+          }
+        }
+      } else {
+        startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+          '/api/tqf/ensure-weekly-lo',
+          () => ({
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ tqfData: project.tqfData }),
+          }),
+          'ไม่สามารถสร้าง CLO ประจำสัปดาห์ตาม Bloom\'s Taxonomy ได้',
+          {
+            warmSession: true,
+            maxRetries: 2,
+            onRetry: (attempt, max) => {
+              setTqfEnsureLoMsg(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+            },
+          }
+        );
+      }
+
+      if (startPayload.stage) setTqfEnsureLoMsg(startPayload.stage);
+      const result = await pollExtractionJob<TqfExtractedData>(
+        startPayload.jobId,
+        setTqfEnsureLoMsg
+      );
+      const normalized = normalizeTqfData(result.data);
+      setProject((prev) => ({
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        tqfData: normalized,
+      }));
+    } catch (err) {
+      setTqfEnsureLoError(
+        err instanceof Error
+          ? err.message
+          : 'เกิดข้อผิดพลาดระหว่างตรวจสอบ LO และสร้าง CLO ประจำสัปดาห์'
+      );
+    } finally {
+      setTqfEnsuringLo(false);
+    }
+  };
+
   const handleClearTqf = () => {
     if (tqfMeta?.previewUrl) URL.revokeObjectURL(tqfMeta.previewUrl);
     setTqfFile(null);
     setTqfMeta(null);
     setTqfStatus('idle');
     setTqfError(null);
+    setTqfEnsureLoError(null);
     setProject((prev) => ({
       ...prev,
       updatedAt: new Date().toISOString(),
@@ -811,7 +923,10 @@ export default function App() {
 
   const handleGenerateStage6 = async (req?: Stage6GenerateRequest) => {
     const targetWeek = req?.weekNumber || selectedWeek;
-    const requestedSlideCount = req?.designConfig?.targetSlideCount || targetSlideCount;
+    const requestedSlideCount = Math.min(
+      90,
+      Math.max(5, req?.designConfig?.targetSlideCount || targetSlideCount || 26)
+    );
     const hasCustomSource = Boolean(req?.customSourceText?.trim());
     if (!project.tqfData && !hasCustomSource) return;
 
@@ -842,7 +957,8 @@ export default function App() {
           customSourceText: req?.customSourceText,
         },
         'ไม่สามารถสร้างสไลด์เนื้อหาได้',
-        setGenStageMsg
+        setGenStageMsg,
+        requestedSlideCount > 45 ? 360 : 220
       );
       updateWeeklyBundle(targetWeek, (b) => ({
         ...b,
@@ -854,6 +970,39 @@ export default function App() {
     } finally {
       setGeneratingStage(null);
     }
+  };
+
+  const handleGenerateStage6Outline = async (req: {
+    weekNumber: number;
+    targetSlideCount: number;
+    outlineTemplateId: NonNullable<Stage6GenerateRequest['designConfig']['outlineTemplateId']>;
+    customWeekTitle?: string;
+    customSubtopics?: string[];
+    customSourceText?: string;
+    audience?: string;
+    bloomLevels?: string[];
+    onStage?: (msg: string) => void;
+  }) => {
+    return runStudioJob<NonNullable<Stage6GenerateRequest['designConfig']['outlineSections']>>(
+      '/api/studio/stage6-outline',
+      {
+        tqfData: project.tqfData,
+        syllabusData: project.syllabusData,
+        stage3Mapping: project.stage3Mapping,
+        stage4Outline: project.stage4Outline,
+        weekNumber: req.weekNumber,
+        targetSlideCount: Math.min(90, Math.max(5, req.targetSlideCount || 26)),
+        outlineTemplateId: req.outlineTemplateId,
+        customWeekTitle: req.customWeekTitle,
+        customSubtopics: req.customSubtopics,
+        customSourceText: req.customSourceText,
+        audience: req.audience,
+        bloomLevels: req.bloomLevels,
+      },
+      'ไม่สามารถร่างโครงร่างสไลด์ (Outline) ได้',
+      req.onStage || (() => {}),
+      120
+    );
   };
 
   const handleGenerateStage7 = async () => {
@@ -1222,14 +1371,12 @@ export default function App() {
       }
 
       const courseFolderName = courseCode ? `${courseCode}` : 'รายวิชาทั่วไป';
-      // Stages 3, 4, and 5 save together inside the same course folder (`Root Folder / รหัสวิชา`)
-      const weekFolderName = stage >= 6 ? `สัปดาห์ที่ ${selectedWeek}` : null;
 
-      const { folderId, folderPath } = await ensureCourseWeekDriveFolder({
+      const { folderId, folderPath } = await ensureCourseStageDriveFolder({
         accessToken: token,
         rootFolderId: project.driveSettings.rootFolderId || DEFAULT_DRIVE_FOLDER_ID,
         courseFolderName,
-        weekFolderName,
+        stageNumber: stage,
       });
 
       let uploaded;
@@ -1331,15 +1478,15 @@ export default function App() {
       );
     }
 
-    req.onProgress?.(82, 'กำลังเตรียมโฟลเดอร์รายวิชาและสัปดาห์บน Google Drive...');
+    const stage6FolderName = getStageDriveSubfolderName(6) || '04-สไลด์ประกอบการสอน';
+    req.onProgress?.(82, `กำลังเตรียมโฟลเดอร์รายวิชาและโฟลเดอร์ ${stage6FolderName} บน Google Drive...`);
     const courseFolderName = courseCode ? `${courseCode}` : 'รายวิชาทั่วไป';
-    const weekFolderName = `สัปดาห์ที่ ${selectedWeek}`;
 
-    const { folderId, folderPath } = await ensureCourseWeekDriveFolder({
+    const { folderId, folderPath } = await ensureCourseStageDriveFolder({
       accessToken: token,
       rootFolderId: project.driveSettings.rootFolderId || DEFAULT_DRIVE_FOLDER_ID,
       courseFolderName,
-      weekFolderName,
+      stageNumber: 6,
     });
 
     const rawBase =
@@ -1576,68 +1723,99 @@ export default function App() {
   const activeStageMeta = STUDIO_STAGES.find((s) => s.stage === activeStage)!;
   const nextStageMeta = STUDIO_STAGES.find((s) => s.stage === activeStage + 1);
   const activeStageStatus = getStageStatus(activeStage);
-  const activeStageTargetFolder =
-    activeStage >= 6 ? `${courseCode} / สัปดาห์ที่ ${selectedWeek}` : `${courseCode}`;
+  const activeStageSubfolder = getStageDriveSubfolderName(activeStage);
+  const activeStageTargetFolder = activeStageSubfolder
+    ? `${courseCode || 'รายวิชาทั่วไป'} / ${activeStageSubfolder}`
+    : `${courseCode || 'รายวิชาทั่วไป'}`;
   const activeDriveRootFolderUrl = buildDriveFolderUrl(
     project.driveSettings.rootFolderId || DEFAULT_DRIVE_FOLDER_ID
   );
 
-  // Stage 2 inline schedule editing helpers
-  const updateSyllabusWeekRow = (
-    idx: number,
-    field: 'week' | 'topics' | 'activitiesOrAssignments',
-    value: string
-  ) => {
-    if (!project.syllabusData) return;
-    const nextRows = [...project.syllabusData.weeklySchedule];
-    nextRows[idx] = { ...nextRows[idx], [field]: value };
-    setProject((prev) => ({
-      ...prev,
-      updatedAt: new Date().toISOString(),
-      syllabusData: prev.syllabusData
-        ? { ...prev.syllabusData, weeklySchedule: nextRows }
-        : null,
-    }));
-  };
+  // Stage 2: Create blank or TQF-seeded Course Schedule manually without uploading a file
+  const handleCreateManualSyllabus = () => {
+    const tqf = project.tqfData;
+    const seededWeeks =
+      tqf && tqf.teachingAndAssessmentPlan.weeklyPlan.length > 0
+        ? tqf.teachingAndAssessmentPlan.weeklyPlan.map((w, idx) => ({
+            week: w.week || `สัปดาห์ที่ ${idx + 1}`,
+            dateRange: '',
+            topics: w.topic || '',
+            subtopics: [],
+            learningOutcomes: [...(w.learningOutcomes || [])],
+            activitiesOrAssignments: w.activitiesAndMedia || '',
+            readings: '',
+            instructor: w.instructor || tqf.generalInfo.lecturers[0] || '',
+          }))
+        : [
+            {
+              week: 'สัปดาห์ที่ 1',
+              dateRange: '',
+              topics: '',
+              subtopics: [],
+              learningOutcomes: [],
+              activitiesOrAssignments: '',
+              readings: '',
+              instructor: '',
+            },
+          ];
 
-  const addSyllabusWeekRow = () => {
-    if (!project.syllabusData) return;
-    const nextNum = project.syllabusData.weeklySchedule.length + 1;
-    setProject((prev) => ({
-      ...prev,
-      updatedAt: new Date().toISOString(),
-      syllabusData: prev.syllabusData
-        ? {
-            ...prev.syllabusData,
-            weeklySchedule: [
-              ...prev.syllabusData.weeklySchedule,
-              {
-                week: `สัปดาห์ที่ ${nextNum}`,
-                dateRange: '',
-                topics: '',
-                subtopics: [],
-                learningOutcomes: [],
-                activitiesOrAssignments: '',
-                readings: '',
-                instructor: '',
-              },
-            ],
-          }
-        : null,
-    }));
-  };
+    const manualData: SyllabusExtractedData = {
+      documentTitle: 'Course Schedule (สร้างและแก้ไขด้วยตนเอง)',
+      courseInfo: {
+        courseCode: tqf?.generalInfo.courseCode || '',
+        courseTitleTh: tqf?.generalInfo.courseTitleTh || '',
+        courseTitleEn: tqf?.generalInfo.courseTitleEn || '',
+        credits: tqf?.generalInfo.credits || '',
+        semester: '',
+        academicYear: '',
+        facultyOrDepartment: tqf?.campusOrFaculty || '',
+        scheduleTime: '',
+        classroomOrPlatform: tqf?.generalInfo.location || '',
+        prerequisites: tqf?.generalInfo.prerequisites || '',
+      },
+      instructors: (tqf?.generalInfo.lecturers || []).map((name) => ({
+        name,
+        role: 'อาจารย์ผู้สอน',
+        email: '',
+        phoneOrContact: '',
+        officeLocation: '',
+        officeHours: '',
+      })),
+      courseDescription: tqf?.aimsAndObjectives.courseDescriptionTh || '',
+      courseObjectives: [...(tqf?.aimsAndObjectives.courseAims || [])],
+      learningOutcomes: [],
+      weeklySchedule: seededWeeks,
+      gradingAndEvaluation: {
+        components: [],
+        gradeScale: [],
+        evaluationNotes: tqf?.teachingAndAssessmentPlan.gradingCriteria || '',
+      },
+      relationshipMappings: [],
+      coursePolicies: {
+        attendancePolicy: '',
+        lateSubmissionPolicy: '',
+        academicIntegrityPolicy: '',
+        aiAndDevicePolicy: '',
+        makeupExamPolicy: '',
+        otherPolicies: [],
+      },
+      materialsAndResources: {
+        requiredTextbooks: [...(tqf?.learningResources.requiredTextbooks || [])],
+        recommendedReadings: [...(tqf?.learningResources.recommendedResources || [])],
+        onlinePlatformsAndTools: [],
+      },
+      additionalSections: [],
+      extractionSummary: 'สร้างตาราง Course Schedule ด้วยตนเอง สามารถเพิ่ม ลบ และแก้ไขข้อมูลได้ทุกส่วน',
+    };
 
-  const removeSyllabusWeekRow = (idx: number) => {
-    if (!project.syllabusData) return;
+    setSylStatus('completed');
+    setSylError(null);
     setProject((prev) => ({
       ...prev,
       updatedAt: new Date().toISOString(),
-      syllabusData: prev.syllabusData
-        ? {
-            ...prev.syllabusData,
-            weeklySchedule: prev.syllabusData.weeklySchedule.filter((_, i) => i !== idx),
-          }
-        : null,
+      syllabusFileName: prev.syllabusFileName || 'Course_Schedule_Manual',
+      syllabusData: manualData,
+      globalStatuses: { ...prev.globalStatuses, 2: 'in_review' },
     }));
   };
 
@@ -2053,6 +2231,10 @@ export default function App() {
                     data={project.tqfData}
                     fileName={project.tqfFileName || 'เอกสาร มคอ.3'}
                     isStepConfirmed={isStagePassed(getStageStatus(1))}
+                    onEnsureWeeklyLo={handleEnsureTqfWeeklyLo}
+                    isEnsuringWeeklyLo={tqfEnsuringLo}
+                    ensureWeeklyLoMessage={tqfEnsureLoMsg}
+                    ensureWeeklyLoError={tqfEnsureLoError}
                     onUpdateData={(updated) =>
                       setProject((prev) => ({
                         ...prev,
@@ -2171,88 +2353,43 @@ export default function App() {
                 <ComparisonView tqf={project.tqfData} syllabus={project.syllabusData} />
               )}
 
-              {/* Manual Editor for Stage 2 Weekly Schedule when toggled via Gate */}
-              {manualEditStage === 2 && project.syllabusData && (
-                <div className="bg-white border border-teal-300 rounded-xl p-5 space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-sm font-semibold text-teal-900">
-                      โหมดแก้ไขตาราง Course Schedule ด้วยตนเอง
-                    </div>
-                    <button
-                      type="button"
-                      onClick={addSyllabusWeekRow}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-blue-800 bg-blue-50 hover:bg-blue-100 rounded-lg cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>เพิ่มสัปดาห์</span>
-                    </button>
+              {!project.syllabusData && sylStatus !== 'extracting' && (
+                <div className="bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="text-xs text-slate-600 leading-relaxed">
+                    หรือหากยังไม่มีไฟล์ Course Schedule สามารถสร้างตารางเพื่อเพิ่ม ลบ และแก้ไขแผนการเรียนรายสัปดาห์ด้วยตนเองได้ทันที
                   </div>
-
-                  <div className="overflow-x-auto border border-slate-200 rounded-lg">
-                    <table className="w-full text-left border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-slate-50 border-b border-slate-200 font-semibold text-slate-700">
-                          <th className="py-2.5 px-3 w-32">สัปดาห์</th>
-                          <th className="py-2.5 px-3">หัวข้อการเรียนรู้</th>
-                          <th className="py-2.5 px-3">กิจกรรมการสอน / การประเมิน</th>
-                          <th className="py-2.5 px-2 w-10" />
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200">
-                        {project.syllabusData.weeklySchedule.map((row, idx) => (
-                          <tr key={idx} className="align-top">
-                            <td className="py-2 px-3">
-                              <input
-                                value={row.week}
-                                onChange={(e) =>
-                                  updateSyllabusWeekRow(idx, 'week', e.target.value)
-                                }
-                                className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
-                              />
-                            </td>
-                            <td className="py-2 px-3">
-                              <textarea
-                                rows={2}
-                                value={row.topics}
-                                onChange={(e) =>
-                                  updateSyllabusWeekRow(idx, 'topics', e.target.value)
-                                }
-                                className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
-                              />
-                            </td>
-                            <td className="py-2 px-3">
-                              <textarea
-                                rows={2}
-                                value={row.activitiesOrAssignments}
-                                onChange={(e) =>
-                                  updateSyllabusWeekRow(idx, 'activitiesOrAssignments', e.target.value)
-                                }
-                                className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
-                              />
-                            </td>
-                            <td className="py-2 px-2 text-right">
-                              <button
-                                type="button"
-                                onClick={() => removeSyllabusWeekRow(idx)}
-                                className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCreateManualSyllabus}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>สร้างตาราง Course Schedule ด้วยตนเอง</span>
+                  </button>
                 </div>
               )}
 
               {project.syllabusData && (
-                <div id="stage2-syllabus-viewer">
+                <div
+                  id="stage2-syllabus-viewer"
+                  className={
+                    manualEditStage === 2
+                      ? 'rounded-xl ring-2 ring-teal-400/70 transition-shadow'
+                      : undefined
+                  }
+                >
                   <SyllabusViewer
                     data={project.syllabusData}
                     fileName={project.syllabusFileName || 'Course Schedule'}
                     tqfWeeklyPlan={project.tqfData?.teachingAndAssessmentPlan.weeklyPlan}
+                    tqfClos={project.tqfData?.aimsAndObjectives.clos}
+                    onUpdateData={(updated) =>
+                      setProject((prev) => ({
+                        ...prev,
+                        updatedAt: new Date().toISOString(),
+                        syllabusData: updated,
+                      }))
+                    }
                   />
                 </div>
               )}
@@ -2273,6 +2410,10 @@ export default function App() {
                   ...prev,
                   updatedAt: new Date().toISOString(),
                   stage3Mapping: updated,
+                  globalStatuses:
+                    prev.globalStatuses[3] === 'pending'
+                      ? { ...prev.globalStatuses, 3: 'in_review' }
+                      : prev.globalStatuses,
                 }))
               }
             />
@@ -2292,6 +2433,10 @@ export default function App() {
                   ...prev,
                   updatedAt: new Date().toISOString(),
                   stage4Outline: updated,
+                  globalStatuses:
+                    prev.globalStatuses[4] === 'pending'
+                      ? { ...prev.globalStatuses, 4: 'in_review' }
+                      : prev.globalStatuses,
                 }))
               }
             />
@@ -2311,6 +2456,16 @@ export default function App() {
                 sharedDriveRootFolderInput={project.driveSettings.rootFolderInput}
                 sharedDriveRootFolderId={project.driveSettings.rootFolderId}
                 sharedCourseFolderName={courseCode ? `${courseCode}` : 'รายวิชาทั่วไป'}
+                stage5DriveRecords={project.driveRecords.filter(
+                  (r) => r.stageNumber === 5 && r.fileFormat === 'gdoc'
+                )}
+                onDriveDocDeleted={(fileId) => {
+                  setProject((prev) => ({
+                    ...prev,
+                    updatedAt: new Date().toISOString(),
+                    driveRecords: prev.driveRecords.filter((r) => r.fileId !== fileId),
+                  }));
+                }}
                 onDriveDocUploaded={(uploaded) => {
                   const newRecord: DriveSavedRecord = {
                     id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -2490,6 +2645,7 @@ export default function App() {
               error={genError}
               isManualEditing={manualEditStage === 6}
               onGenerate={(req) => void handleGenerateStage6(req)}
+              onGenerateOutline={handleGenerateStage6Outline}
               onChange={(updated) =>
                 updateWeeklyBundle(selectedWeek, (b) => ({ ...b, stage6Slides: updated }))
               }
@@ -2505,7 +2661,7 @@ export default function App() {
               driveAccount={driveAccount}
               driveHasToken={driveHasToken}
               driveAuthLoading={driveAuthLoading}
-              driveTargetFolderPath={`${courseCode || 'รายวิชาทั่วไป'} / สัปดาห์ที่ ${selectedWeek}`}
+              driveTargetFolderPath={`${courseCode || 'รายวิชาทั่วไป'} / ${getStageDriveSubfolderName(6)}`}
               stage6DriveRecords={project.driveRecords.filter(
                 (r) => r.stageNumber === 6 && r.weekNumber === selectedWeek
               )}
@@ -2562,7 +2718,14 @@ export default function App() {
               isManualEditing={manualEditStage === 9}
               onGenerate={() => void handleGenerateStage9()}
               onChange={(updated) =>
-                updateWeeklyBundle(selectedWeek, (b) => ({ ...b, stage9Activity: updated }))
+                updateWeeklyBundle(selectedWeek, (b) => ({
+                  ...b,
+                  stage9Activity: updated,
+                  statuses: {
+                    ...b.statuses,
+                    9: b.statuses[9] === 'pending' ? 'in_review' : b.statuses[9],
+                  },
+                }))
               }
             />
           )}
@@ -2580,7 +2743,14 @@ export default function App() {
               isManualEditing={manualEditStage === 10}
               onGenerate={() => void handleGenerateStage10()}
               onChange={(updated) =>
-                updateWeeklyBundle(selectedWeek, (b) => ({ ...b, stage10Video: updated }))
+                updateWeeklyBundle(selectedWeek, (b) => ({
+                  ...b,
+                  stage10Video: updated,
+                  statuses: {
+                    ...b.statuses,
+                    10: b.statuses[10] === 'pending' ? 'in_review' : b.statuses[10],
+                  },
+                }))
               }
               summaryDeliverables={summaryDeliverables}
               onJumpToStage={handleGoToStage}
@@ -2607,9 +2777,19 @@ export default function App() {
             manualEditHint={
               activeStage === 1
                 ? 'คุณสามารถกดปุ่ม "แก้ไข" บนแต่ละหมวดและแต่ละสัปดาห์ในตาราง มคอ.3 ด้านบนได้โดยตรง เมื่อเสร็จแล้วกด "ผ่าน (Approve)"'
-                : activeStage === 5
-                  ? 'คุณสามารถแก้ไขเนื้อหาแต่ละบทในเครื่องมือสร้างเอกสารประกอบการสอนด้านบนได้โดยตรง เมื่อตรวจทานครบแล้วกด "ผ่าน (Approve)"'
-                  : 'เปิดโหมดแก้ไขด้วยตนเองแล้ว สามารถพิมพ์แก้ไข เพิ่ม หรือลบรายการในตาราง/กล่องข้อความด้านบนได้ทันที'
+                : activeStage === 2
+                  ? 'คุณสามารถกดปุ่ม "เพิ่ม", "แก้ไข" และ "ลบ" ในทุกส่วนของตาราง Course Schedule ด้านบนได้โดยตรง (แผนการเรียนรายสัปดาห์ ความสัมพันธ์ สัดส่วนคะแนน นโยบาย และแหล่งเรียนรู้) เมื่อเสร็จแล้วกด "ผ่าน (Approve)"'
+                  : activeStage === 3
+                    ? 'เปิดโหมดแก้ไขพร้อมกันทุกช่องแล้ว (และสามารถกดปุ่ม เพิ่ม / แก้ไข / ลบ บนทุกตาราง KSEC, Mapping, CLO, LO, SLO และ Gap Analysis ได้ตลอดเวลา)'
+                    : activeStage === 4
+                      ? 'เปิดโหมดแก้ไขพร้อมกันทุกช่องแล้ว (และสามารถกดปุ่ม เพิ่ม / แก้ไข / ลบ ภาพรวม กลยุทธ์ Gen X/Y/Z โมดูลรายสัปดาห์ และบรรณานุกรมได้ตลอดเวลา)'
+                      : activeStage === 5
+                        ? 'คุณสามารถแก้ไขเนื้อหาแต่ละบทในเครื่องมือสร้างเอกสารประกอบการสอนด้านบนได้โดยตรง เมื่อตรวจทานครบแล้วกด "ผ่าน (Approve)"'
+                        : activeStage === 9
+                          ? 'เปิดโหมดแก้ไขพร้อมกันทุกช่องแล้ว (และสามารถกดปุ่ม เพิ่ม / แก้ไข / ลบ ข้อมูลกิจกรรม ขั้นตอน ใบงาน และเกณฑ์รูบริกได้ตลอดเวลา)'
+                          : activeStage === 10
+                            ? 'เปิดโหมดแก้ไขพร้อมกันทุกช่องแล้ว (และสามารถกดปุ่ม เพิ่ม / แก้ไข / ลบ คลิป บทพูด ซีน Storyboard และหมายเหตุหลังการถ่ายทำได้ตลอดเวลา)'
+                            : 'เปิดโหมดแก้ไขด้วยตนเองแล้ว สามารถพิมพ์แก้ไข เพิ่ม หรือลบรายการในตาราง/กล่องข้อความด้านบนได้ทันที'
             }
             onApprove={() => {
               setManualEditStage(null);
@@ -2643,7 +2823,7 @@ export default function App() {
                 : undefined
             }
             onExportMarkdown={
-              stageExportPayload
+              stageExportPayload && activeStage !== 5 && activeStage !== 9 && activeStage !== 10
                 ? () =>
                     downloadStageMarkdown(
                       stageExportPayload.markdown,
@@ -2651,6 +2831,7 @@ export default function App() {
                     )
                 : undefined
             }
+            hidePrintPdf={activeStage === 5 || activeStage === 9 || activeStage === 10}
             nextStageLabel={nextStageMeta ? `ขั้นตอนที่ ${nextStageMeta.stage}: ${nextStageMeta.shortTitle}` : undefined}
             onGoToNextStage={
               nextStageMeta ? () => handleGoToStage(nextStageMeta.stage) : undefined

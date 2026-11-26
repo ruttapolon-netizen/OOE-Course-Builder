@@ -29,11 +29,12 @@ export interface DriveSettings {
 }
 
 /* ============================================================
-   STAGE 3: CLO / LO / SLO & 15-WEEK MAPPING
+   STAGE 3: CLO / LO / SLO & KSEC 15-WEEK MAPPING
    ============================================================ */
 export interface Stage3CloEntry {
   id: string;
   code: string;
+  ksecDomain?: string;
   description: string;
   ploMapping: string;
   weightPercentage: string;
@@ -44,6 +45,7 @@ export interface Stage3LoEntry {
   id: string;
   code: string;
   domain: string;
+  ksecCategory?: string;
   description: string;
   relatedCloCodes: string;
 }
@@ -52,10 +54,28 @@ export interface Stage3SloEntry {
   id: string;
   code: string;
   weekNumber: number;
+  ksecCategory?: string;
   bloomLevel: string;
   description: string;
   measurableVerb: string;
   relatedLoCodes: string;
+  isAiDraft?: boolean;
+}
+
+export interface Stage3KsecAnalysisRow {
+  id: string;
+  ksecCategory: string;
+  cloItems: string[];
+  loItems: string[];
+  sloItems: string[];
+  relatedWeeks: string;
+}
+
+export interface Stage3KsecGapAnalysis {
+  ethicsCoverageStatus: string;
+  characterCoverageStatus: string;
+  missingDataNotice: string;
+  recommendations: string[];
 }
 
 export interface Stage3MappingRow {
@@ -63,6 +83,7 @@ export interface Stage3MappingRow {
   weekNumber: number;
   weekLabel: string;
   topic: string;
+  ksecDomains?: string[];
   cloItems: string[];
   loItems: string[];
   sloItems: string[];
@@ -72,10 +93,12 @@ export interface Stage3MappingRow {
 
 export interface Stage3MappingData {
   courseSummary: string;
+  ksecAnalysis?: Stage3KsecAnalysisRow[];
   clos: Stage3CloEntry[];
   los: Stage3LoEntry[];
   slos: Stage3SloEntry[];
   mappings: Stage3MappingRow[];
+  ksecGapAnalysis?: Stage3KsecGapAnalysis;
   summaryNote: string;
   generatedAt: string;
 }
@@ -116,7 +139,10 @@ export type SlideLayoutType =
   | 'two-column'
   | 'big-stat'
   | 'comparison-table'
-  | 'split-screen';
+  | 'split-screen'
+  | 'card-grid'
+  | 'process-steps'
+  | 'dark-focus';
 
 export type SlidePhaseType =
   | 'Intro & Hook'
@@ -126,11 +152,50 @@ export type SlidePhaseType =
 
 export type SlideThemePresetId =
   | 'modern-academic'
+  | 'academic-amber'
+  | 'tech-navy'
+  | 'corporate-gray'
   | 'genz-vibrant'
   | 'minimal-clean'
   | 'custom';
 
+export type SlideOutlineTemplateId =
+  | 'academic-obe'
+  | 'tech-seminar'
+  | 'corporate-gray'
+  | 'standard-4phase';
+
 export type SlideFontFamily = 'Kanit' | 'Prompt' | 'TH Sarabun New';
+
+export interface SlideOutlineSection {
+  id: string;
+  title: string;
+  phase: SlidePhaseType;
+  slideCount: number;
+  recommendedLayout: SlideLayoutType;
+  description: string;
+}
+
+export interface SlideOutlineTemplateDefinition {
+  id: SlideOutlineTemplateId;
+  name: string;
+  shortName: string;
+  sourceLabel: string;
+  description: string;
+  defaultThemePreset: Exclude<SlideThemePresetId, 'custom'>;
+  accentSwatches: [string, string, string];
+  defaultSections: Array<{
+    title: string;
+    phase: SlidePhaseType;
+    weight: number;
+    recommendedLayout: SlideLayoutType;
+    description: string;
+  }>;
+}
+
+export const STAGE6_MAX_SLIDES = 90;
+export const STAGE6_MIN_SLIDES = 5;
+export const STAGE6_BODY_FONT_SIZE_PT = 16;
 
 export interface SlideThemeConfig {
   presetId: SlideThemePresetId;
@@ -148,6 +213,9 @@ export interface SlideDesignConfig {
   bloomLevels?: string[];
   durationMinutes: number;
   targetSlideCount: number;
+  outlineTemplateId?: SlideOutlineTemplateId;
+  outlineSections?: SlideOutlineSection[];
+  bodyFontSizePt?: number;
   theme: SlideThemeConfig;
 }
 
@@ -189,6 +257,33 @@ export const SLIDE_THEME_PRESETS: Record<
     surfaceHex: '#EFF6FF',
     textHex: '#0F172A',
   },
+  'academic-amber': {
+    name: 'Academic 3-Bar',
+    subtitle: 'ขาว · ฟ้าสด · เหลืองอำพัน',
+    primaryHex: '#0284C7',
+    accentHex: '#F59E0B',
+    bgHex: '#FFFFFF',
+    surfaceHex: '#F0F9FF',
+    textHex: '#0F172A',
+  },
+  'tech-navy': {
+    name: 'Tech Seminar',
+    subtitle: 'ฟ้าน้ำแข็ง · น้ำเงินเข้ม · กรมท่า',
+    primaryHex: '#0B4A8B',
+    accentHex: '#1D63B8',
+    bgHex: '#F4F8FF',
+    surfaceHex: '#E8F1FD',
+    textHex: '#0A2540',
+  },
+  'corporate-gray': {
+    name: 'Corporate Gray',
+    subtitle: 'ขาว · เทาสเลท · เทาเข้มสุขุม',
+    primaryHex: '#5F6B7A',
+    accentHex: '#7C8794',
+    bgHex: '#FFFFFF',
+    surfaceHex: '#F1F3F5',
+    textHex: '#334155',
+  },
   'genz-vibrant': {
     name: 'Gen Z Vibrant',
     subtitle: 'ขาว · ชมพู · ส้ม · พาสเทล',
@@ -208,6 +303,310 @@ export const SLIDE_THEME_PRESETS: Record<
     textHex: '#0F172A',
   },
 };
+
+export const SLIDE_OUTLINE_TEMPLATES: Record<
+  SlideOutlineTemplateId,
+  SlideOutlineTemplateDefinition
+> = {
+  'academic-obe': {
+    id: 'academic-obe',
+    name: 'วิชาการ 3 แถบสี (Academic OBE)',
+    shortName: 'วิชาการ 3 แถบสี',
+    sourceLabel: 'ต้นแบบจากสไลด์วิชาการ (แถบสีเหลือง-ฟ้า-น้ำเงิน + การ์ด LO + TL;DR)',
+    description:
+      'พื้นหลังขาวสะอาด ปกภาพกรอบสองสี การ์ด Learning Outcomes 3 ใบ กล่องสรุปสาระสำคัญ TL;DR การ์ดเปรียบเทียบคู่ และตัวเลขสถิติพร้อมแถบความคืบหน้า 3 สีด้านล่าง',
+    defaultThemePreset: 'academic-amber',
+    accentSwatches: ['#F59E0B', '#06B6D4', '#0284C7'],
+    defaultSections: [
+      {
+        title: 'ปกบทเรียน (Title Cover)',
+        phase: 'Intro & Hook',
+        weight: 1,
+        recommendedLayout: 'title',
+        description: 'ชื่อรายวิชา หัวข้อหลักประจำสัปดาห์ กลุ่มผู้เรียน และผู้สอน พร้อมภาพประกอบกรอบสองสี',
+      },
+      {
+        title: 'สิ่งที่จะได้รับเมื่อเรียนจบ (Learning Outcomes)',
+        phase: 'Intro & Hook',
+        weight: 2,
+        recommendedLayout: 'card-grid',
+        description: 'การ์ด 3 ใบแสดงผลลัพธ์การเรียนรู้ประจำสัปดาห์ (LO1, LO2, LO3) และภาพรวมการเชื่อมโยง',
+      },
+      {
+        title: 'นิยามและหลักการสำคัญ (Core Definitions + TL;DR)',
+        phase: 'Core Content',
+        weight: 6,
+        recommendedLayout: 'two-column',
+        description: 'อธิบายความหมาย ทฤษฎี และประเด็นหลัก พร้อมกล่องสรุปสาระสำคัญ (TL;DR) และภาพประกอบ',
+      },
+      {
+        title: 'เปรียบเทียบแนวคิด องค์ประกอบ และสมการความสัมพันธ์',
+        phase: 'Core Content',
+        weight: 6,
+        recommendedLayout: 'card-grid',
+        description: 'การ์ดคู่หรือการ์ดหมวดหมู่เปรียบเทียบวัตถุประสงค์ ประเภท และความสัมพันธ์ของแนวคิดหลัก',
+      },
+      {
+        title: 'สถิติและโครงสร้างในบริบทจริง (Big Stat & Context)',
+        phase: 'Core Content',
+        weight: 5,
+        recommendedLayout: 'big-stat',
+        description: 'นำเสนอตัวเลขสำคัญ โครงสร้างจริงในประเทศไทย และบทบาทการประยุกต์ใช้',
+      },
+      {
+        title: 'กรณีศึกษาและกระบวนการประยุกต์ใช้',
+        phase: 'Case Study & Workshop',
+        weight: 4,
+        recommendedLayout: 'process-steps',
+        description: 'ตัวอย่างสถานการณ์จริง ขั้นตอนการวิเคราะห์ และโจทย์ฝึกปฏิบัติตามระดับ Bloom',
+      },
+      {
+        title: 'บทส่งท้ายและข้อคิดสำคัญ (Thank You & Key Quote)',
+        phase: 'Wrap-up & Q&A',
+        weight: 2,
+        recommendedLayout: 'title',
+        description: 'สรุปสาระสำคัญ คำคมสร้างแรงบันดาลใจ ช่องทางสอบถาม และปิดบทเรียน',
+      },
+    ],
+  },
+  'tech-seminar': {
+    id: 'tech-seminar',
+    name: 'สัมมนา & เวิร์กชอปดิจิทัล (Tech Seminar)',
+    shortName: 'สัมมนา & เวิร์กชอป',
+    sourceLabel: 'ต้นแบบจากสไลด์สัมมนา AI (การ์ด 6 ช่อง + ปัญหาพื้นเข้ม + Workshop 4 ขั้น)',
+    description:
+      'โทนฟ้าน้ำแข็งตัดน้ำเงินเข้ม มีหน้ากำหนดการ แนะนำผู้สอน 3 บล็อกสถิติใหญ่ หน้า Pain Points พื้นเข้ม การ์ดเนื้อหา 6 ช่อง กรณีศึกษา+บทเรียนที่ถอดได้ และ Workshop STEP 1–4 พร้อมป้ายเวลา',
+    defaultThemePreset: 'tech-navy',
+    accentSwatches: ['#0A2540', '#0B4A8B', '#60A5FA'],
+    defaultSections: [
+      {
+        title: 'ปกหัวข้อการบรรยาย (Seminar Cover)',
+        phase: 'Intro & Hook',
+        weight: 1,
+        recommendedLayout: 'title',
+        description: 'หัวข้อใหญ่โทนดิจิทัล คำโปรยกลุ่มผู้เรียน และภาพประกอบแนวคิดหลัก',
+      },
+      {
+        title: 'กำหนดการและแนะนำผู้สอน / ภาพรวมคาบเรียน',
+        phase: 'Intro & Hook',
+        weight: 2,
+        recommendedLayout: 'split-screen',
+        description: 'ตารางเวลาเรียนแต่ละช่วง แนะนำบริบทผู้สอน และความพร้อมก่อนเข้าสู่เนื้อหา',
+      },
+      {
+        title: 'ทำไมเรื่องนี้จึงสำคัญตอนนี้? & สถิติเชิงลึก (Insights)',
+        phase: 'Intro & Hook',
+        weight: 3,
+        recommendedLayout: 'big-stat',
+        description: 'บล็อกสถิติสำคัญ 3 ตัวเลข แนวโน้ม และความเป็นไปได้ที่เกิดขึ้นจริงในอุตสาหกรรม',
+      },
+      {
+        title: 'ปัญหาและความท้าทายที่พบในโลกจริง (Pain Points)',
+        phase: 'Core Content',
+        weight: 2,
+        recommendedLayout: 'dark-focus',
+        description: 'พื้นเข้มเน้น 3–4 ปัญหาหลักที่องค์กรหรือผู้เรียนต้องเผชิญเพื่อสร้างแรงจูงใจ',
+      },
+      {
+        title: 'เนื้อหาหลักแบบโครงสร้างการ์ด (Core Modules Grid)',
+        phase: 'Core Content',
+        weight: 8,
+        recommendedLayout: 'card-grid',
+        description: 'แตกองค์ความรู้หลักเป็นชุดการ์ดหัวแถบสีน้ำเงินเข้ม อ่านง่าย เป็นระบบ ครบทุกหัวข้อย่อย',
+      },
+      {
+        title: 'กรณีศึกษาจริงและบทเรียนที่ถอดได้ (Case Study & Lessons)',
+        phase: 'Case Study & Workshop',
+        weight: 4,
+        recommendedLayout: 'split-screen',
+        description: 'ฝั่งซ้ายพื้นเข้มสรุปเคสตัวอย่างจริง ฝั่งขวาถอดบทเรียนเป็นข้อ 1–5 พร้อมตัวชี้วัด',
+      },
+      {
+        title: 'กิจกรรม Workshop 4 ขั้นตอน (STEP 1–4)',
+        phase: 'Case Study & Workshop',
+        weight: 4,
+        recommendedLayout: 'process-steps',
+        description: 'แบ่งกิจกรรมเป็น 4 ขั้นตอนชัดเจนพร้อมเวลาดำเนินการแต่ละขั้นและการนำเสนอแลกเปลี่ยน',
+      },
+      {
+        title: 'ช่วงถาม-ตอบ (Q&A) และขอขอบคุณปิดการนำเสนอ',
+        phase: 'Wrap-up & Q&A',
+        weight: 2,
+        recommendedLayout: 'title',
+        description: 'เปิดช่วงถาม-ตอบ ระบุช่องทางติดต่อ และสไลด์ปิดการนำเสนออย่างเป็นทางการ',
+      },
+    ],
+  },
+  'corporate-gray': {
+    id: 'corporate-gray',
+    name: 'มินิมอลเทาสุขุม (Corporate Gray)',
+    shortName: 'มินิมอลเทาสุขุม',
+    sourceLabel: 'ต้นแบบจากสไลด์ Gray Theme (แถบเทา 4 คอลัมน์ + การ์ดซ้อนภาพ + Process Ribbon)',
+    description:
+      'พื้นขาวมินิมอลตัดแถบสีเทาสเลท ปกภาพเต็มเฟรมพร้อมแถบโปร่งแสง แถบ 4 เสาหลักสลับเฉดเทา การ์ดเข้มซ้อนทับภาพถ่าย รายการมีเส้นประคั่น และแถบกระบวนการ 4 ขั้นตอน',
+    defaultThemePreset: 'corporate-gray',
+    accentSwatches: ['#5F6B7A', '#7C8794', '#CBD5E1'],
+    defaultSections: [
+      {
+        title: 'ปกนำเสนอภาพเต็มเฟรมแถบเทาโปร่งแสง (Hero Overlay)',
+        phase: 'Intro & Hook',
+        weight: 1,
+        recommendedLayout: 'title',
+        description: 'ภาพพื้นหลังเต็มเฟรมพร้อมแถบเทาสเลทคาดกลาง แสดงชื่อบทเรียนและรายวิชาอย่างสุขุม',
+      },
+      {
+        title: 'บทนำและภาพรวมบริบท (Overview / About Topic)',
+        phase: 'Intro & Hook',
+        weight: 2,
+        recommendedLayout: 'two-column',
+        description: 'ภาพประกอบด้านซ้ายคู่กับข้อความอธิบายบริบทและขอบเขตเนื้อหาด้านขวา',
+      },
+      {
+        title: 'โครงสร้าง 4 เสาหลัก (4-Pillar Slate Band)',
+        phase: 'Core Content',
+        weight: 5,
+        recommendedLayout: 'card-grid',
+        description: 'แถบแนวนอนแบ่งคอลัมน์สลับเฉดเทา 4 เสาหลัก แสดงแนวคิดสำคัญแต่ละด้านอย่างชัดเจน',
+      },
+      {
+        title: 'กรณีศึกษา / โครงการเด่น (Overlapping Slate Card)',
+        phase: 'Core Content',
+        weight: 5,
+        recommendedLayout: 'dark-focus',
+        description: 'ภาพประกอบขนาดใหญ่ด้านซ้ายซ้อนทับด้วยการ์ดสีเทาเข้มด้านขวาพร้อมประเด็นวิเคราะห์',
+      },
+      {
+        title: 'สาระสำคัญและข้อพิจารณาหลัก (Minimal Key Points)',
+        phase: 'Core Content',
+        weight: 4,
+        recommendedLayout: 'two-column',
+        description: 'สรุปข้อพิจารณาหลักแบบเรียบง่าย เว้นช่องไฟสบายตา อ่านชัดเจน',
+      },
+      {
+        title: 'กระบวนการดำเนินงาน 4 ขั้นตอน (4-Step Process Ribbon)',
+        phase: 'Case Study & Workshop',
+        weight: 4,
+        recommendedLayout: 'process-steps',
+        description: 'แถบสีเทาด้านบนพร้อมวงกลมลำดับขั้นตอน 1–4 ชี้ลงสู่คำอธิบายกิจกรรมแต่ละขั้น',
+      },
+      {
+        title: 'วิเคราะห์ข้อมูลและตารางเปรียบเทียบ (Data & Comparison)',
+        phase: 'Case Study & Workshop',
+        weight: 3,
+        recommendedLayout: 'comparison-table',
+        description: 'เปรียบเทียบตัวชี้วัด ข้อมูลเชิงปริมาณ และทางเลือกเชิงกลยุทธ์อย่างเป็นระบบ',
+      },
+      {
+        title: 'สรุปข้อเสนอแนะและประเด็นสำคัญ (Executive Summary)',
+        phase: 'Wrap-up & Q&A',
+        weight: 2,
+        recommendedLayout: 'big-stat',
+        description: 'ตัวเลข/ข้อสรุปหลักพร้อมประเด็นนำไปประยุกต์ใช้จริงและคำถามปิดท้าย',
+      },
+    ],
+  },
+  'standard-4phase': {
+    id: 'standard-4phase',
+    name: 'มาตรฐาน 4 ช่วงการสอน (Standard 16:9)',
+    shortName: 'มาตรฐาน 4 ช่วง',
+    sourceLabel: 'โครงสร้างมาตรฐานของระบบ (Intro · Core · Workshop · Wrap-up)',
+    description:
+      'แบ่งการสอน 4 ช่วงอัตโนมัติ (Intro & Hook, Core Content, Case Study & Workshop, Wrap-up & Q&A) สลับเลย์เอาต์หลากหลายพร้อมภาพประกอบ CC0',
+    defaultThemePreset: 'modern-academic',
+    accentSwatches: ['#1E3A8A', '#0284C7', '#EFF6FF'],
+    defaultSections: [
+      {
+        title: 'Intro & Hook (ปกบทเรียน + คำถามชวนคิด + เป้าหมาย SLO)',
+        phase: 'Intro & Hook',
+        weight: 3,
+        recommendedLayout: 'title',
+        description: 'เปิดคาบเรียนด้วยหน้าปก คำถามกระตุ้นความสนใจ และเป้าหมาย SLO ประจำสัปดาห์',
+      },
+      {
+        title: 'Core Content (เนื้อหาหลักและทฤษฎีตามหัวข้อย่อย)',
+        phase: 'Core Content',
+        weight: 15,
+        recommendedLayout: 'two-column',
+        description: 'ถ่ายทอดเนื้อหาหลักครบทุกหัวข้อย่อย สลับ 2 คอลัมน์, Split-Screen, Big Stat และตาราง',
+      },
+      {
+        title: 'Case Study & Workshop (กรณีศึกษาและกิจกรรมลงมือทำ)',
+        phase: 'Case Study & Workshop',
+        weight: 5,
+        recommendedLayout: 'comparison-table',
+        description: 'กรณีศึกษาจริง เปรียบเทียบแนวทาง และโจทย์เวิร์กชอปในชั้นเรียนตามระดับ Bloom',
+      },
+      {
+        title: 'Wrap-up & Q&A (สรุป Key Takeaways และคำถามทบทวน)',
+        phase: 'Wrap-up & Q&A',
+        weight: 3,
+        recommendedLayout: 'big-stat',
+        description: 'สรุปประเด็นสำคัญ คำถามทบทวนความเข้าใจ และเปิดช่วงถาม-ตอบ',
+      },
+    ],
+  },
+};
+
+export function buildScaledOutlineSections(
+  templateId: SlideOutlineTemplateId,
+  totalSlidesInput: number
+): SlideOutlineSection[] {
+  const totalSlides = Math.min(
+    STAGE6_MAX_SLIDES,
+    Math.max(STAGE6_MIN_SLIDES, Math.round(totalSlidesInput) || 26)
+  );
+  const template = SLIDE_OUTLINE_TEMPLATES[templateId] || SLIDE_OUTLINE_TEMPLATES['academic-obe'];
+  const defs = template.defaultSections;
+
+  // If totalSlides is smaller than the number of default sections, take the most essential subset
+  const activeDefs =
+    totalSlides < defs.length
+      ? [
+          defs[0],
+          ...defs.slice(1, Math.max(2, totalSlides - 1)),
+          defs[defs.length - 1],
+        ].slice(0, totalSlides)
+      : defs;
+
+  const weightSum = activeDefs.reduce((acc, d) => acc + Math.max(1, d.weight), 0);
+  const counts = activeDefs.map((d, idx) => {
+    if (idx === 0 && d.recommendedLayout === 'title' && totalSlides >= 8) {
+      return 1; // Keep cover slide as 1 page when scaling
+    }
+    return Math.max(1, Math.round((d.weight / weightSum) * totalSlides));
+  });
+
+  // Reconcile rounding difference so sum === totalSlides exactly
+  let currentSum = counts.reduce((a, b) => a + b, 0);
+  const adjustableIndices = activeDefs
+    .map((d, idx) => ({ idx, weight: d.weight, isCover: idx === 0 && d.recommendedLayout === 'title' }))
+    .sort((a, b) => b.weight - a.weight);
+
+  let guard = 0;
+  while (currentSum !== totalSlides && guard < 200) {
+    guard++;
+    if (currentSum < totalSlides) {
+      const target =
+        adjustableIndices.find((item) => !item.isCover) || adjustableIndices[0];
+      counts[target.idx] += 1;
+      currentSum += 1;
+    } else {
+      const target = adjustableIndices.find((item) => counts[item.idx] > 1);
+      if (!target) break;
+      counts[target.idx] -= 1;
+      currentSum -= 1;
+    }
+  }
+
+  return activeDefs.map((d, idx) => ({
+    id: `${templateId}-sec-${idx + 1}`,
+    title: d.title,
+    phase: d.phase,
+    slideCount: counts[idx],
+    recommendedLayout: d.recommendedLayout,
+    description: d.description,
+  }));
+}
 
 export interface SlideItem {
   id: string;

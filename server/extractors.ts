@@ -756,6 +756,300 @@ const tqfWeeklyOnlySchema = {
   },
 };
 
+const tqfWeeklyLoRecheckSchema = {
+  type: Type.OBJECT,
+  required: ['items'],
+  properties: {
+    items: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        required: ['weekIndex', 'foundInDocument', 'learningOutcomes'],
+        properties: {
+          weekIndex: { type: Type.INTEGER, description: 'ลำดับ index ของสัปดาห์ (เริ่มจาก 0) ตามรายการที่ส่งไปตรวจสอบ' },
+          foundInDocument: {
+            type: Type.BOOLEAN,
+            description: 'true เฉพาะเมื่อพบ LO/CLO ประจำสัปดาห์นั้นปรากฏจริงในเอกสาร มคอ.3 เท่านั้น หากไม่พบจริงให้ใส่ false',
+          },
+          learningOutcomes: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'ข้อความ LO/CLO ประจำสัปดาห์ที่พบจริงในเอกสาร มคอ.3 (หากไม่พบจริงให้ใส่ [])',
+          },
+        },
+      },
+    },
+  },
+};
+
+const tqfWeeklyBloomCloSchema = {
+  type: Type.OBJECT,
+  required: ['items'],
+  properties: {
+    items: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        required: ['weekIndex', 'bloomLevel', 'learningOutcomes'],
+        properties: {
+          weekIndex: { type: Type.INTEGER, description: 'ลำดับ index ของสัปดาห์ (เริ่มจาก 0) ที่ต้องการสร้าง CLO ประจำสัปดาห์' },
+          bloomLevel: {
+            type: Type.STRING,
+            description:
+              'ระดับหลักของ Revised Bloom Taxonomy ที่เหมาะสมกับหัวข้อสัปดาห์นี้ เช่น "Remember (จำ)", "Understand (เข้าใจ)", "Apply (ประยุกต์ใช้)", "Analyze (วิเคราะห์)", "Evaluate (ประเมินค่า)", หรือ "Create (สร้างสรรค์)"',
+          },
+          learningOutcomes: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description:
+              'รายการ CLO ประจำสัปดาห์ที่สร้างขึ้นตามหลักการ Bloom Taxonomy (1-2 ข้อต่อสัปดาห์) ขึ้นต้นด้วยรหัส CLO-W และระบุระดับ Bloom พร้อมคำกริยาเชิงพฤติกรรมที่วัดผลได้จริง',
+          },
+        },
+      },
+    },
+  },
+};
+
+const PLACEHOLDER_LO_REGEX = /^(?:[-–—.·•/]+|ไม่มี|ไม่ระบุ|ไม่ระบุในเอกสาร|n\/?a|none|null|undefined|-)$/i;
+
+function sanitizeWeeklyLoList(items: string[] | undefined): string[] {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const raw of items) {
+    const val = String(raw ?? '').trim();
+    if (!val || PLACEHOLDER_LO_REGEX.test(val)) continue;
+    if (!seen.has(val)) {
+      seen.add(val);
+      cleaned.push(val);
+    }
+  }
+  return cleaned;
+}
+
+async function ensureWeeklyLearningOutcomesInternal(
+  ai: GoogleGenAI,
+  normalized: TqfExtractedData,
+  documentParts: Array<Record<string, unknown>> | null,
+  onStage?: (stage: string) => void
+): Promise<TqfExtractedData> {
+  const weeklyPlan = normalized.teachingAndAssessmentPlan.weeklyPlan;
+  if (!Array.isArray(weeklyPlan) || weeklyPlan.length === 0) {
+    return normalized;
+  }
+
+  // Normalize existing weekly LOs and strip meaningless placeholders ("-", "ไม่มี", etc.)
+  for (const row of weeklyPlan) {
+    row.learningOutcomes = sanitizeWeeklyLoList(row.learningOutcomes);
+    if (row.learningOutcomes.length > 0 && !row.learningOutcomeSource) {
+      row.learningOutcomeSource = 'document';
+    }
+  }
+
+  const getMissingIndices = () =>
+    weeklyPlan
+      .map((row, idx) => ({ row, idx }))
+      .filter(({ row }) => sanitizeWeeklyLoList(row.learningOutcomes).length === 0)
+      .map(({ idx }) => idx);
+
+  const initialMissing = getMissingIndices();
+  if (initialMissing.length === 0) {
+    return normalized;
+  }
+
+  const closText = normalized.aimsAndObjectives.clos
+    .map((c, idx) => `${c.code || `CLO${idx + 1}`}: ${c.description}${c.domainOrLevel ? ` (${c.domainOrLevel})` : ''}`)
+    .join('\n');
+
+  const domainsText = normalized.learningOutcomesDevelopment.domains
+    .map((d) => `${d.domainName}: ${d.outcomes.join(' ; ')}`)
+    .join('\n');
+
+  const formatTargetWeeks = (indices: number[]) =>
+    indices
+      .map((idx) => {
+        const w = weeklyPlan[idx];
+        return `weekIndex=${idx} | ${w.week} | หัวข้อ: ${w.topic || '(ไม่ระบุหัวข้อ)'} | กิจกรรม/สื่อ: ${w.activitiesAndMedia || '-'}`;
+      })
+      .join('\n');
+
+  // STEP 1: Re-check the original มคอ.3 document (or full extracted sections) for missing weekly LOs
+  let recheckRecoveredCount = 0;
+  onStage?.(
+    `ไม่พบ LO ประจำสัปดาห์จำนวน ${initialMissing.length} สัปดาห์ — กำลังตรวจสอบเอกสาร มคอ.3 ใหม่อีกครั้งอย่างละเอียด...`
+  );
+
+  const recheckPrompt = `คุณคือผู้เชี่ยวชาญการตรวจสอบเอกสาร มคอ.3 ของอุดมศึกษาไทย
+ในการสกัดรอบแรก **ไม่พบ "LO ประจำสัปดาห์"** ในแผนการสอนหมวดที่ 5.1 สำหรับสัปดาห์ต่อไปนี้:
+${formatTargetWeeks(initialMissing)}
+
+ข้อมูลอ้างอิงรายวิชา:
+- รหัสและชื่อรายวิชา: ${normalized.generalInfo.courseCode} ${normalized.generalInfo.courseTitleTh} (${normalized.generalInfo.courseTitleEn})
+- CLOs ของรายวิชาที่สกัดได้:\n${closText || '(ไม่มีในเอกสาร)'}
+- หมวดที่ 4 ผลการเรียนรู้:\n${domainsText || '(ไม่มีในเอกสาร)'}
+${!documentParts && normalized.additionalSections.length > 0 ? `- ข้อมูลเพิ่มเติม/ภาคผนวก:\n${normalized.additionalSections.map((s) => `${s.sectionTitle}: ${s.content}`).join('\n')}` : ''}
+
+ภารกิจ (ตรวจสอบใหม่อีกครั้ง — ห้ามแต่งเติมขึ้นเองในขั้นตอนนี้):
+1. ตรวจสอบเอกสาร มคอ.3 ทั้งฉบับใหม่อีกครั้งอย่างละเอียด ทุกหน้า ทุกตาราง ทุกคอลัมน์ หมายเหตุท้ายตาราง และตาราง Mapping (เช่น คอลัมน์ "ผลการเรียนรู้", "LO", "CLO", "จุดประสงค์เชิงพฤติกรรม", "วัตถุประสงค์การเรียนรู้ประจำสัปดาห์", หรือตัวเลขรหัสผลการเรียนรู้ 1.1, 2.1, CLO1 ที่ระบุไว้ในแถวของสัปดาห์นั้น)
+2. หาก **พบจริงในเอกสาร** สำหรับสัปดาห์ใด ให้ตั้งค่า foundInDocument = true และใส่ข้อความ LO/CLO ประจำสัปดาห์ที่พบจริงใน learningOutcomes
+3. หาก **ตรวจสอบซ้ำแล้วไม่พบจริงในเอกสาร** ให้ตั้งค่า foundInDocument = false และ learningOutcomes = [] (ห้ามสร้างหรือคาดเดาในขั้นตอนนี้ เพราะระบบจะนำไปสร้างตามหลักการ Bloom's Taxonomy ในขั้นตอนถัดไป)
+4. ส่งคืนรายการครบทุก weekIndex ที่ระบุข้างต้น`;
+
+  try {
+    const recheckResult = await generateJsonWithFallback<{
+      items?: Array<{ weekIndex: number; foundInDocument?: boolean; learningOutcomes?: string[] }>;
+    }>(
+      ai,
+      documentParts ?? [],
+      recheckPrompt,
+      tqfWeeklyLoRecheckSchema,
+      (msg) => onStage?.(`ตรวจสอบ LO ประจำสัปดาห์ซ้ำ: ${msg}`),
+      TQF_SYSTEM_INSTRUCTION
+    );
+
+    const missingSet = new Set(initialMissing);
+    for (const item of recheckResult?.items || []) {
+      if (!missingSet.has(item.weekIndex)) continue;
+      if (!item.foundInDocument) continue;
+      const validLos = sanitizeWeeklyLoList(item.learningOutcomes);
+      if (validLos.length > 0 && weeklyPlan[item.weekIndex]) {
+        weeklyPlan[item.weekIndex].learningOutcomes = validLos;
+        weeklyPlan[item.weekIndex].learningOutcomeSource = 'document_recheck';
+        recheckRecoveredCount++;
+      }
+    }
+  } catch (err) {
+    console.warn('[extractors] weekly LO recheck pass warning:', err instanceof Error ? err.message : String(err));
+  }
+
+  // STEP 2: For any weeks STILL missing weekly LO after re-check, generate Weekly CLOs using Bloom's Taxonomy
+  const stillMissing = getMissingIndices();
+  let bloomGeneratedCount = 0;
+
+  if (stillMissing.length > 0) {
+    onStage?.(
+      `ตรวจสอบซ้ำแล้วยังไม่พบ LO ประจำสัปดาห์ใน ${stillMissing.length} สัปดาห์ — กำลังสร้าง CLO ประจำสัปดาห์โดยอาศัยหลักการ Bloom's Taxonomy...`
+    );
+
+    const bloomSystemInstruction =
+      'คุณคือผู้เชี่ยวชาญการออกแบบหลักสูตรอุดมศึกษาแบบ Outcome-Based Education (OBE) และ Revised Bloom’s Taxonomy ตอบเป็น JSON ตาม schema เท่านั้น สร้าง CLO ประจำสัปดาห์ที่วัดผลได้จริง ใช้คำกริยาเชิงพฤติกรรมที่ชัดเจนและสอดคล้องกับหัวข้อการสอนประจำสัปดาห์และ CLO หลักของรายวิชา';
+
+    const bloomPrompt = `จากการตรวจสอบเอกสาร มคอ.3 ซ้ำอีกครั้งแล้ว ไม่พบการระบุ "LO ประจำสัปดาห์" ในเอกสารสำหรับสัปดาห์ต่อไปนี้ จึงต้อง **สร้าง CLO ประจำสัปดาห์โดยอาศัยหลักการ Revised Bloom's Taxonomy (6 ระดับพฤติกรรมการเรียนรู้)**
+
+ข้อมูลรายวิชา มคอ.3:
+- รหัสและชื่อรายวิชา: ${normalized.generalInfo.courseCode} ${normalized.generalInfo.courseTitleTh} (${normalized.generalInfo.courseTitleEn})
+- หน่วยกิต: ${normalized.generalInfo.credits || '-'}
+- คำอธิบายรายวิชา (ไทย): ${normalized.aimsAndObjectives.courseDescriptionTh || '-'}
+- คำอธิบายรายวิชา (อังกฤษ): ${normalized.aimsAndObjectives.courseDescriptionEn || '-'}
+- จุดมุ่งหมายรายวิชา: ${normalized.aimsAndObjectives.courseAims.join(' ; ') || '-'}
+- CLO หลักของรายวิชา:\n${closText || '(ไม่มีในเอกสาร ให้สร้างโดยอิงจากคำอธิบายรายวิชาและหัวข้อรายสัปดาห์)'}
+- หมวดที่ 4 ผลการเรียนรู้:\n${domainsText || '-'}
+
+สัปดาห์ที่ต้องสร้าง CLO ประจำสัปดาห์ (${stillMissing.length} สัปดาห์):
+${formatTargetWeeks(stillMissing)}
+
+หลักเกณฑ์การสร้าง CLO ประจำสัปดาห์ตาม Revised Bloom's Taxonomy:
+1. เลือกระดับ Bloom's Taxonomy ให้สอดคล้องกับเนื้อหา กิจกรรม และลำดับพัฒนาการเรียนรู้ตลอดภาคการศึกษา (Scaffolding):
+   - Remember (จำ): ระบุ, บอกความหมาย, อธิบายคำนิยามพื้นฐาน
+   - Understand (เข้าใจ): อธิบาย, สรุปสาระสำคัญ, เปรียบเทียบ, ยกตัวอย่าง
+   - Apply (ประยุกต์ใช้): ประยุกต์ใช้, ปฏิบัติ, คำนวณ, สาธิต, แก้ปัญหาในสถานการณ์จริง
+   - Analyze (วิเคราะห์): วิเคราะห์, จำแนกองค์ประกอบ, เปรียบเทียบเชิงวิพากษ์, เชื่อมโยงเหตุและผล
+   - Evaluate (ประเมินค่า): ประเมิน, วิพากษ์, ตรวจสอบความเหมาะสม, ตัดสินใจเลือกแนวทางอย่างมีเหตุผล
+   - Create (สร้างสรรค์): ออกแบบ, พัฒนา, สังเคราะห์, สร้างชิ้นงาน/โครงงาน/แผนงานใหม่
+   *(กรณีเป็นสัปดาห์สอบกลางภาค/ปลายภาคหรือนำเสนอโครงงาน ให้ระบุระดับ Bloom ที่สอดคล้องกับการสังเคราะห์/ประเมินผลการเรียนรู้ในสัปดาห์นั้น)*
+2. แต่ละสัปดาห์สร้าง CLO ประจำสัปดาห์จำนวน 1–2 ข้อ ที่วัดผลและสังเกตได้จริง (Action Verb + เนื้อหา/ทักษะ + บริบท/เกณฑ์ความสำเร็จ)
+3. รูปแบบข้อความใน learningOutcomes ให้ชัดเจนและอ่านง่าย เช่น:
+   "CLO-W1 [Bloom: Understand - เข้าใจ]: อธิบายแนวคิดพื้นฐานและโครงสร้างของ... ได้อย่างถูกต้อง (เชื่อมโยง CLO1)"
+   *(หากมี CLO หลักของรายวิชาให้วงเล็บเชื่อมโยงรหัส CLO หลักที่เกี่ยวข้องไว้ท้ายข้อด้วย)*
+4. ระบุค่า bloomLevel ให้ตรงกับระดับหลักที่ใช้ในสัปดาห์นั้น เช่น "Understand (เข้าใจ)", "Apply (ประยุกต์ใช้)", "Analyze (วิเคราะห์)", "Evaluate (ประเมินค่า)", "Create (สร้างสรรค์)"
+5. ส่งคืนครบทุก weekIndex ที่ระบุข้างต้น ห้ามข้ามแม้แต่สัปดาห์เดียว`;
+
+    const bloomResult = await generateJsonWithFallback<{
+      items?: Array<{ weekIndex: number; bloomLevel?: string; learningOutcomes?: string[] }>;
+    }>(
+      ai,
+      [],
+      bloomPrompt,
+      tqfWeeklyBloomCloSchema,
+      (msg) => onStage?.(`สร้าง CLO ประจำสัปดาห์ (Bloom's Taxonomy): ${msg}`),
+      bloomSystemInstruction
+    );
+
+    const stillMissingSet = new Set(stillMissing);
+    for (const item of bloomResult?.items || []) {
+      if (!stillMissingSet.has(item.weekIndex)) continue;
+      const generatedClos = sanitizeWeeklyLoList(item.learningOutcomes);
+      if (generatedClos.length > 0 && weeklyPlan[item.weekIndex]) {
+        weeklyPlan[item.weekIndex].learningOutcomes = generatedClos;
+        weeklyPlan[item.weekIndex].learningOutcomeSource = 'bloom_generated';
+        if (item.bloomLevel?.trim()) {
+          weeklyPlan[item.weekIndex].bloomTaxonomyLevel = item.bloomLevel.trim();
+        }
+        bloomGeneratedCount++;
+      }
+    }
+  }
+
+  // Append transparent audit note to extractionSummary
+  const summaryNotes: string[] = [];
+  if (recheckRecoveredCount > 0) {
+    summaryNotes.push(`ตรวจสอบเอกสาร มคอ.3 ซ้ำและพบ LO ประจำสัปดาห์เพิ่มเติม ${recheckRecoveredCount} สัปดาห์`);
+  }
+  if (bloomGeneratedCount > 0) {
+    summaryNotes.push(
+      `ไม่พบ LO ประจำสัปดาห์ในเอกสาร ${bloomGeneratedCount} สัปดาห์ จึงสร้าง CLO ประจำสัปดาห์ตามหลักการ Bloom's Taxonomy ให้อัตโนมัติ`
+    );
+  }
+  if (summaryNotes.length > 0) {
+    const noteText = summaryNotes.join(' · ');
+    normalized.extractionSummary = normalized.extractionSummary
+      ? `${normalized.extractionSummary} (${noteText})`
+      : noteText;
+  }
+
+  return normalized;
+}
+
+export async function ensureTqfWeeklyLearningOutcomes(
+  tqfData: TqfExtractedData,
+  options?: {
+    fileBuffer?: Buffer;
+    mimeType?: string;
+    fileName?: string;
+    onStage?: (stage: string) => void;
+  }
+): Promise<TqfExtractedData> {
+  const ai = getAiClient();
+  const normalized = normalizeTqfData(tqfData);
+  let documentParts: Array<Record<string, unknown>> | null = null;
+  let uploadedFileName: string | undefined;
+
+  try {
+    if (options?.fileBuffer && options.fileBuffer.byteLength > 0) {
+      options.onStage?.('กำลังเตรียมเอกสาร มคอ.3 ต้นฉบับเพื่อตรวจสอบ LO ประจำสัปดาห์ใหม่อีกครั้ง...');
+      const built = await buildDocumentParts(
+        options.fileBuffer,
+        options.mimeType || 'application/pdf',
+        options.fileName || 'tqf.pdf',
+        ai
+      );
+      documentParts = built.parts;
+      uploadedFileName = built.uploadedFileName;
+    }
+
+    return await ensureWeeklyLearningOutcomesInternal(ai, normalized, documentParts, options?.onStage);
+  } catch (err) {
+    const parsed = parseGeminiError(err);
+    const error = new Error(parsed.message) as Error & { statusCode?: number };
+    error.statusCode = parsed.status;
+    throw error;
+  } finally {
+    if (uploadedFileName) {
+      await ai.files.delete({ name: uploadedFileName }).catch(() => undefined);
+    }
+  }
+}
+
 function normalizeThaiDigits(text: string): string {
   const thaiDigits = '๐๑๒๓๔๕๖๗๘๙';
   return text.replace(/[๐-๙]/g, (ch) => String(thaiDigits.indexOf(ch)));
@@ -882,7 +1176,7 @@ export async function extractTqfDocument(
      * ดึงทุกสัปดาห์ในตารางแผนการสอน (เช่น "สัปดาห์ที่ 1", "สัปดาห์ที่ 2", ..., "สัปดาห์ที่ 15")
      * หากในต้นฉบับรวมหลายสัปดาห์ไว้ในแถวเดียว (เช่น "1-2" หรือ "สัปดาห์ที่ 3-4") ให้แตกเป็นแถวเดี่ยวทีละสัปดาห์พร้อมแบ่งหัวข้อและชั่วโมงให้ชัดเจน
      * ช่อง week ใส่เฉพาะชื่อสัปดาห์สั้นๆ เช่น "สัปดาห์ที่ 1" ห้ามใส่หัวข้อลงในช่อง week
-     * ช่อง learningOutcomes ระบุ LO/CLO ประจำสัปดาห์นั้นให้ชัดเจน (ดึงจากคอลัมน์ในเอกสาร หรือเทียบเคียงกับ CLOs/ผลการเรียนรู้ในเอกสาร)
+     * ช่อง learningOutcomes ดึงเฉพาะ LO/CLO ประจำสัปดาห์ที่ระบุไว้จริงในตารางแผนการสอนหรือในเอกสารสำหรับสัปดาห์นั้นๆ หากสัปดาห์ใดไม่มีการระบุ LO/CLO ประจำสัปดาห์ไว้ในเอกสาร ให้ใส่ [] ห้ามเดาหรือแต่งเติมขึ้นเองในขั้นตอนนี้ (ระบบจะมีขั้นตอนตรวจสอบซ้ำและสร้าง CLO ด้วย Bloom's Taxonomy แยกต่างหาก)
    - **5.2 แผนการประเมินผลการเรียนรู้ (assessmentPlan)**:
      * ดึงครบทุกแถวในตารางแผนการประเมินผล: ผลการเรียนรู้ที่วัด (learningOutcome), วิธีการประเมิน (assessmentMethod), สัปดาห์ที่ประเมิน (assessmentWeek), ตัวเลขร้อยละ (percentage เช่น 20) และข้อความร้อยละ (percentageText เช่น "20%")
    - **เกณฑ์การประเมินผล/การตัดเกรด (gradingCriteria)**: ดึงข้อความเกณฑ์การประเมินหรือช่วงคะแนนตัดเกรดหากมีในหมวดที่ 5
@@ -949,7 +1243,7 @@ CLOs:\n${closText || 'ไม่ระบุ'}
 - ช่อง week ต้องสั้นและเป็นสัปดาห์เดี่ยวเท่านั้น เช่น "สัปดาห์ที่ 1", "สัปดาห์ที่ 2", ... (ห้ามรวมช่วงเช่น "1-2" และห้ามใส่หัวข้อลงในช่อง week)
 - ช่อง topic ให้ใส่หัวข้อการสอนประจำสัปดาห์นั้น
 - ช่อง hours ให้ใส่ตัวเลขชั่วโมงต่อสัปดาห์ เช่น "3"
-- ช่อง learningOutcomes ให้ระบุ LO/CLO ประจำสัปดาห์อย่างน้อย 1 ข้อในทุกสัปดาห์ที่สอน
+- ช่อง learningOutcomes ดึงเฉพาะ LO/CLO ประจำสัปดาห์ที่ปรากฏจริงในเอกสาร (หากไม่พบในเอกสารจริงให้ใส่ [] เพื่อให้ระบบตรวจสอบซ้ำและสร้างตาม Bloom's Taxonomy)
 - ช่อง activitiesAndMedia และ instructor ให้แยกใส่ในช่องของตนเองให้ครบถ้วน`;
 
       try {
@@ -1059,6 +1353,10 @@ ${missingLabels.map((l, idx) => `${idx + 1}. ${l}`).join('\n')}
     normalized.teachingAndAssessmentPlan.weeklyPlan = expandWeeklyPlanRanges(
       normalized.teachingAndAssessmentPlan.weeklyPlan
     );
+
+    // Stage 1 Guarantee: If any week is missing "LO ประจำสัปดาห์", re-check the มคอ.3 document first;
+    // if still not found, automatically generate Weekly CLOs using Bloom's Taxonomy.
+    await ensureWeeklyLearningOutcomesInternal(ai, normalized, parts, onStage);
 
     return normalized;
   } catch (err) {

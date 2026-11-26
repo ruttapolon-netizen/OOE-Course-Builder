@@ -1,6 +1,8 @@
 import PptxGenJS from 'pptxgenjs';
 import {
   SLIDE_THEME_PRESETS,
+  STAGE6_BODY_FONT_SIZE_PT,
+  type SlideOutlineTemplateId,
   type SlideThemeConfig,
   type Stage3MappingData,
   type Stage4CourseOutlineData,
@@ -240,80 +242,134 @@ export function buildStage3Export(data: Stage3MappingData, courseLabel: string):
   html: string;
   markdown: string;
 } {
+  const ksecRows = (data.ksecAnalysis || [])
+    .map(
+      (k) =>
+        `<tr><td><strong>${escapeHtml(k.ksecCategory)}</strong></td><td>${k.cloItems.map(escapeHtml).join('<br/>') || '-'}</td><td>${k.loItems.map(escapeHtml).join('<br/>') || '-'}</td><td>${k.sloItems.map(escapeHtml).join('<br/>') || '-'}</td><td>${escapeHtml(k.relatedWeeks || '-')}</td></tr>`
+    )
+    .join('');
+
   const cloRows = data.clos
     .map(
       (c) =>
-        `<tr><td>${escapeHtml(c.code)}</td><td>${escapeHtml(c.description)}</td><td>${escapeHtml(c.ploMapping)}</td><td>${escapeHtml(c.weightPercentage)}</td><td>${escapeHtml(c.assessmentWeeks)}</td></tr>`
+        `<tr><td>${escapeHtml(c.code)}</td><td>${escapeHtml(c.ksecDomain || '-')}</td><td>${escapeHtml(c.description)}</td><td>${escapeHtml(c.ploMapping)}</td><td>${escapeHtml(c.weightPercentage)}</td><td>${escapeHtml(c.assessmentWeeks)}</td></tr>`
     )
     .join('');
 
   const loRows = data.los
     .map(
       (l) =>
-        `<tr><td>${escapeHtml(l.code)}</td><td>${escapeHtml(l.domain)}</td><td>${escapeHtml(l.description)}</td><td>${escapeHtml(l.relatedCloCodes)}</td></tr>`
+        `<tr><td>${escapeHtml(l.code)}</td><td>${escapeHtml(l.domain || l.ksecCategory || '-')}</td><td>${escapeHtml(l.description)}</td><td>${escapeHtml(l.relatedCloCodes)}</td></tr>`
     )
     .join('');
 
   const sloRows = data.slos
     .map(
       (s) =>
-        `<tr><td>สัปดาห์ที่ ${s.weekNumber}</td><td>${escapeHtml(s.code)}</td><td>${escapeHtml(s.bloomLevel)} (${escapeHtml(s.measurableVerb)})</td><td>${escapeHtml(s.description)}</td><td>${escapeHtml(s.relatedLoCodes)}</td></tr>`
+        `<tr><td>สัปดาห์ที่ ${s.weekNumber}</td><td>${escapeHtml(s.code)}</td><td>${escapeHtml(s.ksecCategory || '-')}</td><td>${escapeHtml(s.bloomLevel)} (${escapeHtml(s.measurableVerb)})</td><td>${s.isAiDraft ? '<em>[ร่างโดย AI]</em> ' : ''}${escapeHtml(s.description)}</td><td>${escapeHtml(s.relatedLoCodes)}</td></tr>`
     )
     .join('');
 
   const mapRows = data.mappings
     .map(
       (m) =>
-        `<tr><td>${escapeHtml(m.weekLabel)}<br/><strong>${escapeHtml(m.topic)}</strong></td><td>${m.cloItems.map(escapeHtml).join('<br/>')}</td><td>${m.loItems.map(escapeHtml).join('<br/>')}</td><td>${m.sloItems.map(escapeHtml).join('<br/>')}</td><td>${m.assessmentMethods.map(escapeHtml).join('<br/>')}</td></tr>`
+        `<tr><td>${escapeHtml(m.weekLabel)}</td><td><strong>${escapeHtml(m.topic)}</strong></td><td>${(m.ksecDomains || []).map(escapeHtml).join('<br/>') || '-'}</td><td>${m.cloItems.map(escapeHtml).join('<br/>')}</td><td>${m.loItems.map(escapeHtml).join('<br/>')}</td><td>${m.sloItems.map(escapeHtml).join('<br/>')}</td><td>${m.assessmentMethods.map(escapeHtml).join('<br/>')}</td></tr>`
     )
     .join('');
 
+  const gap = data.ksecGapAnalysis;
+  const gapHtml = gap
+    ? `
+      <p class="body-para"><strong>ความครอบคลุมด้าน E – Ethics (ด้านจริยธรรม):</strong> ${escapeHtml(gap.ethicsCoverageStatus || '-')}</p>
+      <p class="body-para"><strong>ความครอบคลุมด้าน C – Character (ด้านลักษณะบุคคล):</strong> ${escapeHtml(gap.characterCoverageStatus || '-')}</p>
+      ${gap.missingDataNotice ? `<p class="body-para"><strong>หมายเหตุข้อมูลต้นฉบับ / ร่างโดย AI:</strong> ${escapeHtml(gap.missingDataNotice)}</p>` : ''}
+      ${gap.recommendations?.length ? `<ul>${gap.recommendations.map((r) => `<li>${escapeHtml(r)}</li>`).join('')}</ul>` : ''}
+    `
+    : '';
+
   const bodyHtml = `
+    <h2>1. ข้อมูลสรุปรายวิชา</h2>
     <p class="body-para">${escapeHtml(data.courseSummary)}</p>
-    <h2>1. ตาราง CLO (Course Learning Outcomes)</h2>
-    <table><thead><tr><th>รหัส</th><th>คำอธิบาย CLO</th><th>PLO</th><th>น้ำหนักคะแนน</th><th>สัปดาห์ประเมิน</th></tr></thead><tbody>${cloRows}</tbody></table>
-    <h2>2. ตาราง LO (Learning Outcomes)</h2>
-    <table><thead><tr><th>รหัส</th><th>ด้านผลการเรียนรู้</th><th>คำอธิบาย LO</th><th>CLO ที่เชื่อมโยง</th></tr></thead><tbody>${loRows}</tbody></table>
-    <h2>3. ตาราง SLO (Specific Learning Outcomes)</h2>
-    <table><thead><tr><th>สัปดาห์</th><th>รหัส SLO</th><th>ระดับ Bloom</th><th>คำอธิบาย SLO ที่วัดผลได้</th><th>LO ที่เชื่อมโยง</th></tr></thead><tbody>${sloRows}</tbody></table>
-    <h2>4. ตาราง CLO / LO / SLO Mapping ครบ 15 สัปดาห์</h2>
-    <table><thead><tr><th>สัปดาห์ / หัวข้อ</th><th>CLO</th><th>LO</th><th>SLO</th><th>วิธีการวัดและประเมินผล</th></tr></thead><tbody>${mapRows}</tbody></table>
-    ${data.summaryNote ? `<h2>ข้อสังเกตเชิงวิชาการ</h2><p class="body-para">${escapeHtml(data.summaryNote)}</p>` : ''}
+    <h2>2. ตารางวิเคราะห์ CLO, LO และ SLO ตามกรอบ KSEC (พ.ศ. 2565)</h2>
+    ${ksecRows ? `<table><thead><tr><th>KSEC</th><th>CLO</th><th>LO</th><th>SLO</th><th>แผนการสอนรายสัปดาห์</th></tr></thead><tbody>${ksecRows}</tbody></table>` : ''}
+    <h3>2.1 รายละเอียดตาราง CLO</h3>
+    <table><thead><tr><th>รหัส</th><th>ด้าน KSEC</th><th>คำอธิบาย CLO</th><th>PLO</th><th>น้ำหนักคะแนน</th><th>สัปดาห์ประเมิน</th></tr></thead><tbody>${cloRows}</tbody></table>
+    <h3>2.2 รายละเอียดตาราง LO</h3>
+    <table><thead><tr><th>รหัส</th><th>ด้าน KSEC</th><th>คำอธิบาย LO</th><th>CLO ที่เชื่อมโยง</th></tr></thead><tbody>${loRows}</tbody></table>
+    <h3>2.3 รายละเอียดตาราง SLO</h3>
+    <table><thead><tr><th>สัปดาห์</th><th>รหัส SLO</th><th>ด้าน KSEC</th><th>ระดับ Bloom</th><th>คำอธิบาย SLO ที่วัดผลได้</th><th>LO ที่เชื่อมโยง</th></tr></thead><tbody>${sloRows}</tbody></table>
+    <h2>3. ตาราง Mapping แผนการสอนรายสัปดาห์</h2>
+    <table><thead><tr><th>สัปดาห์</th><th>หัวข้อ</th><th>KSEC</th><th>CLO</th><th>LO</th><th>SLO</th><th>วิธีการวัดและประเมินผล</th></tr></thead><tbody>${mapRows}</tbody></table>
+    <h2>4. ข้อสังเกตและข้อเสนอแนะในการปรับปรุงหลักสูตร (Gap Analysis)</h2>
+    ${gapHtml}
+    ${data.summaryNote ? `<p class="body-para">${escapeHtml(data.summaryNote)}</p>` : ''}
   `;
 
   const mdLines = [
-    `# ตาราง CLO, LO, SLO และ Mapping — ${courseLabel}`,
+    `# ตารางวิเคราะห์ KSEC · CLO, LO, SLO และ Mapping — ${courseLabel}`,
     '',
+    '## 1. ข้อมูลสรุปรายวิชา',
     data.courseSummary,
     '',
-    '## 1. ตาราง CLO',
-    '| รหัส | คำอธิบาย | PLO | น้ำหนัก | สัปดาห์ประเมิน |',
-    '|---|---|---|---|---|',
-    ...data.clos.map((c) => `| ${c.code} | ${c.description} | ${c.ploMapping} | ${c.weightPercentage} | ${c.assessmentWeeks} |`),
+    '## 2. ตารางวิเคราะห์ CLO, LO และ SLO ตามกรอบ KSEC (พ.ศ. 2565)',
+    ...(data.ksecAnalysis && data.ksecAnalysis.length > 0
+      ? [
+          '| KSEC | CLO | LO | SLO | แผนการสอนรายสัปดาห์ |',
+          '|---|---|---|---|---|',
+          ...data.ksecAnalysis.map(
+            (k) =>
+              `| ${k.ksecCategory} | ${k.cloItems.join('; ') || '-'} | ${k.loItems.join('; ') || '-'} | ${k.sloItems.join('; ') || '-'} | ${k.relatedWeeks || '-'} |`
+          ),
+          '',
+        ]
+      : []),
+    '### 2.1 ตาราง CLO',
+    '| รหัส | ด้าน KSEC | คำอธิบาย | PLO | น้ำหนัก | สัปดาห์ประเมิน |',
+    '|---|---|---|---|---|---|',
+    ...data.clos.map(
+      (c) =>
+        `| ${c.code} | ${c.ksecDomain || '-'} | ${c.description} | ${c.ploMapping} | ${c.weightPercentage} | ${c.assessmentWeeks} |`
+    ),
     '',
-    '## 2. ตาราง LO',
-    '| รหัส | ด้าน | คำอธิบาย | CLO ที่เชื่อมโยง |',
+    '### 2.2 ตาราง LO',
+    '| รหัส | ด้าน KSEC | คำอธิบาย | CLO ที่เชื่อมโยง |',
     '|---|---|---|---|',
-    ...data.los.map((l) => `| ${l.code} | ${l.domain} | ${l.description} | ${l.relatedCloCodes} |`),
+    ...data.los.map(
+      (l) => `| ${l.code} | ${l.domain || l.ksecCategory || '-'} | ${l.description} | ${l.relatedCloCodes} |`
+    ),
     '',
-    '## 3. ตาราง SLO',
-    '| สัปดาห์ | รหัส SLO | ระดับ Bloom | คำอธิบาย | LO |',
-    '|---|---|---|---|---|',
-    ...data.slos.map((s) => `| สัปดาห์ที่ ${s.weekNumber} | ${s.code} | ${s.bloomLevel} | ${s.description} | ${s.relatedLoCodes} |`),
+    '### 2.3 ตาราง SLO',
+    '| สัปดาห์ | รหัส SLO | ด้าน KSEC | ระดับ Bloom | คำอธิบาย | LO |',
+    '|---|---|---|---|---|---|',
+    ...data.slos.map(
+      (s) =>
+        `| สัปดาห์ที่ ${s.weekNumber} | ${s.code} | ${s.ksecCategory || '-'} | ${s.bloomLevel} | ${s.isAiDraft ? '[ร่างโดย AI] ' : ''}${s.description} | ${s.relatedLoCodes} |`
+    ),
     '',
-    '## 4. ตาราง CLO / LO / SLO Mapping (15 สัปดาห์)',
-    '| สัปดาห์ | CLO | LO | SLO | วิธีการวัดและประเมินผล |',
-    '|---|---|---|---|---|',
+    '## 3. ตาราง Mapping แผนการสอนรายสัปดาห์',
+    '| สัปดาห์ | หัวข้อ | KSEC | CLO | LO | SLO | วิธีการวัดและประเมินผล |',
+    '|---|---|---|---|---|---|---|',
     ...data.mappings.map(
       (m) =>
-        `| ${m.weekLabel}: ${m.topic} | ${m.cloItems.join('; ')} | ${m.loItems.join('; ')} | ${m.sloItems.join('; ')} | ${m.assessmentMethods.join('; ')} |`
+        `| ${m.weekLabel} | ${m.topic} | ${(m.ksecDomains || []).join(', ') || '-'} | ${m.cloItems.join('; ')} | ${m.loItems.join('; ')} | ${m.sloItems.join('; ')} | ${m.assessmentMethods.join('; ')} |`
     ),
+    '',
+    '## 4. ข้อสังเกตและข้อเสนอแนะในการปรับปรุงหลักสูตร (Gap Analysis)',
+    ...(gap
+      ? [
+          `- **ความครอบคลุมด้าน E – Ethics (ด้านจริยธรรม):** ${gap.ethicsCoverageStatus || '-'}`,
+          `- **ความครอบคลุมด้าน C – Character (ด้านลักษณะบุคคล):** ${gap.characterCoverageStatus || '-'}`,
+          ...(gap.missingDataNotice ? [`- **หมายเหตุข้อมูลต้นฉบับ / ร่างโดย AI:** ${gap.missingDataNotice}`] : []),
+          ...(gap.recommendations || []).map((r) => `- ${r}`),
+        ]
+      : []),
+    ...(data.summaryNote ? ['', data.summaryNote] : []),
   ];
 
   return {
     html: buildThaiA4WordHtml({
-      title: 'ตาราง CLO, LO, SLO และ Mapping ประจำรายวิชา',
-      subtitle: 'เอกสารขั้นตอนที่ 3 · Outcome-Based Education Alignment Matrix',
+      title: 'ตารางวิเคราะห์ KSEC · CLO, LO, SLO และ Mapping ประจำรายวิชา',
+      subtitle: 'เอกสารขั้นตอนที่ 3 · Outcome-Based Education & KSEC Alignment Matrix (พ.ศ. 2565)',
       courseLabel,
       bodyHtml,
     }),
@@ -386,29 +442,79 @@ export function buildStage4Export(data: Stage4CourseOutlineData, courseLabel: st
   };
 }
 
+/**
+ * Cleans Stage 5 document text before exporting to Word (.doc) or Google Docs:
+ * - Removes "มีทั้งหมด [X] ข้อ:" / "มีทั้งหมด  ข้อ: " and "มีทั้งหมด [X] วิธี:" / "มีทั้งหมด  วิธี:"
+ *   (including optional bold/italic/HTML wrappers and trailing <br>).
+ * - Replaces "แผนผังการแบ่งหน้าเอกสาร (Page Budget)" (and Blueprint/Plan variants) with "หน้าเอกสาร".
+ */
+export function sanitizeStage5ExportText(text: string): string {
+  if (!text) return '';
+
+  let cleaned = text;
+
+  // 1. Remove bold/italic/HTML-wrapped count labels
+  cleaned = cleaned.replace(
+    /\*{1,2}[ \t]*มีทั้งหมด(?:[ \t]*(?:[0-9๐-๙]+|[Xx]))?[ \t]*(?:ข้อ|วิธี)[ \t]*[:：][ \t]*\*{1,2}(?:[ \t]*<br\s*\/?>)*[ \t]*/gi,
+    ''
+  );
+  cleaned = cleaned.replace(
+    /\*{1,2}[ \t]*มีทั้งหมด(?:[ \t]*(?:[0-9๐-๙]+|[Xx]))?[ \t]*(?:ข้อ|วิธี)[ \t]*\*{1,2}[ \t]*[:：](?:[ \t]*<br\s*\/?>)*[ \t]*/gi,
+    ''
+  );
+  cleaned = cleaned.replace(
+    /<(?:strong|b)>[ \t]*มีทั้งหมด(?:[ \t]*(?:[0-9๐-๙]+|[Xx]))?[ \t]*(?:ข้อ|วิธี)[ \t]*[:：][ \t]*<\/(?:strong|b)>(?:[ \t]*<br\s*\/?>)*[ \t]*/gi,
+    ''
+  );
+  cleaned = cleaned.replace(
+    /<(?:strong|b)>[ \t]*มีทั้งหมด(?:[ \t]*(?:[0-9๐-๙]+|[Xx]))?[ \t]*(?:ข้อ|วิธี)[ \t]*<\/(?:strong|b)>[ \t]*[:：](?:[ \t]*<br\s*\/?>)*[ \t]*/gi,
+    ''
+  );
+
+  // 2. Remove plain count labels
+  cleaned = cleaned.replace(
+    /มีทั้งหมด(?:[ \t]*(?:[0-9๐-๙]+|[Xx]))?[ \t]*(?:ข้อ|วิธี)[ \t]*[:：](?:[ \t]*<br\s*\/?>)*[ \t]*/gi,
+    ''
+  );
+
+  // 3. Clean redundant leading <br> left inside markdown table cells
+  cleaned = cleaned.replace(/\|[ \t]*(?:<br\s*\/?>[ \t]*)+/gi, '| ');
+
+  // 4. Replace "แผนผังการแบ่งหน้าเอกสาร (Page Budget)" with "หน้าเอกสาร"
+  cleaned = cleaned.replace(
+    /แผนผังการแบ่งหน้าเอกสาร[ \t]*\(\s*Page[ \t]+Budget(?:[ \t]+(?:Blueprint|Plan))?\s*\)/gi,
+    'หน้าเอกสาร'
+  );
+
+  return cleaned;
+}
+
 export function buildStage5Export(data: TextbookGeneratedData, courseLabel: string): {
   html: string;
   markdown: string;
 } {
+  const cleanTitle = sanitizeStage5ExportText(data.title || `เอกสารประกอบการสอน ${data.weekLabel}`);
   const sectionsHtml = data.sections
     .map(
       (sec) => `
-      <h2>${escapeHtml(sec.title)}</h2>
-      ${markdownToSimpleHtml(sec.markdown || '')}
+      <h2>${escapeHtml(sanitizeStage5ExportText(sec.title))}</h2>
+      ${markdownToSimpleHtml(sanitizeStage5ExportText(sec.markdown || ''))}
     `
     )
     .join('\n');
 
   const md = [
-    `# ${data.title || data.weekLabel}`,
+    `# ${sanitizeStage5ExportText(data.title || data.weekLabel)}`,
     `**รายวิชา:** ${courseLabel} | **${data.weekLabel}**`,
     '',
-    ...data.sections.map((s) => `## ${s.title}\n\n${s.markdown || ''}`),
+    ...data.sections.map(
+      (s) => `## ${sanitizeStage5ExportText(s.title)}\n\n${sanitizeStage5ExportText(s.markdown || '')}`
+    ),
   ].join('\n\n');
 
   return {
     html: buildThaiA4WordHtml({
-      title: data.title || `เอกสารประกอบการสอน ${data.weekLabel}`,
+      title: cleanTitle,
       subtitle: `${data.weekLabel} · เอกสารประกอบการสอนฉบับเต็ม (A4 ฟอนต์ Kanit หัวข้อหลักตัวหนา 14 pt · หัวข้อย่อยตัวหนา 12 pt · ตัวอ่าน 12 pt)`,
       courseLabel,
       bodyHtml: sectionsHtml,
@@ -493,10 +599,50 @@ async function resolveSlideImageDataUrl(imageUrl: string | undefined): Promise<s
   }
 }
 
+function parseCardText(raw: string, fallbackHeading: string): { heading: string; body: string } {
+  const cleaned = normalizeThaiDigits(raw || '').trim();
+  const sepMatch = cleaned.match(/^([^:：–-]{2,42})[:：]\s*(.+)$/);
+  if (sepMatch) {
+    return {
+      heading: sepMatch[1].trim(),
+      body: sepMatch[2].trim(),
+    };
+  }
+  return {
+    heading: fallbackHeading,
+    body: cleaned,
+  };
+}
+
+function parseStepBadge(raw: string, stepNum: number): {
+  stepLabel: string;
+  durationBadge: string;
+  body: string;
+} {
+  const cleaned = normalizeThaiDigits(raw || '').trim();
+  const timeMatch = cleaned.match(/\((\d+\s*นาที)\)/);
+  const durationBadge = timeMatch ? timeMatch[1] : '15 นาที';
+  const withoutTime = cleaned.replace(/\(\d+\s*นาที\)/, '').trim();
+  const colonMatch = withoutTime.match(/^([^:：]{2,32})[:：]\s*(.+)$/);
+  if (colonMatch) {
+    return {
+      stepLabel: colonMatch[1].trim(),
+      durationBadge,
+      body: colonMatch[2].trim(),
+    };
+  }
+  return {
+    stepLabel: `STEP ${stepNum}`,
+    durationBadge,
+    body: withoutTime,
+  };
+}
+
 /**
  * Generates a real 16:9 PowerPoint (.pptx) presentation using pptxgenjs
  * with live theme colors, Thai fonts (Kanit / Prompt / TH Sarabun New),
- * 5 varied layouts, real PowerPoint tables, CC0/uploaded images, and Speaker Notes.
+ * 16pt body reading text (keeping headings unchanged), 4 visual outline templates,
+ * 8 varied layouts, real PowerPoint tables, CC0/uploaded images, and Speaker Notes.
  */
 export async function buildSlidesPptxBlob(
   data: Stage6SlidesData,
@@ -505,6 +651,8 @@ export async function buildSlidesPptxBlob(
   onProgress?: (percent: number, statusText: string) => void
 ): Promise<Blob> {
   const presetFallback = SLIDE_THEME_PRESETS['modern-academic'];
+  const templateId: SlideOutlineTemplateId =
+    data.designConfig?.outlineTemplateId || 'standard-4phase';
   const theme: SlideThemeConfig = data.designConfig?.theme || {
     presetId: 'modern-academic',
     primaryHex: presetFallback.primaryHex,
@@ -523,16 +671,22 @@ export async function buildSlidesPptxBlob(
   const MUTED = '64748B';
   const BORDER = 'CBD5E1';
   const FONT = theme.fontFamily || 'Kanit';
+  const BODY_PT = data.designConfig?.bodyFontSizePt || STAGE6_BODY_FONT_SIZE_PT; // 16pt body reading text
+  const DARK_NAVY = '0A2540';
+  const SLATE_DARK = '5F6B7A';
+  const SLATE_LIGHT = '7C8794';
+  const AMBER = 'F59E0B';
+  const CYAN = '06B6D4';
 
   onProgress?.(8, 'กำลังเตรียมรูปภาพ CC0 สำหรับฝังลงไฟล์ PowerPoint (.pptx)...');
 
-  // Pre-fetch image data URLs in parallel batches of 4
+  // Pre-fetch image data URLs in parallel batches of 6
   const imageDataMap = new Map<string, string>();
   const slidesWithImages = data.slides.filter((s) => Boolean(s.imageUrl));
   let loadedImages = 0;
 
-  for (let i = 0; i < slidesWithImages.length; i += 4) {
-    const batch = slidesWithImages.slice(i, i + 4);
+  for (let i = 0; i < slidesWithImages.length; i += 6) {
+    const batch = slidesWithImages.slice(i, i + 6);
     await Promise.all(
       batch.map(async (s) => {
         const dataUrl = await resolveSlideImageDataUrl(s.imageUrl);
@@ -549,7 +703,7 @@ export async function buildSlidesPptxBlob(
     );
   }
 
-  onProgress?.(72, 'กำลังประกอบโครงสร้างสไลด์ 16:9, ตาราง และ Speaker Notes...');
+  onProgress?.(72, 'กำลังประกอบโครงสร้างสไลด์ 16:9 (เนื้อหาอ่าน 16 pt), ตาราง และ Speaker Notes...');
 
   const pptx = new PptxGenJS();
   pptx.layout = 'LAYOUT_16x9';
@@ -561,6 +715,181 @@ export async function buildSlidesPptxBlob(
     `${courseCode ? `${courseCode} · ` : ''}${data.weekLabel} · ${data.topicTitle}`
   );
 
+  const addTemplateFooter = (
+    slide: PptxGenJS.Slide,
+    s: Stage6SlidesData['slides'][number],
+    darkBg = false
+  ) => {
+    const numStr = `${String(s.slideNumber).padStart(2, '0')} / ${String(totalSlides).padStart(2, '0')}`;
+
+    if (templateId === 'academic-obe') {
+      // Signature 3-segment Amber / Cyan / Blue bar at bottom
+      slide.addShape(pptx.ShapeType.rect, { x: 0.5, y: 5.14, w: 3.0, h: 0.075, fill: { color: AMBER } });
+      slide.addShape(pptx.ShapeType.rect, { x: 3.5, y: 5.14, w: 3.0, h: 0.075, fill: { color: CYAN } });
+      slide.addShape(pptx.ShapeType.rect, { x: 6.5, y: 5.14, w: 3.0, h: 0.075, fill: { color: PRIMARY } });
+
+      slide.addText(
+        normalizeThaiDigits(`${s.sectionTag || s.phase || data.weekLabel} • LO: ${s.alignedSlo || 'N/A'}`),
+        {
+          x: 0.5,
+          y: 5.25,
+          w: 7.4,
+          h: 0.25,
+          fontFace: FONT,
+          fontSize: 9.5,
+          color: darkBg ? 'E0F2FE' : PRIMARY,
+          bold: true,
+        }
+      );
+      slide.addText(numStr, {
+        x: 8.3,
+        y: 5.25,
+        w: 1.2,
+        h: 0.25,
+        fontFace: FONT,
+        fontSize: 9.5,
+        color: darkBg ? 'CBD5E1' : MUTED,
+        align: 'right',
+        bold: true,
+      });
+      return;
+    }
+
+    if (templateId === 'corporate-gray') {
+      // Signature bottom-left rounded slate slide-number tab
+      slide.addShape(pptx.ShapeType.roundRect, {
+        x: 0,
+        y: 5.2,
+        w: 0.55,
+        h: 0.28,
+        fill: { color: SLATE_LIGHT },
+      });
+      slide.addText(String(s.slideNumber), {
+        x: 0.04,
+        y: 5.21,
+        w: 0.44,
+        h: 0.26,
+        fontFace: FONT,
+        fontSize: 10,
+        color: 'FFFFFF',
+        align: 'center',
+        bold: true,
+      });
+      slide.addText(footerLabel, {
+        x: 0.72,
+        y: 5.24,
+        w: 7.6,
+        h: 0.24,
+        fontFace: FONT,
+        fontSize: 9,
+        color: darkBg ? 'CBD5E1' : MUTED,
+      });
+      slide.addText(`${courseCode || 'SPU'}`, {
+        x: 8.5,
+        y: 5.24,
+        w: 1.05,
+        h: 0.24,
+        fontFace: FONT,
+        fontSize: 9.5,
+        color: darkBg ? 'E2E8F0' : SLATE_DARK,
+        align: 'right',
+        bold: true,
+      });
+      return;
+    }
+
+    // tech-seminar & standard-4phase
+    slide.addText(footerLabel, {
+      x: 0.5,
+      y: 5.25,
+      w: 7.8,
+      h: 0.25,
+      fontFace: FONT,
+      fontSize: 9,
+      color: darkBg ? 'CBD5E1' : MUTED,
+    });
+    slide.addText(`${s.slideNumber} / ${totalSlides}`, {
+      x: 8.5,
+      y: 5.25,
+      w: 1.0,
+      h: 0.25,
+      fontFace: FONT,
+      fontSize: 9.5,
+      color: darkBg ? 'E2E8F0' : MUTED,
+      align: 'right',
+    });
+  };
+
+  const addStandardHeader = (
+    slide: PptxGenJS.Slide,
+    s: Stage6SlidesData['slides'][number],
+    phaseLabel: string
+  ) => {
+    if (templateId === 'academic-obe') {
+      slide.addText(normalizeThaiDigits(s.title), {
+        x: 0.5,
+        y: 0.28,
+        w: 9.0,
+        h: 0.62,
+        fontFace: FONT,
+        fontSize: 20,
+        color: TEXT,
+        bold: true,
+        align: 'center',
+        valign: 'middle',
+      });
+      return;
+    }
+    if (templateId === 'corporate-gray') {
+      slide.addText(normalizeThaiDigits(s.title), {
+        x: 0.5,
+        y: 0.24,
+        w: 9.0,
+        h: 0.54,
+        fontFace: FONT,
+        fontSize: 20,
+        color: SLATE_DARK,
+        bold: true,
+        align: 'center',
+        valign: 'middle',
+      });
+      slide.addText(phaseLabel, {
+        x: 0.5,
+        y: 0.76,
+        w: 9.0,
+        h: 0.24,
+        fontFace: FONT,
+        fontSize: 10,
+        color: SLATE_LIGHT,
+        align: 'center',
+      });
+      return;
+    }
+    // tech-seminar & standard-4phase
+    slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 10, h: 0.9, fill: { color: SURFACE } });
+    slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0.9, w: 10, h: 0.04, fill: { color: ACCENT } });
+    slide.addText(phaseLabel, {
+      x: 0.5,
+      y: 0.1,
+      w: 8.6,
+      h: 0.24,
+      fontFace: FONT,
+      fontSize: 10,
+      color: ACCENT,
+      bold: true,
+    });
+    slide.addText(normalizeThaiDigits(s.title), {
+      x: 0.5,
+      y: 0.35,
+      w: 8.8,
+      h: 0.48,
+      fontFace: FONT,
+      fontSize: 20,
+      color: PRIMARY,
+      bold: true,
+    });
+  };
+
   for (let idx = 0; idx < totalSlides; idx++) {
     const s = data.slides[idx];
     const slide = pptx.addSlide();
@@ -571,155 +900,773 @@ export async function buildSlidesPptxBlob(
     );
 
     if (layout === 'title') {
-      // TITLE / COVER SLIDE
-      slide.background = { color: PRIMARY };
-      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 5.28, w: 10, h: 0.345, fill: { color: ACCENT } });
+      // TITLE / COVER / CLOSING SLIDE
+      if (templateId === 'academic-obe') {
+        // White clean cover with top-left course pill + amber/blue framed right photo
+        slide.background = { color: 'FFFFFF' };
+        const textWidth = imgData ? 4.95 : 8.6;
 
-      const textWidth = imgData ? 5.15 : 8.6;
-      slide.addText(
-        normalizeThaiDigits(
-          idx === 0
-            ? `${courseCode ? `${courseCode} ` : ''}${courseTitle || data.weekLabel}`.trim()
-            : `${s.phase || s.sectionTag}  ·  ${data.weekLabel}`
-        ),
-        {
-          x: 0.65,
-          y: 0.72,
-          w: textWidth,
-          h: 0.42,
-          fontFace: FONT,
-          fontSize: 14,
-          color: 'E0F2FE',
-          bold: true,
-        }
-      );
-
-      slide.addText(normalizeThaiDigits(s.title), {
-        x: 0.65,
-        y: 1.25,
-        w: textWidth,
-        h: 1.95,
-        fontFace: FONT,
-        fontSize: idx === 0 ? 30 : 26,
-        color: 'FFFFFF',
-        bold: true,
-        valign: 'top',
-      });
-
-      if (s.bulletPoints.length > 0) {
-        const subBullets = s.bulletPoints.slice(0, 4).map((bp) => ({
-          text: normalizeThaiDigits(bp),
-          options: { bullet: true, paraSpaceAfter: 6, color: 'F1F5F9' },
-        }));
-        slide.addText(subBullets, {
-          x: 0.65,
-          y: 3.3,
-          w: textWidth,
-          h: 1.65,
-          fontFace: FONT,
-          fontSize: 13.5,
-          valign: 'top',
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: 0.55,
+          y: 0.52,
+          w: Math.min(4.75, textWidth),
+          h: 0.46,
+          fill: { color: SURFACE },
+          line: { color: 'BAE6FD', width: 1 },
         });
-      } else {
         slide.addText(
           normalizeThaiDigits(
-            `${data.weekLabel}  |  เวลาสอน ${data.totalDurationMinutes} นาที  |  ${totalSlides} สไลด์`
+            idx === 0
+              ? `วิชา: ${courseCode ? `${courseCode} ` : ''}${courseTitle || data.weekLabel}`.trim()
+              : `${s.sectionTag || s.phase} · ${data.weekLabel}`
           ),
           {
             x: 0.65,
-            y: 3.55,
-            w: textWidth,
-            h: 0.5,
+            y: 0.56,
+            w: Math.min(4.55, textWidth - 0.2),
+            h: 0.38,
             fontFace: FONT,
-            fontSize: 15,
-            color: 'E2E8F0',
+            fontSize: 14,
+            color: PRIMARY,
+            bold: true,
+            align: 'center',
+            valign: 'middle',
           }
         );
-      }
 
-      if (imgData) {
-        slide.addShape(pptx.ShapeType.roundRect, {
-          x: 6.05,
-          y: 0.72,
-          w: 3.45,
-          h: 4.05,
-          fill: { color: 'FFFFFF' },
-          line: { color: 'FFFFFF', width: 1.5 },
+        slide.addText(normalizeThaiDigits(s.title), {
+          x: 0.55,
+          y: 1.18,
+          w: textWidth,
+          h: 1.45,
+          fontFace: FONT,
+          fontSize: idx === 0 ? 30 : 26,
+          color: TEXT,
+          bold: true,
+          valign: 'top',
         });
-        slide.addImage({
-          data: imgData,
-          x: 6.13,
-          y: 0.8,
-          w: 3.29,
-          h: 3.48,
-          sizing: { type: 'cover', w: 3.29, h: 3.48 },
+
+        if (s.bulletPoints.length > 0) {
+          const subBullets = s.bulletPoints.slice(0, 3).map((bp) => ({
+            text: normalizeThaiDigits(bp),
+            options: { bullet: true, paraSpaceAfter: 6, color: '334155' },
+          }));
+          slide.addText(subBullets, {
+            x: 0.55,
+            y: 2.75,
+            w: textWidth,
+            h: 2.1,
+            fontFace: FONT,
+            fontSize: BODY_PT,
+            valign: 'top',
+          });
+        } else {
+          slide.addText(
+            normalizeThaiDigits(
+              `${data.weekLabel} · เวลาสอน ${data.totalDurationMinutes} นาที · ${totalSlides} สไลด์`
+            ),
+            {
+              x: 0.55,
+              y: 2.95,
+              w: textWidth,
+              h: 0.9,
+              fontFace: FONT,
+              fontSize: BODY_PT,
+              color: MUTED,
+            }
+          );
+        }
+
+        if (imgData) {
+          // Offset Amber top-right & Blue bottom-left architectural frame
+          slide.addShape(pptx.ShapeType.rect, { x: 6.1, y: 0.42, w: 3.4, h: 1.85, fill: { color: AMBER } });
+          slide.addShape(pptx.ShapeType.rect, { x: 5.75, y: 2.35, w: 3.75, h: 2.52, fill: { color: PRIMARY } });
+          slide.addImage({
+            data: imgData,
+            x: 5.88,
+            y: 0.58,
+            w: 3.48,
+            h: 4.15,
+            sizing: { type: 'cover', w: 3.48, h: 4.15 },
+          });
+        }
+        addTemplateFooter(slide, s, false);
+      } else if (templateId === 'corporate-gray') {
+        // Full-bleed photo + semi-transparent slate overlay band
+        slide.background = { color: SLATE_DARK };
+        if (imgData) {
+          slide.addImage({
+            data: imgData,
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 5.625,
+            sizing: { type: 'cover', w: 10, h: 5.625 },
+          });
+        }
+        slide.addShape(pptx.ShapeType.rect, {
+          x: 0,
+          y: 2.15,
+          w: 10,
+          h: 3.475,
+          fill: { color: SLATE_DARK, transparency: 18 },
         });
         slide.addText(
-          normalizeThaiDigits(s.imageCaption || s.imageCredit || 'ภาพประกอบ CC0'),
+          normalizeThaiDigits(
+            idx === 0
+              ? `${courseCode ? `${courseCode} · ` : ''}${courseTitle || data.weekLabel}`
+              : `${s.sectionTag || s.phase} · ${data.weekLabel}`
+          ),
           {
-            x: 6.15,
-            y: 4.35,
-            w: 3.25,
-            h: 0.34,
+            x: 0.8,
+            y: 2.38,
+            w: 8.4,
+            h: 0.42,
             fontFace: FONT,
-            fontSize: 8.5,
-            color: MUTED,
-            align: 'right',
+            fontSize: 14,
+            color: 'E2E8F0',
+            align: 'center',
+            bold: true,
           }
         );
-      }
+        slide.addText(normalizeThaiDigits(s.title), {
+          x: 0.8,
+          y: 2.86,
+          w: 8.4,
+          h: 1.15,
+          fontFace: FONT,
+          fontSize: idx === 0 ? 30 : 26,
+          color: 'FFFFFF',
+          align: 'center',
+          bold: true,
+          valign: 'middle',
+        });
+        if (s.bulletPoints.length > 0) {
+          slide.addText(normalizeThaiDigits(s.bulletPoints.slice(0, 2).join('  ·  ')), {
+            x: 0.8,
+            y: 4.1,
+            w: 8.4,
+            h: 0.9,
+            fontFace: FONT,
+            fontSize: BODY_PT,
+            color: 'F1F5F9',
+            align: 'center',
+            valign: 'top',
+          });
+        }
+      } else if (templateId === 'tech-seminar') {
+        // Soft ice-blue canvas + bold navy gradient headline + right image
+        slide.background = { color: BG };
+        const textWidth = imgData ? 5.15 : 8.6;
+        slide.addText(
+          normalizeThaiDigits(
+            idx === 0
+              ? `${courseCode || 'SEMINAR'} · ${data.weekLabel}`.toUpperCase()
+              : `${s.phase || s.sectionTag} · ${data.weekLabel}`
+          ),
+          {
+            x: 0.65,
+            y: 0.72,
+            w: textWidth,
+            h: 0.42,
+            fontFace: FONT,
+            fontSize: 14,
+            color: TEXT,
+            bold: true,
+          }
+        );
+        slide.addText(normalizeThaiDigits(s.title), {
+          x: 0.65,
+          y: 1.24,
+          w: textWidth,
+          h: 1.75,
+          fontFace: FONT,
+          fontSize: idx === 0 ? 30 : 26,
+          color: PRIMARY,
+          bold: true,
+          valign: 'top',
+        });
+        if (s.bulletPoints.length > 0) {
+          const subBullets = s.bulletPoints.slice(0, 3).map((bp) => ({
+            text: normalizeThaiDigits(bp),
+            options: { bullet: true, paraSpaceAfter: 6, color: TEXT },
+          }));
+          slide.addText(subBullets, {
+            x: 0.65,
+            y: 3.1,
+            w: textWidth,
+            h: 1.9,
+            fontFace: FONT,
+            fontSize: BODY_PT,
+            valign: 'top',
+          });
+        }
+        if (imgData) {
+          slide.addShape(pptx.ShapeType.roundRect, {
+            x: 6.0,
+            y: 0.68,
+            w: 3.55,
+            h: 4.18,
+            fill: { color: 'FFFFFF' },
+            line: { color: BORDER, width: 1 },
+          });
+          slide.addImage({
+            data: imgData,
+            x: 6.1,
+            y: 0.78,
+            w: 3.35,
+            h: 3.98,
+            sizing: { type: 'cover', w: 3.35, h: 3.98 },
+          });
+        }
+        addTemplateFooter(slide, s, false);
+      } else {
+        // Standard-4phase solid primary cover (headings unchanged, body = 16pt)
+        slide.background = { color: PRIMARY };
+        slide.addShape(pptx.ShapeType.rect, { x: 0, y: 5.28, w: 10, h: 0.345, fill: { color: ACCENT } });
 
-      slide.addText(`${s.slideNumber} / ${totalSlides}`, {
-        x: 8.5,
-        y: 5.32,
-        w: 1.0,
-        h: 0.26,
-        fontFace: FONT,
-        fontSize: 10,
-        color: 'FFFFFF',
-        align: 'right',
-        bold: true,
-      });
-    } else if (layout === 'split-screen') {
-      // SPLIT-SCREEN: 42% LEFT CONTENT PANEL + 58% FULL-HEIGHT PHOTO RIGHT
+        const textWidth = imgData ? 5.15 : 8.6;
+        slide.addText(
+          normalizeThaiDigits(
+            idx === 0
+              ? `${courseCode ? `${courseCode} ` : ''}${courseTitle || data.weekLabel}`.trim()
+              : `${s.phase || s.sectionTag}  ·  ${data.weekLabel}`
+          ),
+          {
+            x: 0.65,
+            y: 0.62,
+            w: textWidth,
+            h: 0.42,
+            fontFace: FONT,
+            fontSize: 14,
+            color: 'E0F2FE',
+            bold: true,
+          }
+        );
+
+        slide.addText(normalizeThaiDigits(s.title), {
+          x: 0.65,
+          y: 1.12,
+          w: textWidth,
+          h: 1.75,
+          fontFace: FONT,
+          fontSize: idx === 0 ? 30 : 26,
+          color: 'FFFFFF',
+          bold: true,
+          valign: 'top',
+        });
+
+        if (s.bulletPoints.length > 0) {
+          const subBullets = s.bulletPoints.slice(0, 4).map((bp) => ({
+            text: normalizeThaiDigits(bp),
+            options: { bullet: true, paraSpaceAfter: 5, color: 'F1F5F9' },
+          }));
+          slide.addText(subBullets, {
+            x: 0.65,
+            y: 2.95,
+            w: textWidth,
+            h: 2.15,
+            fontFace: FONT,
+            fontSize: BODY_PT,
+            valign: 'top',
+          });
+        } else {
+          slide.addText(
+            normalizeThaiDigits(
+              `${data.weekLabel}  |  เวลาสอน ${data.totalDurationMinutes} นาที  |  ${totalSlides} สไลด์`
+            ),
+            {
+              x: 0.65,
+              y: 3.35,
+              w: textWidth,
+              h: 0.6,
+              fontFace: FONT,
+              fontSize: BODY_PT,
+              color: 'E2E8F0',
+            }
+          );
+        }
+
+        if (imgData) {
+          slide.addShape(pptx.ShapeType.roundRect, {
+            x: 6.05,
+            y: 0.72,
+            w: 3.45,
+            h: 4.05,
+            fill: { color: 'FFFFFF' },
+            line: { color: 'FFFFFF', width: 1.5 },
+          });
+          slide.addImage({
+            data: imgData,
+            x: 6.13,
+            y: 0.8,
+            w: 3.29,
+            h: 3.48,
+            sizing: { type: 'cover', w: 3.29, h: 3.48 },
+          });
+          slide.addText(
+            normalizeThaiDigits(s.imageCaption || s.imageCredit || 'ภาพประกอบ CC0'),
+            {
+              x: 6.15,
+              y: 4.35,
+              w: 3.25,
+              h: 0.34,
+              fontFace: FONT,
+              fontSize: 8.5,
+              color: MUTED,
+              align: 'right',
+            }
+          );
+        }
+
+        slide.addText(`${s.slideNumber} / ${totalSlides}`, {
+          x: 8.5,
+          y: 5.32,
+          w: 1.0,
+          h: 0.26,
+          fontFace: FONT,
+          fontSize: 10,
+          color: 'FFFFFF',
+          align: 'right',
+          bold: true,
+        });
+      }
+    } else if (layout === 'card-grid') {
+      // CARD GRID LAYOUT (3-card LO / 6-card Seminar Grid / 4-column Corporate Slate Band)
       slide.background = { color: BG };
-      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 4.35, h: 5.625, fill: { color: SURFACE } });
-      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 0.12, h: 5.625, fill: { color: PRIMARY } });
+      addStandardHeader(slide, s, phaseLabel);
+
+      const items = s.bulletPoints.length > 0 ? s.bulletPoints.slice(0, 6) : [s.title];
+
+      if (templateId === 'corporate-gray') {
+        // Signature 4-column alternating slate horizontal band
+        const cols = Math.min(4, Math.max(2, items.length));
+        const colW = 10 / cols;
+        items.slice(0, cols).forEach((rawItem, cIdx) => {
+          const parsed = parseCardText(rawItem, `ประเด็นที่ ${cIdx + 1}`);
+          const fillCol = cIdx % 2 === 0 ? SLATE_LIGHT : SLATE_DARK;
+          slide.addShape(pptx.ShapeType.rect, {
+            x: cIdx * colW,
+            y: 1.32,
+            w: colW,
+            h: 3.55,
+            fill: { color: fillCol },
+          });
+          slide.addShape(pptx.ShapeType.ellipse, {
+            x: cIdx * colW + colW / 2 - 0.32,
+            y: 1.56,
+            w: 0.64,
+            h: 0.64,
+            fill: { color: fillCol },
+            line: { color: 'FFFFFF', width: 1.5 },
+          });
+          slide.addText(String(cIdx + 1), {
+            x: cIdx * colW + colW / 2 - 0.32,
+            y: 1.56,
+            w: 0.64,
+            h: 0.64,
+            fontFace: FONT,
+            fontSize: 16,
+            color: 'FFFFFF',
+            bold: true,
+            align: 'center',
+            valign: 'middle',
+          });
+          slide.addText(parsed.heading, {
+            x: cIdx * colW + 0.18,
+            y: 2.34,
+            w: colW - 0.36,
+            h: 0.56,
+            fontFace: FONT,
+            fontSize: 14,
+            color: 'FFFFFF',
+            bold: true,
+            align: 'center',
+            valign: 'middle',
+          });
+          slide.addText(parsed.body, {
+            x: cIdx * colW + 0.18,
+            y: 2.94,
+            w: colW - 0.36,
+            h: 1.78,
+            fontFace: FONT,
+            fontSize: BODY_PT,
+            color: 'F8FAFC',
+            align: 'center',
+            valign: 'top',
+          });
+        });
+      } else {
+        // Academic OBE (2-3 crisp cards) or Tech Seminar (up to 6 blue-header cards)
+        const count = items.length;
+        const cols = count <= 2 ? 2 : count === 4 ? 2 : 3;
+        const rows = Math.ceil(count / cols);
+        const startY = 1.12;
+        const availH = 3.9;
+        const gapX = 0.24;
+        const gapY = 0.22;
+        const cardW = (9.0 - gapX * (cols - 1)) / cols;
+        const cardH = (availH - gapY * (rows - 1)) / rows;
+
+        items.forEach((rawItem, idxCard) => {
+          const r = Math.floor(idxCard / cols);
+          const c = idxCard % cols;
+          const x = 0.5 + c * (cardW + gapX);
+          const y = startY + r * (cardH + gapY);
+          const parsed = parseCardText(rawItem, `ประเด็นที่ ${idxCard + 1}`);
+
+          slide.addShape(pptx.ShapeType.roundRect, {
+            x,
+            y,
+            w: cardW,
+            h: cardH,
+            fill: { color: 'FFFFFF' },
+            line: { color: BORDER, width: 1 },
+          });
+
+          if (templateId === 'tech-seminar') {
+            slide.addShape(pptx.ShapeType.rect, {
+              x,
+              y,
+              w: cardW,
+              h: 0.42,
+              fill: { color: PRIMARY },
+            });
+            slide.addText(parsed.heading, {
+              x: x + 0.14,
+              y: y + 0.04,
+              w: cardW - 0.28,
+              h: 0.34,
+              fontFace: FONT,
+              fontSize: 13.5,
+              color: 'FFFFFF',
+              bold: true,
+              valign: 'middle',
+            });
+            slide.addText(parsed.body, {
+              x: x + 0.14,
+              y: y + 0.48,
+              w: cardW - 0.28,
+              h: cardH - 0.56,
+              fontFace: FONT,
+              fontSize: BODY_PT,
+              color: TEXT,
+              valign: 'top',
+            });
+          } else {
+            // Academic OBE / Standard card with top accent dot + bold heading + 16pt body
+            slide.addShape(pptx.ShapeType.ellipse, {
+              x: x + 0.16,
+              y: y + 0.2,
+              w: 0.18,
+              h: 0.18,
+              fill: { color: PRIMARY },
+            });
+            slide.addText(parsed.heading, {
+              x: x + 0.42,
+              y: y + 0.12,
+              w: cardW - 0.54,
+              h: 0.46,
+              fontFace: FONT,
+              fontSize: 14,
+              color: PRIMARY,
+              bold: true,
+              valign: 'middle',
+            });
+            slide.addText(parsed.body, {
+              x: x + 0.18,
+              y: y + 0.64,
+              w: cardW - 0.36,
+              h: cardH - 0.76,
+              fontFace: FONT,
+              fontSize: BODY_PT,
+              color: TEXT,
+              valign: 'top',
+            });
+          }
+        });
+      }
+      addTemplateFooter(slide, s, false);
+    } else if (layout === 'process-steps') {
+      // PROCESS / WORKSHOP STEPS LAYOUT
+      slide.background = { color: BG };
+      addStandardHeader(slide, s, phaseLabel);
+
+      const steps = (s.bulletPoints.length > 0 ? s.bulletPoints : [s.title]).slice(0, 4);
+
+      if (templateId === 'corporate-gray') {
+        // Signature Gray horizontal process ribbon + white circles + 16pt columns below
+        slide.addShape(pptx.ShapeType.rect, {
+          x: 0,
+          y: 1.48,
+          w: 10,
+          h: 1.15,
+          fill: { color: SLATE_DARK },
+        });
+        const cols = Math.max(2, steps.length);
+        const colW = 9.0 / cols;
+        steps.forEach((rawStep, iStep) => {
+          const parsed = parseStepBadge(rawStep, iStep + 1);
+          const cx = 0.5 + iStep * colW + colW / 2;
+          slide.addShape(pptx.ShapeType.ellipse, {
+            x: cx - 0.36,
+            y: 1.69,
+            w: 0.72,
+            h: 0.72,
+            fill: { color: 'FFFFFF' },
+          });
+          slide.addText(String(iStep + 1), {
+            x: cx - 0.36,
+            y: 1.69,
+            w: 0.72,
+            h: 0.72,
+            fontFace: FONT,
+            fontSize: 18,
+            color: SLATE_DARK,
+            bold: true,
+            align: 'center',
+            valign: 'middle',
+          });
+          slide.addText(parsed.stepLabel, {
+            x: 0.5 + iStep * colW + 0.1,
+            y: 2.8,
+            w: colW - 0.2,
+            h: 0.42,
+            fontFace: FONT,
+            fontSize: 14,
+            color: SLATE_DARK,
+            bold: true,
+            align: 'center',
+          });
+          slide.addText(parsed.body, {
+            x: 0.5 + iStep * colW + 0.1,
+            y: 3.24,
+            w: colW - 0.2,
+            h: 1.75,
+            fontFace: FONT,
+            fontSize: BODY_PT,
+            color: TEXT,
+            align: 'center',
+            valign: 'top',
+          });
+        });
+      } else {
+        // 2x2 Workshop Step Cards (Tech Seminar blue cards with white minute circle / Academic rounded cards)
+        const cols = 2;
+        const rows = Math.ceil(steps.length / 2);
+        const gapX = 0.26;
+        const gapY = 0.22;
+        const cardW = (9.0 - gapX) / cols;
+        const cardH = (3.85 - gapY * Math.max(0, rows - 1)) / Math.max(1, rows);
+        const isTech = templateId === 'tech-seminar';
+
+        steps.forEach((rawStep, iStep) => {
+          const r = Math.floor(iStep / 2);
+          const c = iStep % 2;
+          const x = 0.5 + c * (cardW + gapX);
+          const y = 1.12 + r * (cardH + gapY);
+          const parsed = parseStepBadge(rawStep, iStep + 1);
+
+          slide.addShape(pptx.ShapeType.roundRect, {
+            x,
+            y,
+            w: cardW,
+            h: cardH,
+            fill: { color: isTech ? PRIMARY : SURFACE },
+            line: { color: isTech ? PRIMARY : BORDER, width: 1 },
+          });
+          slide.addText(parsed.stepLabel, {
+            x: x + 0.22,
+            y: y + 0.14,
+            w: cardW - 1.35,
+            h: 0.38,
+            fontFace: FONT,
+            fontSize: 14,
+            color: isTech ? 'FFFFFF' : PRIMARY,
+            bold: true,
+          });
+          slide.addText(parsed.body, {
+            x: x + 0.22,
+            y: y + 0.54,
+            w: cardW - 1.35,
+            h: cardH - 0.64,
+            fontFace: FONT,
+            fontSize: BODY_PT,
+            color: isTech ? 'F1F5F9' : TEXT,
+            valign: 'top',
+          });
+          // Circular time / step badge on right
+          slide.addShape(pptx.ShapeType.ellipse, {
+            x: x + cardW - 1.05,
+            y: y + cardH / 2 - 0.44,
+            w: 0.88,
+            h: 0.88,
+            fill: { color: isTech ? 'FFFFFF' : PRIMARY },
+          });
+          slide.addText(parsed.durationBadge, {
+            x: x + cardW - 1.05,
+            y: y + cardH / 2 - 0.44,
+            w: 0.88,
+            h: 0.88,
+            fontFace: FONT,
+            fontSize: 11.5,
+            color: isTech ? DARK_NAVY : 'FFFFFF',
+            bold: true,
+            align: 'center',
+            valign: 'middle',
+          });
+        });
+      }
+      addTemplateFooter(slide, s, false);
+    } else if (layout === 'dark-focus') {
+      // DARK FOCUS / PAIN POINTS / OVERLAPPING SLATE CARD
+      if (templateId === 'corporate-gray') {
+        // Left wide photo + right heading + overlapping dark-slate floating card
+        slide.background = { color: 'FFFFFF' };
+        if (imgData) {
+          slide.addImage({
+            data: imgData,
+            x: 0.45,
+            y: 0.55,
+            w: 5.55,
+            h: 4.35,
+            sizing: { type: 'cover', w: 5.55, h: 4.35 },
+          });
+        } else {
+          slide.addShape(pptx.ShapeType.rect, {
+            x: 0.45,
+            y: 0.55,
+            w: 5.55,
+            h: 4.35,
+            fill: { color: SURFACE },
+          });
+        }
+        slide.addText(normalizeThaiDigits(s.title), {
+          x: 5.75,
+          y: 0.45,
+          w: 3.75,
+          h: 1.05,
+          fontFace: FONT,
+          fontSize: 20,
+          color: SLATE_DARK,
+          bold: true,
+          align: 'center',
+          valign: 'middle',
+        });
+        slide.addShape(pptx.ShapeType.rect, {
+          x: 5.25,
+          y: 1.55,
+          w: 4.25,
+          h: 3.5,
+          fill: { color: SLATE_DARK },
+        });
+        const bulletRows = s.bulletPoints.slice(0, 4).map((bp) => ({
+          text: normalizeThaiDigits(bp),
+          options: { bullet: true, paraSpaceAfter: 8, color: 'FFFFFF' },
+        }));
+        slide.addText(bulletRows.length > 0 ? bulletRows : [{ text: normalizeThaiDigits(s.title) }], {
+          x: 5.5,
+          y: 1.75,
+          w: 3.78,
+          h: 3.12,
+          fontFace: FONT,
+          fontSize: BODY_PT,
+          valign: 'top',
+        });
+        addTemplateFooter(slide, s, false);
+      } else {
+        // Tech Seminar / Academic dark high-contrast bars (like PDF 2 p.6)
+        slide.background = { color: DARK_NAVY };
+        slide.addText(normalizeThaiDigits(s.title), {
+          x: 0.6,
+          y: 0.42,
+          w: 8.8,
+          h: 0.72,
+          fontFace: FONT,
+          fontSize: 24,
+          color: 'FFFFFF',
+          bold: true,
+          align: 'center',
+          valign: 'middle',
+        });
+        const pts = (s.bulletPoints.length > 0 ? s.bulletPoints : [s.title]).slice(0, 4);
+        const barH = pts.length <= 3 ? 0.92 : 0.76;
+        const barGap = pts.length <= 3 ? 0.24 : 0.16;
+        const totalBarsH = pts.length * barH + (pts.length - 1) * barGap;
+        const startY = Math.max(1.28, 1.25 + (3.65 - totalBarsH) / 2);
+
+        pts.forEach((bp, iPt) => {
+          const y = startY + iPt * (barH + barGap);
+          slide.addShape(pptx.ShapeType.roundRect, {
+            x: 1.0,
+            y,
+            w: 8.0,
+            h: barH,
+            fill: { color: 'FFFFFF' },
+          });
+          slide.addText(`•  ${normalizeThaiDigits(bp)}`, {
+            x: 1.28,
+            y: y + 0.08,
+            w: 7.45,
+            h: barH - 0.16,
+            fontFace: FONT,
+            fontSize: BODY_PT,
+            color: DARK_NAVY,
+            bold: true,
+            valign: 'middle',
+          });
+        });
+        addTemplateFooter(slide, s, true);
+      }
+    } else if (layout === 'split-screen') {
+      // SPLIT-SCREEN: 42% LEFT CONTENT PANEL + 58% VISUAL OR NUMBERED LESSONS RIGHT
+      slide.background = { color: BG };
+      const isTech = templateId === 'tech-seminar';
+      slide.addShape(pptx.ShapeType.rect, {
+        x: 0,
+        y: 0,
+        w: 4.35,
+        h: 5.625,
+        fill: { color: isTech ? DARK_NAVY : SURFACE },
+      });
+      if (!isTech) {
+        slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 0.12, h: 5.625, fill: { color: PRIMARY } });
+      }
 
       slide.addText(phaseLabel, {
         x: 0.38,
-        y: 0.36,
+        y: 0.34,
         w: 3.75,
         h: 0.3,
         fontFace: FONT,
         fontSize: 10,
-        color: ACCENT,
+        color: isTech ? '93C5FD' : ACCENT,
         bold: true,
       });
 
       slide.addText(normalizeThaiDigits(s.title), {
         x: 0.38,
-        y: 0.72,
+        y: 0.68,
         w: 3.75,
-        h: 1.05,
+        h: 1.0,
         fontFace: FONT,
         fontSize: 20,
-        color: PRIMARY,
+        color: isTech ? 'FFFFFF' : PRIMARY,
         bold: true,
         valign: 'top',
       });
 
       const bulletRows = s.bulletPoints.slice(0, 5).map((bp) => ({
         text: normalizeThaiDigits(bp),
-        options: { bullet: true, paraSpaceAfter: 9, color: TEXT },
+        options: { bullet: true, paraSpaceAfter: 7, color: isTech ? 'F1F5F9' : TEXT },
       }));
       slide.addText(bulletRows.length > 0 ? bulletRows : [{ text: normalizeThaiDigits(s.title) }], {
         x: 0.38,
-        y: 1.88,
+        y: 1.76,
         w: 3.75,
-        h: 3.15,
+        h: 3.28,
         fontFace: FONT,
-        fontSize: 13.5,
+        fontSize: BODY_PT,
         valign: 'top',
       });
 
@@ -729,14 +1676,14 @@ export async function buildSlidesPptxBlob(
           x: 4.55,
           y: 0.35,
           w: 5.1,
-          h: 4.48,
-          sizing: { type: 'cover', w: 5.1, h: 4.48 },
+          h: 4.42,
+          sizing: { type: 'cover', w: 5.1, h: 4.42 },
         });
         slide.addShape(pptx.ShapeType.rect, {
           x: 4.55,
-          y: 4.86,
+          y: 4.8,
           w: 5.1,
-          h: 0.34,
+          h: 0.32,
           fill: { color: SURFACE },
         });
         slide.addText(
@@ -745,9 +1692,9 @@ export async function buildSlidesPptxBlob(
           ),
           {
             x: 4.65,
-            y: 4.88,
+            y: 4.82,
             w: 4.9,
-            h: 0.3,
+            h: 0.28,
             fontFace: FONT,
             fontSize: 8.5,
             color: MUTED,
@@ -765,206 +1712,154 @@ export async function buildSlidesPptxBlob(
         });
         slide.addText(normalizeThaiDigits(`แนวทางภาพประกอบ\n\n${s.visualCue}`), {
           x: 4.95,
-          y: 1.1,
+          y: 1.0,
           w: 4.3,
-          h: 3.3,
+          h: 3.4,
           fontFace: FONT,
-          fontSize: 14,
+          fontSize: BODY_PT,
           color: MUTED,
           valign: 'middle',
           align: 'center',
         });
       }
 
-      slide.addText(footerLabel, {
-        x: 0.38,
-        y: 5.26,
-        w: 3.7,
-        h: 0.25,
-        fontFace: FONT,
-        fontSize: 9,
-        color: MUTED,
-      });
-      slide.addText(`${s.slideNumber} / ${totalSlides}`, {
-        x: 8.65,
-        y: 5.26,
-        w: 1.0,
-        h: 0.25,
-        fontFace: FONT,
-        fontSize: 9.5,
-        color: MUTED,
-        align: 'right',
-      });
+      addTemplateFooter(slide, s, false);
     } else if (layout === 'big-stat') {
-      // BIG STAT / QUOTE FOCAL LAYOUT
+      // BIG STAT / QUOTE FOCAL LAYOUT (headings unchanged, body = 16pt)
       slide.background = { color: BG };
-      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 10, h: 0.88, fill: { color: SURFACE } });
-      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0.88, w: 10, h: 0.04, fill: { color: ACCENT } });
+      addStandardHeader(slide, s, phaseLabel);
 
-      slide.addText(phaseLabel, {
-        x: 0.5,
-        y: 0.1,
-        w: 8.2,
-        h: 0.24,
-        fontFace: FONT,
-        fontSize: 10,
-        color: ACCENT,
-        bold: true,
-      });
-      slide.addText(normalizeThaiDigits(s.title), {
-        x: 0.5,
-        y: 0.34,
-        w: 8.4,
-        h: 0.46,
-        fontFace: FONT,
-        fontSize: 20,
-        color: PRIMARY,
-        bold: true,
-      });
-
+      const isAcademic = templateId === 'academic-obe';
       // Big Stat Highlight Box
       slide.addShape(pptx.ShapeType.roundRect, {
         x: 0.5,
         y: 1.15,
         w: 4.2,
-        h: 1.8,
-        fill: { color: PRIMARY },
+        h: isAcademic ? 3.85 : 1.78,
+        fill: { color: isAcademic ? SURFACE : PRIMARY },
+        line: isAcademic ? { color: 'BAE6FD', width: 1 } : undefined,
       });
       slide.addText(normalizeThaiDigits(s.bigStatValue || '100%'), {
         x: 0.7,
-        y: 1.28,
+        y: isAcademic ? 1.85 : 1.26,
         w: 3.8,
         h: 0.95,
         fontFace: FONT,
         fontSize: 38,
-        color: 'FFFFFF',
+        color: isAcademic ? PRIMARY : 'FFFFFF',
         bold: true,
         align: 'center',
       });
       slide.addText(normalizeThaiDigits(s.bigStatLabel || s.sectionTag), {
         x: 0.7,
-        y: 2.25,
+        y: isAcademic ? 2.9 : 2.24,
         w: 3.8,
-        h: 0.55,
+        h: 0.7,
         fontFace: FONT,
         fontSize: 13,
-        color: 'E0F2FE',
+        color: isAcademic ? TEXT : 'E0F2FE',
+        bold: isAcademic,
         align: 'center',
       });
 
-      // Supporting bullets below big stat
-      const bulletRows = s.bulletPoints.slice(0, 4).map((bp) => ({
-        text: normalizeThaiDigits(bp),
-        options: { bullet: true, paraSpaceAfter: 7, color: TEXT },
-      }));
-      slide.addText(bulletRows, {
-        x: 0.5,
-        y: 3.12,
-        w: 4.2,
-        h: 1.98,
-        fontFace: FONT,
-        fontSize: 13,
-        valign: 'top',
-      });
-
-      // Right Image or Visual Card
-      if (imgData) {
+      if (isAcademic) {
+        // Right rounded explanation card (like PDF 1 p.5)
         slide.addShape(pptx.ShapeType.roundRect, {
           x: 5.0,
           y: 1.15,
           w: 4.5,
-          h: 3.92,
-          fill: { color: SURFACE },
-          line: { color: BORDER, width: 0.75 },
-        });
-        slide.addImage({
-          data: imgData,
-          x: 5.08,
-          y: 1.23,
-          w: 4.34,
-          h: 3.4,
-          sizing: { type: 'cover', w: 4.34, h: 3.4 },
-        });
-        slide.addText(
-          normalizeThaiDigits([s.imageCaption, s.imageCredit].filter(Boolean).join(' · ')),
-          {
-            x: 5.12,
-            y: 4.68,
-            w: 4.26,
-            h: 0.32,
-            fontFace: FONT,
-            fontSize: 8.5,
-            color: MUTED,
-            align: 'right',
-          }
-        );
-      } else {
-        slide.addShape(pptx.ShapeType.roundRect, {
-          x: 5.0,
-          y: 1.15,
-          w: 4.5,
-          h: 3.92,
-          fill: { color: SURFACE },
+          h: 3.85,
+          fill: { color: 'FFFFFF' },
           line: { color: BORDER, width: 1 },
         });
-        slide.addText(normalizeThaiDigits(s.visualCue), {
+        const bulletRows = s.bulletPoints.slice(0, 4).map((bp) => ({
+          text: normalizeThaiDigits(bp),
+          options: { bullet: true, paraSpaceAfter: 8, color: TEXT },
+        }));
+        slide.addText(bulletRows.length > 0 ? bulletRows : [{ text: normalizeThaiDigits(s.visualCue) }], {
           x: 5.25,
-          y: 1.45,
+          y: 1.42,
           w: 4.0,
-          h: 3.3,
+          h: 3.35,
           fontFace: FONT,
-          fontSize: 14,
-          color: TEXT,
-          valign: 'middle',
-          align: 'center',
+          fontSize: BODY_PT,
+          valign: 'top',
         });
+      } else {
+        // Supporting bullets below big stat (16pt)
+        const bulletRows = s.bulletPoints.slice(0, 4).map((bp) => ({
+          text: normalizeThaiDigits(bp),
+          options: { bullet: true, paraSpaceAfter: 6, color: TEXT },
+        }));
+        slide.addText(bulletRows, {
+          x: 0.5,
+          y: 3.05,
+          w: 4.2,
+          h: 2.02,
+          fontFace: FONT,
+          fontSize: BODY_PT,
+          valign: 'top',
+        });
+
+        // Right Image or Visual Card
+        if (imgData) {
+          slide.addShape(pptx.ShapeType.roundRect, {
+            x: 5.0,
+            y: 1.15,
+            w: 4.5,
+            h: 3.88,
+            fill: { color: SURFACE },
+            line: { color: BORDER, width: 0.75 },
+          });
+          slide.addImage({
+            data: imgData,
+            x: 5.08,
+            y: 1.23,
+            w: 4.34,
+            h: 3.36,
+            sizing: { type: 'cover', w: 4.34, h: 3.36 },
+          });
+          slide.addText(
+            normalizeThaiDigits([s.imageCaption, s.imageCredit].filter(Boolean).join(' · ')),
+            {
+              x: 5.12,
+              y: 4.64,
+              w: 4.26,
+              h: 0.32,
+              fontFace: FONT,
+              fontSize: 8.5,
+              color: MUTED,
+              align: 'right',
+            }
+          );
+        } else {
+          slide.addShape(pptx.ShapeType.roundRect, {
+            x: 5.0,
+            y: 1.15,
+            w: 4.5,
+            h: 3.88,
+            fill: { color: SURFACE },
+            line: { color: BORDER, width: 1 },
+          });
+          slide.addText(normalizeThaiDigits(s.visualCue), {
+            x: 5.25,
+            y: 1.4,
+            w: 4.0,
+            h: 3.35,
+            fontFace: FONT,
+            fontSize: BODY_PT,
+            color: TEXT,
+            valign: 'middle',
+            align: 'center',
+          });
+        }
       }
 
-      slide.addText(footerLabel, {
-        x: 0.5,
-        y: 5.25,
-        w: 7.8,
-        h: 0.25,
-        fontFace: FONT,
-        fontSize: 9,
-        color: MUTED,
-      });
-      slide.addText(`${s.slideNumber} / ${totalSlides}`, {
-        x: 8.5,
-        y: 5.25,
-        w: 1.0,
-        h: 0.25,
-        fontFace: FONT,
-        fontSize: 9.5,
-        color: MUTED,
-        align: 'right',
-      });
+      addTemplateFooter(slide, s, false);
     } else if (layout === 'comparison-table') {
-      // COMPARISON TABLE LAYOUT
+      // COMPARISON TABLE LAYOUT (headers unchanged, reading body text = 16pt)
       slide.background = { color: BG };
-      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 10, h: 0.88, fill: { color: SURFACE } });
-      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0.88, w: 10, h: 0.04, fill: { color: ACCENT } });
-
-      slide.addText(phaseLabel, {
-        x: 0.5,
-        y: 0.1,
-        w: 8.2,
-        h: 0.24,
-        fontFace: FONT,
-        fontSize: 10,
-        color: ACCENT,
-        bold: true,
-      });
-      slide.addText(normalizeThaiDigits(s.title), {
-        x: 0.5,
-        y: 0.34,
-        w: 8.4,
-        h: 0.46,
-        fontFace: FONT,
-        fontSize: 20,
-        color: PRIMARY,
-        bold: true,
-      });
+      addStandardHeader(slide, s, phaseLabel);
 
       const headers =
         s.tableHeaders && s.tableHeaders.length >= 2
@@ -988,19 +1883,19 @@ export async function buildSlidesPptxBlob(
             fill: { color: PRIMARY },
             fontFace: FONT,
             fontSize: 12,
-            margin: 6,
+            margin: 5,
           },
         })),
-        ...rawRows.slice(0, 5).map((row, rIdx) =>
+        ...rawRows.slice(0, 4).map((row, rIdx) =>
           headers.map((_, cIdx) => ({
             text: normalizeThaiDigits(row[cIdx] || '—'),
             options: {
               color: TEXT,
               fill: { color: rIdx % 2 === 0 ? 'FFFFFF' : SURFACE },
               fontFace: FONT,
-              fontSize: 11.5,
+              fontSize: BODY_PT,
               bold: cIdx === 0,
-              margin: 6,
+              margin: 4,
             },
           }))
         ),
@@ -1008,7 +1903,7 @@ export async function buildSlidesPptxBlob(
 
       slide.addTable(tableRows, {
         x: 0.5,
-        y: 1.15,
+        y: 1.12,
         w: 9.0,
         border: { pt: 0.75, color: BORDER },
         valign: 'middle',
@@ -1019,105 +1914,105 @@ export async function buildSlidesPptxBlob(
           normalizeThaiDigits(`สรุปสำคัญ: ${s.bulletPoints.slice(0, 2).join('  |  ')}`),
           {
             x: 0.5,
-            y: 4.55,
+            y: 4.46,
             w: 9.0,
-            h: 0.55,
+            h: 0.58,
             fontFace: FONT,
-            fontSize: 12,
+            fontSize: BODY_PT,
             color: PRIMARY,
             bold: true,
           }
         );
       }
 
-      slide.addText(footerLabel, {
-        x: 0.5,
-        y: 5.25,
-        w: 7.8,
-        h: 0.25,
-        fontFace: FONT,
-        fontSize: 9,
-        color: MUTED,
-      });
-      slide.addText(`${s.slideNumber} / ${totalSlides}`, {
-        x: 8.5,
-        y: 5.25,
-        w: 1.0,
-        h: 0.25,
-        fontFace: FONT,
-        fontSize: 9.5,
-        color: MUTED,
-        align: 'right',
-      });
+      addTemplateFooter(slide, s, false);
     } else {
-      // TWO-COLUMN (DEFAULT): 40% TEXT LEFT + 60% CC0 PHOTO & WHITESPACE RIGHT
+      // TWO-COLUMN (DEFAULT): 16pt BODY TEXT + CC0 PHOTO (Corporate Gray flips image left / text right)
       slide.background = { color: BG };
-      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 10, h: 0.9, fill: { color: SURFACE } });
-      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0.9, w: 10, h: 0.04, fill: { color: ACCENT } });
+      addStandardHeader(slide, s, phaseLabel);
 
-      slide.addText(phaseLabel, {
-        x: 0.5,
-        y: 0.1,
-        w: 8.2,
-        h: 0.24,
-        fontFace: FONT,
-        fontSize: 10,
-        color: ACCENT,
-        bold: true,
-      });
-      slide.addText(normalizeThaiDigits(s.title), {
-        x: 0.5,
-        y: 0.35,
-        w: 8.4,
-        h: 0.48,
-        fontFace: FONT,
-        fontSize: 20,
-        color: PRIMARY,
-        bold: true,
-      });
+      const isGray = templateId === 'corporate-gray';
+      const isAcademic = templateId === 'academic-obe';
 
-      // Left 40% Text Column
-      const bulletRows = s.bulletPoints.slice(0, 5).map((bp) => ({
+      // Extract TL;DR callout if present in academic-obe
+      let mainBullets = s.bulletPoints.slice(0, 5);
+      let tldrLine = '';
+      if (isAcademic && mainBullets.length >= 2) {
+        const last = mainBullets[mainBullets.length - 1];
+        if (/^(สาระสำคัญ|TL;DR|สรุป)/i.test(last)) {
+          tldrLine = last;
+          mainBullets = mainBullets.slice(0, -1);
+        }
+      }
+
+      const textX = isGray ? 5.1 : 0.5;
+      const textW = isGray ? 4.4 : 4.25;
+      const mediaX = isGray ? 0.5 : 4.98;
+      const mediaW = isGray ? 4.35 : 4.52;
+
+      const bulletRows = mainBullets.map((bp) => ({
         text: normalizeThaiDigits(bp),
-        options: { bullet: true, paraSpaceAfter: 10, color: TEXT },
+        options: { bullet: true, paraSpaceAfter: 8, color: TEXT },
       }));
       slide.addText(bulletRows.length > 0 ? bulletRows : [{ text: normalizeThaiDigits(s.title) }], {
-        x: 0.5,
-        y: 1.2,
-        w: 4.15,
-        h: 3.85,
+        x: textX,
+        y: 1.16,
+        w: textW,
+        h: tldrLine ? 2.85 : 3.85,
         fontFace: FONT,
-        fontSize: 14,
+        fontSize: BODY_PT,
         valign: 'top',
       });
 
-      // Right 60% Image & Whitespace Column
+      if (tldrLine) {
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: textX,
+          y: 4.1,
+          w: textW,
+          h: 0.88,
+          fill: { color: SURFACE },
+          line: { color: 'BAE6FD', width: 1 },
+        });
+        slide.addText(normalizeThaiDigits(tldrLine), {
+          x: textX + 0.14,
+          y: 4.16,
+          w: textW - 0.28,
+          h: 0.76,
+          fontFace: FONT,
+          fontSize: BODY_PT,
+          color: PRIMARY,
+          bold: true,
+          valign: 'middle',
+        });
+      }
+
+      // Media Column
       if (imgData) {
         slide.addShape(pptx.ShapeType.roundRect, {
-          x: 4.95,
-          y: 1.18,
-          w: 4.55,
-          h: 3.88,
+          x: mediaX,
+          y: 1.16,
+          w: mediaW,
+          h: 3.84,
           fill: { color: SURFACE },
           line: { color: BORDER, width: 0.75 },
         });
         slide.addImage({
           data: imgData,
-          x: 5.03,
-          y: 1.26,
-          w: 4.39,
-          h: 3.36,
-          sizing: { type: 'cover', w: 4.39, h: 3.36 },
+          x: mediaX + 0.08,
+          y: 1.24,
+          w: mediaW - 0.16,
+          h: 3.34,
+          sizing: { type: 'cover', w: mediaW - 0.16, h: 3.34 },
         });
         slide.addText(
           normalizeThaiDigits(
             [s.imageCaption, s.imageCredit].filter(Boolean).join(' · ') || 'ภาพประกอบ CC0'
           ),
           {
-            x: 5.08,
-            y: 4.68,
-            w: 4.3,
-            h: 0.32,
+            x: mediaX + 0.12,
+            y: 4.64,
+            w: mediaW - 0.24,
+            h: 0.3,
             fontFace: FONT,
             fontSize: 8.5,
             color: MUTED,
@@ -1126,17 +2021,17 @@ export async function buildSlidesPptxBlob(
         );
       } else {
         slide.addShape(pptx.ShapeType.roundRect, {
-          x: 4.95,
-          y: 1.18,
-          w: 4.55,
-          h: 3.88,
+          x: mediaX,
+          y: 1.16,
+          w: mediaW,
+          h: 3.84,
           fill: { color: SURFACE },
           line: { color: BORDER, width: 1 },
         });
         slide.addText('Visual Cue / แนวทางกราฟิก 16:9', {
-          x: 5.2,
-          y: 1.4,
-          w: 4.05,
+          x: mediaX + 0.22,
+          y: 1.38,
+          w: mediaW - 0.44,
           h: 0.35,
           fontFace: FONT,
           fontSize: 12,
@@ -1144,36 +2039,18 @@ export async function buildSlidesPptxBlob(
           bold: true,
         });
         slide.addText(normalizeThaiDigits(s.visualCue || 'จัดวางแผนภาพสรุปแนวคิด'), {
-          x: 5.2,
-          y: 1.85,
-          w: 4.05,
-          h: 2.95,
+          x: mediaX + 0.22,
+          y: 1.82,
+          w: mediaW - 0.44,
+          h: 2.98,
           fontFace: FONT,
-          fontSize: 13.5,
+          fontSize: BODY_PT,
           color: TEXT,
           valign: 'top',
         });
       }
 
-      slide.addText(footerLabel, {
-        x: 0.5,
-        y: 5.25,
-        w: 7.8,
-        h: 0.25,
-        fontFace: FONT,
-        fontSize: 9,
-        color: MUTED,
-      });
-      slide.addText(`${s.slideNumber} / ${totalSlides}`, {
-        x: 8.5,
-        y: 5.25,
-        w: 1.0,
-        h: 0.25,
-        fontFace: FONT,
-        fontSize: 9.5,
-        color: MUTED,
-        align: 'right',
-      });
+      addTemplateFooter(slide, s, false);
     }
 
     if (s.speakerNotes) {

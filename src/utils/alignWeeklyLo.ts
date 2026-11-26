@@ -44,6 +44,9 @@ export function findMatchingTqfWeeklyLos(
   rowIndex: number,
   tqfWeeklyPlan?: TqfWeeklyPlanItem[]
 ): { los: string[]; matchedFromTqf: boolean; matchedWeeks: string[] } {
+  if (row.customLearningOutcomes) {
+    return { los: row.learningOutcomes || [], matchedFromTqf: false, matchedWeeks: [] };
+  }
   if (!tqfWeeklyPlan || tqfWeeklyPlan.length === 0) {
     return { los: row.learningOutcomes || [], matchedFromTqf: false, matchedWeeks: [] };
   }

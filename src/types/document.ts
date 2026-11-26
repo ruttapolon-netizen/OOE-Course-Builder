@@ -17,6 +17,8 @@ export interface TqfWeeklyPlanItem {
   week: string;
   topic: string;
   learningOutcomes: string[];
+  learningOutcomeSource?: 'document' | 'document_recheck' | 'bloom_generated';
+  bloomTaxonomyLevel?: string;
   hours: string;
   activitiesAndMedia: string;
   instructor: string;
@@ -120,6 +122,7 @@ export interface SyllabusScheduleItem {
   readings: string;
   instructor: string;
   learningOutcomes?: string[];
+  customLearningOutcomes?: boolean;
 }
 
 export interface SyllabusGradingComponent {

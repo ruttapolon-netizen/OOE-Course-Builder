@@ -46,6 +46,7 @@ import type {
   WeekTextbookRecord,
   WeeklyObeAnalysisRow,
 } from '../types/document';
+import JSZip from 'jszip';
 import { downloadTextFile } from '../utils/exportHelpers';
 import {
   DEFAULT_DRIVE_FOLDER_ID,
@@ -54,9 +55,11 @@ import {
   buildDriveFolderUrl,
   clearCachedGoogleAccessToken,
   deleteGoogleDriveFile,
-  ensureCourseWeekDriveFolder,
+  ensureCourseStageDriveFolder,
+  exportGoogleDocAsBlob,
   extractDriveFolderId,
   getCachedGoogleAccessToken,
+  getStageDriveSubfolderName,
   normalizeDriveFolderInput,
   signInWithGoogleDrive,
   signOutGoogleDrive,
@@ -67,6 +70,7 @@ import {
 import { fetchApiJson, pollApiJob } from '../utils/apiClient';
 import { parseUploadedProjectJson, type ParsedUploadedProject } from '../utils/projectFile';
 import { normalizeThaiAcademicMarkdown } from '../utils/thaiTypography';
+import { sanitizeStage5ExportText } from '../utils/exportUtils';
 import { AcademicMarkdown, type FigureRegenerateRequest } from './AcademicMarkdown';
 
 import type {
@@ -98,12 +102,20 @@ interface TextbookStudioProps {
     savedAt: string;
     mode: 'all' | 'active';
   }) => void;
+  stage5DriveRecords?: Array<{
+    fileId: string;
+    name: string;
+    webViewLink: string;
+    savedAt: string;
+    weekNumber?: number;
+  }>;
+  onDriveDocDeleted?: (fileId: string) => void;
   onApproveAllGeneratedWeeks?: () => void;
   approvedWeeksCount?: number;
 }
 
 interface PendingDriveUpload {
-  mode: 'all' | 'active';
+  mode: 'all' | 'active' | 'merged-parts';
   title: string;
   folderId: string;
   saveToMyDriveRoot: boolean;
@@ -313,7 +325,7 @@ async function markdownWithIllustrationsToWordHtml(
   markdown: string,
   illustrations: TextbookIllustration[] = []
 ): Promise<string> {
-  const normalizedMarkdown = normalizeThaiAcademicMarkdown(markdown);
+  const normalizedMarkdown = normalizeThaiAcademicMarkdown(sanitizeStage5ExportText(markdown));
   const lines = normalizedMarkdown.replace(/\r\n/g, '\n').split('\n');
   const htmlParts: string[] = [];
   let i = 0;
@@ -771,6 +783,8 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
   sharedDriveRootFolderId,
   sharedCourseFolderName,
   onDriveDocUploaded,
+  stage5DriveRecords,
+  onDriveDocDeleted,
   onApproveAllGeneratedWeeks,
   approvedWeeksCount = 0,
 }) => {
@@ -841,9 +855,13 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       sharedCourseFolderName?.trim() ||
       tqf.generalInfo.courseCode?.trim() ||
       syllabus.courseInfo.courseCode?.trim() ||
-      'COURSE'
+      'รายวิชาทั่วไป'
     );
   }, [sharedCourseFolderName, tqf.generalInfo.courseCode, syllabus.courseInfo.courseCode]);
+
+  const stage5DriveSubfolderName =
+    getStageDriveSubfolderName(5) || '03-สร้างเอกสารประกอบการสอนประจำสัปดาห์';
+  const stage5DriveFolderPath = `${courseFolderName} / ${stage5DriveSubfolderName}`;
 
   const courseDisplay = useMemo(() => {
     const code = syllabus.courseInfo.courseCode || tqf.generalInfo.courseCode;
@@ -1025,6 +1043,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     | 'all-weeks-batch'
     | 'exporting'
     | 'uploading-gdrive'
+    | 'downloading-gdrive'
     | 'deleting-gdrive'
   >('idle');
   const [activeChapterNum, setActiveChapterNum] = useState<number | null>(null);
@@ -1055,6 +1074,28 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
   const [uploadedGoogleDocs, setUploadedGoogleDocs] = useState<UploadedGoogleDocEntry[]>(
     generatedTextbook?.uploadedGoogleDocs ?? []
   );
+  const allStage5GoogleDocs = useMemo<UploadedGoogleDocEntry[]>(() => {
+    const merged: UploadedGoogleDocEntry[] = [];
+    const seenIds = new Set<string>();
+    for (const doc of uploadedGoogleDocs) {
+      if (!doc.id || seenIds.has(doc.id)) continue;
+      seenIds.add(doc.id);
+      merged.push(doc);
+    }
+    for (const rec of stage5DriveRecords || []) {
+      if (!rec.fileId || seenIds.has(rec.fileId)) continue;
+      seenIds.add(rec.fileId);
+      merged.push({
+        id: rec.fileId,
+        name: rec.name,
+        webViewLink: rec.webViewLink,
+        folderId: null,
+        uploadedAt: rec.savedAt,
+        mode: rec.weekNumber === undefined ? 'all' : 'active',
+      });
+    }
+    return merged;
+  }, [uploadedGoogleDocs, stage5DriveRecords]);
   const [copiedDocLinkId, setCopiedDocLinkId] = useState<string | null>(null);
   const [pendingDriveDelete, setPendingDriveDelete] = useState<UploadedGoogleDocEntry | null>(null);
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
@@ -1970,15 +2011,35 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     });
 
     const updatedBlueprint: TextbookBlueprintData = existingSub?.blueprint
-      ? {
-          ...existingSub.blueprint,
-          title: title.trim() || existingSub.blueprint.title,
-          blueprintMarkdown,
-          chapters: existingSub.blueprint.chapters.map((ch) => {
+      ? (() => {
+          const existingChapters = existingSub.blueprint.chapters.map((ch) => {
             const matchSec = updatedSections.find((s) => s.number === ch.chapterNumber);
             return matchSec ? { ...ch, title: matchSec.title } : ch;
-          }),
-        }
+          });
+          const existingNums = new Set(existingChapters.map((ch) => ch.chapterNumber));
+          const extraChapters = updatedSections
+            .filter((s) => !existingNums.has(s.number))
+            .map((s) => ({
+              chapterNumber: s.number,
+              title: s.title,
+              targetPages: s.targetPages || 4,
+              targetWords: Math.max(1500, s.wordCount || 1600),
+              subtopicsCovered: [config.activeSubtopicTitle],
+              isFinalSection: false,
+            }));
+          const mergedChapters = [...existingChapters, ...extraChapters].sort(
+            (a, b) => a.chapterNumber - b.chapterNumber
+          );
+          return {
+            ...existingSub.blueprint,
+            title: title.trim() || existingSub.blueprint.title,
+            blueprintMarkdown,
+            chapters: mergedChapters.map((ch, idx) => ({
+              ...ch,
+              isFinalSection: idx === mergedChapters.length - 1,
+            })),
+          };
+        })()
       : {
           title: title.trim() || `ตำราประกอบการสอน: ${config.activeSubtopicTitle}`,
           subtitle: `${config.courseLabel} · ${config.weekLabel} · หัวข้อย่อยที่ ${subtopicIndex + 1}`,
@@ -2174,7 +2235,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
             sec.illustrations || []
           );
           secHtmlParts.push(
-            `<article class="a4-section-break"><h2>${escapeHtml(sec.title)}</h2>${secBody}</article>`
+            `<article class="a4-section-break"><h2>${escapeHtml(sanitizeStage5ExportText(sec.title))}</h2>${secBody}</article>`
           );
         }
 
@@ -2182,7 +2243,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
           `<section class="a4-section-break">` +
             `<header style="border-bottom:2px solid #0f172a; padding-bottom:10pt; margin-bottom:14pt;">` +
             `<div style="font-family:'Kanit', sans-serif; font-size:12pt; color:#1e3a8a; font-weight:bold; text-align:left;">${escapeHtml(wkLabel)} · ${escapeHtml(wkTopic)}</div>` +
-            `<h1>${escapeHtml(rec.blueprint.title)}</h1>` +
+            `<h1>${escapeHtml(sanitizeStage5ExportText(rec.blueprint.title))}</h1>` +
             `<p class="no-indent" style="font-family:'Kanit', sans-serif; font-size:12pt; font-weight:bold; color:#334155;">หัวข้อย่อยที่ ${rec.subtopicIndex + 1}: ${escapeHtml(rec.subtopicTitle)}</p>` +
             `</header>` +
             `<h2>ส่วนที่ 1: โครงร่างเอกสาร แผนผังจำนวนหน้า และแผนภาพประกอบ</h2>` +
@@ -2222,15 +2283,15 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
         sec.illustrations || []
       );
       secHtmlParts.push(
-        `<article class="a4-section-break"><h2>${escapeHtml(sec.title)}</h2>${secBody}</article>`
+        `<article class="a4-section-break"><h2>${escapeHtml(sanitizeStage5ExportText(sec.title))}</h2>${secBody}</article>`
       );
     }
 
     const bodyHtml =
       `<header style="border-bottom:2px solid #0f172a; padding-bottom:10pt; margin-bottom:14pt;">` +
       `<div style="font-family:'Kanit', sans-serif; font-size:12pt; color:#1e3a8a; font-weight:bold; text-align:left;">${escapeHtml(blueprint.weekLabel)} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1}</div>` +
-      `<h1>${escapeHtml(blueprint.title)}</h1>` +
-      `<p class="no-indent" style="font-family:'Kanit', sans-serif; font-size:12pt; color:#334155;">${escapeHtml(blueprint.subtitle)}</p>` +
+      `<h1>${escapeHtml(sanitizeStage5ExportText(blueprint.title))}</h1>` +
+      `<p class="no-indent" style="font-family:'Kanit', sans-serif; font-size:12pt; color:#334155;">${escapeHtml(sanitizeStage5ExportText(blueprint.subtitle))}</p>` +
       `</header>` +
       `<h2>ส่วนที่ 1: โครงร่างเอกสาร แผนผังจำนวนหน้า และแผนภาพประกอบ</h2>` +
       bpHtml +
@@ -2244,6 +2305,66 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       title: docTitle,
       safeFileName: `ตำราคำสอน_${safeWeek}_หัวข้อย่อยที่_${safeActiveSubtopicIdx + 1}_A4.doc`,
       html: docHtml,
+    };
+  };
+
+  // Shared HTML builder merging Part 1, Part 2, Part 3 (and any additional parts 4+) from the table into ONE single Google Docs file
+  const buildMergedPartsWordHtmlPayload = async (): Promise<{
+    title: string;
+    safeFileName: string;
+    html: string;
+    partCount: number;
+    partLabels: string;
+  } | null> => {
+    if (!blueprint) return null;
+    const sortedSections = [...sections].sort((a, b) => a.number - b.number);
+    if (sortedSections.length === 0) return null;
+
+    const secHtmlParts: string[] = [];
+    for (let idx = 0; idx < sortedSections.length; idx++) {
+      const sec = sortedSections[idx];
+      const cleanSecTitle = sanitizeStage5ExportText(sec.title);
+      const hasPartPrefix = /^\s*ส่วนที่\s*\d+/i.test(cleanSecTitle);
+      const headingText = hasPartPrefix
+        ? cleanSecTitle
+        : `ส่วนที่ ${sec.number}: ${cleanSecTitle}`;
+      const secBody = await markdownWithIllustrationsToWordHtml(
+        sec.markdown,
+        sec.illustrations || []
+      );
+      secHtmlParts.push(
+        `<article${idx > 0 ? ' class="a4-section-break"' : ''}>` +
+          `<h2>${escapeHtml(headingText)}</h2>` +
+          secBody +
+          `</article>`
+      );
+    }
+
+    const partLabels = sortedSections.map((s) => `ส่วนที่ ${s.number}`).join(', ');
+    const weekLabelStr =
+      activeConfig?.weekLabel || currentWeekRecord.weekLabel || `สัปดาห์ที่ ${selectedWeekIndex + 1}`;
+    const safeWeek = weekLabelStr.replace(/[^\wก-๙-]+/g, '_');
+    const cleanBpTitle = sanitizeStage5ExportText(blueprint.title);
+    const cleanBpSubtitle = sanitizeStage5ExportText(blueprint.subtitle);
+
+    const bodyHtml =
+      `<header style="border-bottom:2px solid #0f172a; padding-bottom:10pt; margin-bottom:14pt;">` +
+      `<div style="font-family:'Kanit', sans-serif; font-size:12pt; color:#1e3a8a; font-weight:bold; text-align:left;">${escapeHtml(weekLabelStr)} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1} · รวมเอกสารฉบับเต็มครบทั้ง ${sortedSections.length} ส่วน (${escapeHtml(partLabels)})</div>` +
+      `<h1>${escapeHtml(cleanBpTitle)}</h1>` +
+      (cleanBpSubtitle
+        ? `<p class="no-indent" style="font-family:'Kanit', sans-serif; font-size:12pt; color:#334155;">${escapeHtml(cleanBpSubtitle)}</p>`
+        : '') +
+      `</header>` +
+      secHtmlParts.join('\n');
+
+    const docTitle = `${weekLabelStr} - ${cleanBpTitle} (รวมครบ ${sortedSections.length} ส่วน)`;
+    const docHtml = wrapWordDocumentHtml(docTitle, bodyHtml);
+    return {
+      title: docTitle,
+      safeFileName: `เอกสารประกอบการสอน_${safeWeek}_รวมครบ_${sortedSections.length}_ส่วน_A4.doc`,
+      html: docHtml,
+      partCount: sortedSections.length,
+      partLabels,
     };
   };
 
@@ -2350,14 +2471,18 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     }
   };
 
-  const handleRequestSendToGoogleDocs = async (mode: 'all' | 'active') => {
+  const handleRequestSendToGoogleDocs = async (mode: 'all' | 'active' | 'merged-parts') => {
     setErrorMessage(null);
     if (mode === 'all' && courseStats.generatedSubtopics === 0) {
       setErrorMessage('ยังไม่มีเนื้อหาตำราที่สร้างไว้ กรุณาสร้างเอกสารอย่างน้อย 1 หัวข้อย่อยก่อนส่งไป Google Docs');
       return;
     }
-    if (mode === 'active' && !blueprint) {
+    if ((mode === 'active' || mode === 'merged-parts') && !blueprint) {
       setErrorMessage('หัวข้อย่อยนี้ยังไม่มีเนื้อหา กรุณาสร้างเนื้อหาก่อนส่งไป Google Docs');
+      return;
+    }
+    if (mode === 'merged-parts' && sections.length === 0) {
+      setErrorMessage('ยังไม่มีเนื้อหาส่วนที่เขียนเสร็จในตาราง กรุณาเขียนอย่างน้อย 1 ส่วนก่อนส่งไป Google Docs');
       return;
     }
 
@@ -2369,15 +2494,23 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     }
 
     const folderId = resolvedDriveFolderId || DEFAULT_DRIVE_FOLDER_ID;
+    const sortedParts = [...sections].sort((a, b) => a.number - b.number);
+    const partLabelsText = sortedParts.map((s) => `ส่วนที่ ${s.number}`).join(', ');
+    const weekLabelStr = activeConfig?.weekLabel || currentWeekRecord.weekLabel;
+
     const defaultTitle =
       mode === 'all'
         ? `เอกสารคำสอนทั้งหมดทุกสัปดาห์ - ${courseDisplay}`
-        : `${activeConfig?.weekLabel || currentWeekRecord.weekLabel} หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1} - ${blueprint?.title || activeSubtopicTitle}`;
+        : mode === 'merged-parts'
+          ? `${weekLabelStr} - ${blueprint?.title || activeSubtopicTitle} (รวมครบ ${sortedParts.length} ส่วน)`
+          : `${weekLabelStr} หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1} - ${blueprint?.title || activeSubtopicTitle}`;
 
     const summaryText =
       mode === 'all'
         ? `เอกสารคำสอนรวม ${courseStats.startedWeeks} สัปดาห์ · ${courseStats.generatedSubtopics} หัวข้อย่อย (ประมาณ ${courseStats.totalPages} หน้า A4 · ${courseStats.totalImages} ภาพประกอบ)`
-        : `${currentWeekRecord.weekLabel} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1}: ${activeSubtopicTitle} (${sections.length} ตอน · ${totalIllustrationsActive} ภาพประกอบ)`;
+        : mode === 'merged-parts'
+          ? `รวมเนื้อหาตามตารางครบทั้ง ${sortedParts.length} ส่วน (${partLabelsText}) เป็นเอกสาร Google Docs ไฟล์เดียว · ≈ ${estimatedPagesDisplay} หน้า A4 · ${totalIllustrationsActive} ภาพประกอบ`
+          : `${currentWeekRecord.weekLabel} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1}: ${activeSubtopicTitle} (${sections.length} ตอน · ${totalIllustrationsActive} ภาพประกอบ)`;
 
     setPendingDriveUpload({
       mode,
@@ -2405,14 +2538,18 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     setStageMessage(
       uploadRequest.mode === 'all'
         ? 'กำลังรวบรวมเอกสารทุกสัปดาห์ แปลงภาพประกอบ และสร้างไฟล์ Google Docs บน Google Drive...'
-        : 'กำลังแปลงเนื้อหาและภาพประกอบของหัวข้อย่อยนี้ และสร้างไฟล์ Google Docs บน Google Drive...'
+        : uploadRequest.mode === 'merged-parts'
+          ? `กำลังรวมเนื้อหาทุกส่วน (${sections.length} ส่วน) และภาพประกอบทั้งหมดเป็นเอกสาร Google Docs ไฟล์เดียว...`
+          : 'กำลังแปลงเนื้อหาและภาพประกอบของหัวข้อย่อยนี้ และสร้างไฟล์ Google Docs บน Google Drive...'
     );
 
     try {
       const payload =
         uploadRequest.mode === 'all'
           ? await buildAllWeeksWordHtmlPayload()
-          : await buildActiveSubtopicWordHtmlPayload();
+          : uploadRequest.mode === 'merged-parts'
+            ? await buildMergedPartsWordHtmlPayload()
+            : await buildActiveSubtopicWordHtmlPayload();
 
       if (!payload) {
         throw new Error('ไม่พบเนื้อหาเอกสารสำหรับส่งไปยัง Google Drive');
@@ -2424,12 +2561,12 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       let targetFolderPath = 'My Drive';
 
       if (!uploadRequest.saveToMyDriveRoot) {
-        // Save into the exact same course folder (`Root Folder / รหัสวิชา`) as Stages 3 and 4
-        const ensured = await ensureCourseWeekDriveFolder({
+        // Save into `Root Folder / <Course> / 03-สร้างเอกสารประกอบการสอนประจำสัปดาห์`
+        const ensured = await ensureCourseStageDriveFolder({
           accessToken,
           rootFolderId: rootTargetFolderId,
           courseFolderName,
-          weekFolderName: null,
+          stageNumber: 5,
         });
         targetFolderId = ensured.folderId;
         targetFolderPath = ensured.folderPath;
@@ -2442,9 +2579,10 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
         folderId: targetFolderId,
       });
 
+      const entryMode: 'all' | 'active' = uploadRequest.mode === 'all' ? 'all' : 'active';
       const entry: UploadedGoogleDocEntry = {
         ...createdDoc,
-        mode: uploadRequest.mode,
+        mode: entryMode,
       };
 
       const nextDocs = [entry, ...uploadedGoogleDocs];
@@ -2462,10 +2600,10 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
         webViewLink: createdDoc.webViewLink,
         folderPath: targetFolderPath,
         savedAt: createdDoc.uploadedAt,
-        mode: uploadRequest.mode,
+        mode: entryMode,
       });
       setSavedNotice(
-        `ส่งเอกสาร "${entry.name}" ไปยังโฟลเดอร์ "${targetFolderPath}" (ที่เดียวกับขั้นตอนที่ 3 และ 4) เป็น Google Docs เรียบร้อยแล้ว`
+        `ส่งเอกสาร "${entry.name}" ไปยังโฟลเดอร์ "${targetFolderPath}" เป็น Google Docs เรียบร้อยแล้ว`
       );
       setTimeout(() => {
         gdocsResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -2485,6 +2623,139 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     }
   };
 
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  // Download ALL documents sent to Google Docs in one click (no need to pick individual sections)
+  const handleDownloadAllUploadedGoogleDocs = async (format: 'docx' | 'pdf' = 'docx') => {
+    if (allStage5GoogleDocs.length === 0) {
+      setErrorMessage('ยังไม่มีเอกสารที่ส่งไปยัง Google Docs กรุณาส่งเอกสารไป Google Docs ก่อนดาวน์โหลด');
+      return;
+    }
+
+    setErrorMessage(null);
+    setSavedNotice(null);
+
+    let accessToken = getCachedGoogleAccessToken();
+    if (!accessToken) {
+      accessToken = await handleSignInGoogle(false);
+      if (!accessToken) return;
+    }
+
+    const ext = format === 'pdf' ? 'pdf' : 'docx';
+    const total = allStage5GoogleDocs.length;
+
+    setBusyMode('downloading-gdrive');
+    setBatchProgressText('');
+    setBatchProgressPercent(0);
+    setStageMessage(
+      total === 1
+        ? `กำลังดาวน์โหลดเอกสารจาก Google Docs (.${ext}): "${allStage5GoogleDocs[0].name}"...`
+        : `กำลังดาวน์โหลดเอกสารทั้งหมดที่ส่งไป Google Docs (${total} ไฟล์ .${ext}) รวมเป็นไฟล์เดียว...`
+    );
+
+    try {
+      if (total === 1) {
+        const doc = allStage5GoogleDocs[0];
+        const blob = await exportGoogleDocAsBlob({
+          accessToken,
+          fileId: doc.id,
+          format,
+        });
+        const safeName =
+          (doc.name || 'เอกสาร_Google_Docs').replace(/[\\/:*?"<>|]+/g, '_').trim().slice(0, 120) ||
+          'เอกสาร_Google_Docs';
+        triggerBlobDownload(blob, `${safeName}.${ext}`);
+        setSavedNotice(`ดาวน์โหลดเอกสาร "${doc.name}" จาก Google Docs (.${ext}) เรียบร้อยแล้ว`);
+        return;
+      }
+
+      const zip = new JSZip();
+      const usedNames = new Set<string>();
+      const failedDocs: string[] = [];
+      let downloadedCount = 0;
+
+      for (let i = 0; i < total; i++) {
+        const doc = allStage5GoogleDocs[i];
+        setBatchProgressText(`กำลังดึงไฟล์ที่ ${i + 1}/${total} จาก Google Docs: ${doc.name}`);
+        setBatchProgressPercent(Math.round((i / total) * 90));
+        try {
+          const blob = await exportGoogleDocAsBlob({
+            accessToken,
+            fileId: doc.id,
+            format,
+          });
+          const prefix = String(i + 1).padStart(2, '0');
+          const cleanBase =
+            (doc.name || `เอกสาร_${prefix}`).replace(/[\\/:*?"<>|]+/g, '_').trim().slice(0, 100) ||
+            `เอกสาร_${prefix}`;
+          let entryName = `${prefix}_${cleanBase}.${ext}`;
+          let dup = 2;
+          while (usedNames.has(entryName.toLowerCase())) {
+            entryName = `${prefix}_${cleanBase}_${dup}.${ext}`;
+            dup++;
+          }
+          usedNames.add(entryName.toLowerCase());
+          zip.file(entryName, blob);
+          downloadedCount++;
+        } catch (err) {
+          if (err instanceof GoogleDriveUploadError && err.code === 'UNAUTHENTICATED') {
+            throw err;
+          }
+          failedDocs.push(doc.name);
+        }
+      }
+
+      if (downloadedCount === 0) {
+        throw new Error(
+          'ไม่สามารถดาวน์โหลดไฟล์ใดจาก Google Docs ได้ กรุณาตรวจสอบว่าไฟล์ยังอยู่บน Google Drive และบัญชี @spu.ac.th มีสิทธิ์เข้าถึง'
+        );
+      }
+
+      setBatchProgressText(`กำลังรวมไฟล์ทั้งหมด ${downloadedCount} ไฟล์เป็นไฟล์ .zip...`);
+      setBatchProgressPercent(95);
+      const zipBlob = await zip.generateAsync({ type: 'blob' });
+      const safeCourse = courseDisplay.replace(/[^\wก-๙-]+/g, '_').slice(0, 48) || 'course';
+      triggerBlobDownload(
+        zipBlob,
+        `เอกสารทั้งหมดที่ส่งไป_Google_Docs_${safeCourse}_${ext}.zip`
+      );
+      setBatchProgressPercent(100);
+
+      if (failedDocs.length > 0) {
+        setSavedNotice(
+          `ดาวน์โหลดเอกสารที่ส่งไป Google Docs สำเร็จ ${downloadedCount}/${total} ไฟล์ (รวมเป็น .zip แล้ว) — ไม่พบหรือไม่สามารถดึง ${failedDocs.length} ไฟล์: ${failedDocs.join(', ')}`
+        );
+      } else {
+        setSavedNotice(
+          `ดาวน์โหลดเอกสารทั้งหมดที่ส่งไป Google Docs ครบทั้ง ${downloadedCount} ไฟล์ (.${ext} ในไฟล์ .zip) เรียบร้อยแล้ว`
+        );
+      }
+    } catch (err) {
+      if (err instanceof GoogleDriveUploadError && err.code === 'UNAUTHENTICATED') {
+        clearCachedGoogleAccessToken();
+        setHasGoogleToken(false);
+      }
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'เกิดข้อผิดพลาดระหว่างดาวน์โหลดเอกสารจาก Google Docs'
+      );
+    } finally {
+      setBusyMode('idle');
+      setBatchProgressText('');
+      setBatchProgressPercent(0);
+    }
+  };
+
   const handleCopyGoogleDocLink = async (doc: UploadedGoogleDocEntry) => {
     try {
       await navigator.clipboard.writeText(doc.webViewLink);
@@ -2500,6 +2771,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
   const handleDeleteGoogleDocLinkOnly = (doc: UploadedGoogleDocEntry) => {
     const nextDocs = uploadedGoogleDocs.filter((item) => item.id !== doc.id);
     setUploadedGoogleDocs(nextDocs);
+    onDriveDocDeleted?.(doc.id);
     syncToParent(
       { ...weekRecords, [selectedWeekIndex]: currentWeekRecord },
       selectedWeekIndex,
@@ -2538,6 +2810,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
       const nextDocs = uploadedGoogleDocs.filter((item) => item.id !== doc.id);
       setUploadedGoogleDocs(nextDocs);
+      onDriveDocDeleted?.(doc.id);
       syncToParent(
         { ...weekRecords, [selectedWeekIndex]: currentWeekRecord },
         selectedWeekIndex,
@@ -2841,39 +3114,6 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
           {/* Master All-Weeks Actions */}
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              disabled={isBusy || weeksList.length === 0}
-              onClick={() => void handleGenerateAllWeeks()}
-              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white bg-teal-600 rounded-lg hover:bg-teal-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {busyMode === 'all-weeks-batch' ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>กำลังสร้างครบทุกสัปดาห์...</span>
-                </>
-              ) : (
-                <>
-                  <Play className="w-4 h-4" />
-                  <span>สร้างเอกสารประกอบการสอนทุกสัปดาห์ ({weeksList.length} สัปดาห์)</span>
-                </>
-              )}
-            </button>
-
-            {busyMode === 'all-weeks-batch' && (
-              <button
-                type="button"
-                onClick={() => {
-                  stopRequestedRef.current = true;
-                  setStageMessage('กำลังหยุดชั่วคราวหลังจบตอนปัจจุบัน (ข้อมูลที่สร้างแล้วจะถูกเก็บไว้ครบ)...');
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs sm:text-sm font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Square className="w-3.5 h-3.5" />
-                <span>หยุดชั่วคราว</span>
-              </button>
-            )}
-
             {onApproveAllGeneratedWeeks && courseStats.startedWeeks > 0 && (
               <button
                 type="button"
@@ -2919,15 +3159,24 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
               <span>ส่งทั้งหมดไป Google Docs</span>
             </button>
 
-            <button
-              type="button"
-              disabled={isBusy || courseStats.generatedSubtopics === 0}
-              onClick={handleDownloadAllDocumentsMarkdown}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <FileText className="w-3.5 h-3.5" />
-              <span>ทั้งหมด (.md)</span>
-            </button>
+            {allStage5GoogleDocs.length > 0 && (
+              <button
+                type="button"
+                disabled={isBusy || isSigningInGoogle}
+                onClick={() => void handleDownloadAllUploadedGoogleDocs('docx')}
+                title="ดาวน์โหลดเอกสารทั้งหมดที่ส่งไป Google Docs ในครั้งเดียวโดยไม่ต้องเลือกทีละส่วน"
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+              >
+                {busyMode === 'downloading-gdrive' ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Download className="w-4 h-4" />
+                )}
+                <span>
+                  ดาวน์โหลดทั้งหมดที่ส่งไป Google Docs ({allStage5GoogleDocs.length})
+                </span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -3355,8 +3604,8 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
           <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-3 gap-y-1">
             <span>
-              โฟลเดอร์บันทึกปลายทาง (เดียวกับขั้นตอนที่ 3 และ 4):{' '}
-              <strong className="text-slate-900">{courseFolderName}</strong>
+              โฟลเดอร์บันทึกปลายทาง:{' '}
+              <strong className="text-slate-900">{stage5DriveFolderPath}</strong>
             </span>
             <span className="font-mono tabular-nums text-slate-500">
               (Root Folder ID:{' '}
@@ -3368,16 +3617,47 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
           </div>
 
           {/* Returned Google Docs URL Result Cards */}
-          {uploadedGoogleDocs.length > 0 && (
+          {allStage5GoogleDocs.length > 0 && (
             <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-lg space-y-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                 <div className="flex items-center gap-2 text-xs font-semibold text-emerald-900">
                   <Link2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                  <span>ลิงก์เอกสาร Google Docs ที่สร้างและส่งกลับ ({uploadedGoogleDocs.length} รายการ)</span>
+                  <span>
+                    ลิงก์เอกสาร Google Docs ที่สร้างและส่งกลับ ({allStage5GoogleDocs.length} รายการ)
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isBusy || isSigningInGoogle}
+                    onClick={() => void handleDownloadAllUploadedGoogleDocs('docx')}
+                    title="ดาวน์โหลดเอกสารทั้งหมดที่ส่งไป Google Docs ในครั้งเดียวโดยไม่ต้องเลือกทีละส่วน"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 rounded-md hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap cursor-pointer tabular-nums"
+                  >
+                    {busyMode === 'downloading-gdrive' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      ดาวน์โหลดทั้งหมดที่ส่งไป Google Docs ({allStage5GoogleDocs.length} ไฟล์
+                      {allStage5GoogleDocs.length > 1 ? ' .zip/.docx' : ' .docx'})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy || isSigningInGoogle}
+                    onClick={() => void handleDownloadAllUploadedGoogleDocs('pdf')}
+                    title="ดาวน์โหลดเอกสารทั้งหมดที่ส่งไป Google Docs เป็นไฟล์ PDF ในครั้งเดียว"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-900 bg-white border border-emerald-300 rounded-md hover:bg-emerald-100/70 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>ดาวน์โหลดทั้งหมด (.pdf)</span>
+                  </button>
                 </div>
               </div>
               <div className="space-y-2.5">
-                {uploadedGoogleDocs.map((doc) => (
+                {allStage5GoogleDocs.map((doc) => (
                   <div
                     key={doc.id}
                     className="p-3 bg-white border border-emerald-200/80 rounded-lg flex flex-col lg:flex-row lg:items-center justify-between gap-3"
@@ -3846,25 +4126,6 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={isBusy || weeksList.length === 0}
-                onClick={() => void handleGenerateAllWeeks()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-teal-600 rounded-lg hover:bg-teal-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {busyMode === 'all-weeks-batch' ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>กำลังสร้างทุกสัปดาห์...</span>
-                  </>
-                ) : (
-                  <>
-                    <Layers className="w-3.5 h-3.5" />
-                    <span>สร้างเอกสารทุกสัปดาห์ ({weeksList.length} สัปดาห์)</span>
-                  </>
-                )}
-              </button>
-
               <button
                 type="button"
                 disabled={isBusy}
@@ -4372,94 +4633,124 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                 <span>ส่งไป Google Docs</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>พิมพ์ / PDF</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleDownloadActiveMarkdown}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>.md</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleCopyActive}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {copiedAll ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-                <span>{copiedAll ? 'คัดลอกแล้ว' : 'คัดลอก'}</span>
-              </button>
+              {allStage5GoogleDocs.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isBusy || isSigningInGoogle}
+                  onClick={() => void handleDownloadAllUploadedGoogleDocs('docx')}
+                  title="ดาวน์โหลดเอกสารทั้งหมดที่ส่งไป Google Docs ในครั้งเดียวโดยไม่ต้องเลือกทีละส่วน"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+                >
+                  {busyMode === 'downloading-gdrive' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    ดาวน์โหลดทั้งหมดที่ส่งไป Google Docs ({allStage5GoogleDocs.length})
+                  </span>
+                </button>
+              )}
             </div>
           </div>
 
-          {/* 3-Part Generation Table (Step 3 of Workflow) */}
-          <div className="space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="text-xs text-slate-600">
-                {completedChapterCount === 0
-                  ? `ยืนยันโครงร่าง ${blueprint.targetPages} หน้า A4 และแผนการสอน 90 นาทีนี้ เพื่อเริ่มเขียนเนื้อหาฉบับเต็มส่วนที่ 1 หรือไม่?`
-                  : nextPendingChapter
-                    ? `เขียนแล้ว ${completedChapterCount}/${totalChapterCount} ส่วน (${totalIllustrationsActive} ภาพประกอบ) — กด "ต่อ" เพื่อเขียน "${nextPendingChapter.title}" หรือไม่?`
-                    : `เขียนเอกสารฉบับเต็มครบทั้ง ${totalChapterCount} ส่วนแล้ว (≈ ${estimatedPagesDisplay} หน้า A4 · ${totalIllustrationsActive} ภาพประกอบ · อ้างอิง APA 7th ≥ 10 แหล่ง)`}
-              </div>
+          {/* 3-Part (or More) Generation Table (Step 3 of Workflow) */}
+          {(() => {
+            const extraSectionChapters = sections
+              .filter((s) => !blueprint.chapters.some((ch) => ch.chapterNumber === s.number))
+              .map((s) => ({
+                chapterNumber: s.number,
+                title: s.title,
+                targetPages: s.targetPages || 4,
+                targetWords: Math.max(1500, s.wordCount || 1600),
+                subtopicsCovered: [] as string[],
+                isFinalSection: false,
+              }));
+            const tableChapters = [...blueprint.chapters, ...extraSectionChapters].sort(
+              (a, b) => a.chapterNumber - b.chapterNumber
+            );
+            const sortedWrittenSections = [...sections].sort((a, b) => a.number - b.number);
+            const mergedPartLabel =
+              sortedWrittenSections.length > 0
+                ? sortedWrittenSections.map((s) => `ส่วนที่ ${s.number}`).join(', ')
+                : '';
 
-              {nextPendingChapter && (
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void handleGenerateChapter(nextPendingChapter.chapterNumber)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <BookOpen className="w-3.5 h-3.5" />
-                    <span>
-                      {completedChapterCount === 0
-                        ? 'ยืนยันและเขียนส่วนที่ 1'
-                        : `ต่อ: เขียนส่วนที่ ${nextPendingChapter.chapterNumber}`}
-                    </span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
+            return (
+              <div className="space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="text-xs text-slate-600">
+                    {completedChapterCount === 0
+                      ? `ยืนยันโครงร่าง ${blueprint.targetPages} หน้า A4 และแผนการสอน 90 นาทีนี้ เพื่อเริ่มเขียนเนื้อหาฉบับเต็มส่วนที่ 1 หรือไม่?`
+                      : nextPendingChapter
+                        ? `เขียนแล้ว ${completedChapterCount}/${tableChapters.length} ส่วน (${totalIllustrationsActive} ภาพประกอบ) — กด "ต่อ" เพื่อเขียน "${nextPendingChapter.title}" หรือไม่?`
+                        : `เขียนเอกสารฉบับเต็มครบทั้ง ${tableChapters.length} ส่วนแล้ว (≈ ${estimatedPagesDisplay} หน้า A4 · ${totalIllustrationsActive} ภาพประกอบ · อ้างอิง APA 7th ≥ 10 แหล่ง)`}
+                  </div>
 
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void handleGenerateFullSubtopic(safeActiveSubtopicIdx, false)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <Play className="w-3.5 h-3.5" />
-                    <span>เขียนต่อจนครบทุกส่วน</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {sortedWrittenSections.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={isBusy || isSigningInGoogle}
+                        onClick={() => void handleRequestSendToGoogleDocs('merged-parts')}
+                        title={`รวม ${mergedPartLabel} ทั้งหมดเป็นเอกสาร Google Docs ไฟล์เดียวกัน`}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer tabular-nums"
+                      >
+                        {busyMode === 'uploading-gdrive' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <CloudUpload className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          ส่งไป Google Docs ทั้งหมดรวมไฟล์เดียว ({sortedWrittenSections.length} ส่วน)
+                        </span>
+                      </button>
+                    )}
+
+                    {nextPendingChapter && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleGenerateChapter(nextPendingChapter.chapterNumber)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          <BookOpen className="w-3.5 h-3.5" />
+                          <span>
+                            {completedChapterCount === 0
+                              ? 'ยืนยันและเขียนส่วนที่ 1'
+                              : `ต่อ: เขียนส่วนที่ ${nextPendingChapter.chapterNumber}`}
+                          </span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleGenerateFullSubtopic(safeActiveSubtopicIdx, false)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          <span>เขียนต่อจนครบทุกส่วน</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
-              )}
-            </div>
 
-            <div className="overflow-x-auto border border-slate-200 rounded-lg">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-medium">
-                    <th className="py-2.5 px-3 w-20 whitespace-nowrap">ส่วนที่</th>
-                    <th className="py-2.5 px-3">โครงสร้างบทเรียนและองค์ประกอบในแต่ละส่วน</th>
-                    <th className="py-2.5 px-3 w-24 text-right whitespace-nowrap">โควตาหน้า</th>
-                    <th className="py-2.5 px-3 w-24 text-right whitespace-nowrap">ภาพประกอบ</th>
-                    <th className="py-2.5 px-3 w-40 whitespace-nowrap">สถานะ</th>
-                    <th className="py-2.5 px-3 w-44 text-right whitespace-nowrap">ดำเนินการ</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {blueprint.chapters.map((ch) => {
+                <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-medium">
+                        <th className="py-2.5 px-3 w-20 whitespace-nowrap">ส่วนที่</th>
+                        <th className="py-2.5 px-3">โครงสร้างบทเรียนและองค์ประกอบในแต่ละส่วน</th>
+                        <th className="py-2.5 px-3 w-24 text-right whitespace-nowrap">โควตาหน้า</th>
+                        <th className="py-2.5 px-3 w-24 text-right whitespace-nowrap">ภาพประกอบ</th>
+                        <th className="py-2.5 px-3 w-40 whitespace-nowrap">สถานะ</th>
+                        <th className="py-2.5 px-3 w-44 text-right whitespace-nowrap">ดำเนินการ</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {tableChapters.map((ch) => {
                     const written = sections.find((s) => s.number === ch.chapterNumber);
                     const isGeneratingThis = activeChapterNum === ch.chapterNumber;
                     return (
@@ -4541,7 +4832,29 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                 </tbody>
               </table>
             </div>
+            {sortedWrittenSections.length > 0 && (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3.5 py-2.5 bg-emerald-50/70 border border-emerald-200 rounded-lg text-xs">
+                <span className="text-emerald-900">
+                  พร้อมรวม <strong className="font-semibold">{mergedPartLabel}</strong> ทั้งหมด ({sortedWrittenSections.length} ส่วน) เป็นเอกสาร Google Docs ไฟล์เดียวกัน
+                </span>
+                <button
+                  type="button"
+                  disabled={isBusy || isSigningInGoogle}
+                  onClick={() => void handleRequestSendToGoogleDocs('merged-parts')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 rounded-md hover:bg-emerald-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                >
+                  {busyMode === 'uploading-gdrive' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CloudUpload className="w-3.5 h-3.5" />
+                  )}
+                  <span>ส่งรวมทั้งหมดไป Google Docs (ไฟล์เดียว)</span>
+                </button>
+              </div>
+            )}
           </div>
+            );
+          })()}
 
           {/* Quick section jump links */}
           <nav className="pt-3 border-t border-slate-200 flex items-center gap-4 overflow-x-auto text-xs font-medium text-slate-600 pb-1">
@@ -4804,12 +5117,12 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                   </div>
                 )}
                 <div>
-                  <span className="font-semibold text-slate-800">โฟลเดอร์ปลายทาง (ที่เดียวกับขั้นตอนที่ 3 และ 4): </span>
+                  <span className="font-semibold text-slate-800">โฟลเดอร์ปลายทาง: </span>
                   {pendingDriveUpload.saveToMyDriveRoot ? (
                     <span>My Drive (หน้าหลักของฉัน)</span>
                   ) : (
                     <span>
-                      <strong className="text-slate-900">{courseFolderName}</strong>{' '}
+                      <strong className="text-slate-900">{stage5DriveFolderPath}</strong>{' '}
                       <span className="text-slate-500">ภายใต้ </span>
                       <a
                         href={buildDriveFolderUrl(pendingDriveUpload.folderId)}

@@ -5,7 +5,11 @@ import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { analyzeCloLoSloAlignment } from './server/cloLoSloAnalyzer.ts';
-import { extractSyllabusDocument, extractTqfDocument } from './server/extractors.ts';
+import {
+  ensureTqfWeeklyLearningOutcomes,
+  extractSyllabusDocument,
+  extractTqfDocument,
+} from './server/extractors.ts';
 import { hasGeminiApiKey } from './server/geminiClient.ts';
 import {
   generateSingleIllustration,
@@ -16,6 +20,7 @@ import {
 import {
   generateStage3CloLoSloMapping,
   generateStage4CourseOutline,
+  generateStage6Outline,
   generateStage6Slides,
   generateStage7LessonPlan,
   generateStage8PrePostTest,
@@ -25,19 +30,22 @@ import {
   reviseStageContentWithAI,
 } from './server/studioGenerator.ts';
 import { fetchSafeImageAsDataUrl, searchCc0Images } from './server/cc0Images.ts';
-import type {
-  SlideDesignConfig,
-  Stage3MappingData,
-  Stage4CourseOutlineData,
-  Stage6SlidesData,
-  Stage8QuestionConfig,
-  StageNumber,
-  SyllabusExtractedData,
-  TextbookBlueprintData,
-  TextbookGeneratedData,
-  TextbookInputConfig,
-  TqfExtractedData,
-  TqfWeeklyPlanItem,
+import {
+  STAGE6_MAX_SLIDES,
+  STAGE6_MIN_SLIDES,
+  type SlideDesignConfig,
+  type SlideOutlineTemplateId,
+  type Stage3MappingData,
+  type Stage4CourseOutlineData,
+  type Stage6SlidesData,
+  type Stage8QuestionConfig,
+  type StageNumber,
+  type SyllabusExtractedData,
+  type TextbookBlueprintData,
+  type TextbookGeneratedData,
+  type TextbookInputConfig,
+  type TqfExtractedData,
+  type TqfWeeklyPlanItem,
 } from './src/types/studio.ts';
 
 dotenv.config();
@@ -245,6 +253,94 @@ app.post('/api/extract/tqf', optionalSingleFileUpload, (req, res) => {
     stage: job.stage,
     fileName: originalName,
     fileSize,
+  });
+});
+
+app.post('/api/tqf/ensure-weekly-lo', optionalSingleFileUpload, (req, res) => {
+  cleanupOldJobs();
+
+  let tqfData: TqfExtractedData | null = null;
+  const rawTqfData = req.body?.tqfData;
+  if (rawTqfData && typeof rawTqfData === 'object' && !Array.isArray(rawTqfData)) {
+    tqfData = rawTqfData as TqfExtractedData;
+  } else if (typeof rawTqfData === 'string' && rawTqfData.trim()) {
+    try {
+      const parsed = JSON.parse(rawTqfData);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        tqfData = parsed as TqfExtractedData;
+      }
+    } catch {
+      res.status(400).json({ error: 'รูปแบบข้อมูล มคอ.3 ไม่ถูกต้อง (JSON ไม่สมบูรณ์)' });
+      return;
+    }
+  }
+
+  if (
+    !tqfData ||
+    !tqfData.teachingAndAssessmentPlan ||
+    !Array.isArray(tqfData.teachingAndAssessmentPlan.weeklyPlan) ||
+    tqfData.teachingAndAssessmentPlan.weeklyPlan.length === 0
+  ) {
+    res.status(400).json({ error: 'ไม่พบข้อมูลแผนการสอนรายสัปดาห์ใน มคอ.3 สำหรับตรวจสอบ LO ประจำสัปดาห์' });
+    return;
+  }
+
+  const resolved = resolveUploadedFile(req);
+  if (resolved && 'error' in resolved) {
+    res.status(resolved.status).json({ error: resolved.error });
+    return;
+  }
+
+  const uploadedFile = resolved ? resolved.file : undefined;
+  const jobId = crypto.randomUUID();
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'tqf',
+    status: 'processing',
+    stage: uploadedFile
+      ? 'กำลังตรวจสอบเอกสาร มคอ.3 ซ้ำเพื่อค้นหา LO ประจำสัปดาห์...'
+      : 'กำลังวิเคราะห์และสร้าง CLO ประจำสัปดาห์ตามหลักการ Bloom\'s Taxonomy...',
+    fileName: uploadedFile?.originalName || 'tqf_weekly_lo.json',
+    fileSize: uploadedFile?.fileSize || 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void ensureTqfWeeklyLearningOutcomes(tqfData, {
+    fileBuffer: uploadedFile?.buffer,
+    mimeType: uploadedFile?.mimeType,
+    fileName: uploadedFile?.originalName,
+    onStage: (stage) => {
+      const current = jobs.get(jobId);
+      if (current && current.status === 'processing') {
+        current.stage = stage;
+      }
+    },
+  })
+    .then((updated) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = 'ตรวจสอบ LO และสร้าง CLO ประจำสัปดาห์ตาม Bloom\'s Taxonomy เสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = updated;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error =
+          err instanceof Error
+            ? err.message
+            : 'เกิดข้อผิดพลาดระหว่างตรวจสอบ LO และสร้าง CLO ประจำสัปดาห์';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
   });
 });
 
@@ -815,6 +911,54 @@ app.get('/api/studio/stage6-image-proxy', async (req, res) => {
   }
 });
 
+app.post('/api/studio/stage6-outline', (req, res) => {
+  const body = req.body as {
+    tqfData?: TqfExtractedData | null;
+    syllabusData?: SyllabusExtractedData | null;
+    stage3Mapping?: Stage3MappingData | null;
+    stage4Outline?: Stage4CourseOutlineData | null;
+    weekNumber?: number;
+    targetSlideCount?: number;
+    outlineTemplateId?: SlideOutlineTemplateId;
+    customWeekTitle?: string;
+    customSubtopics?: string[];
+    customSourceText?: string;
+    audience?: string;
+    bloomLevels?: string[];
+  };
+  if (!body?.weekNumber) {
+    res.status(400).json({ error: 'กรุณาเลือกสัปดาห์การสอนก่อนร่างโครงร่างสไลด์ (Outline)' });
+    return;
+  }
+  const slideCount = Math.min(
+    STAGE6_MAX_SLIDES,
+    Math.max(STAGE6_MIN_SLIDES, Number(body.targetSlideCount) || 26)
+  );
+  const templateId: SlideOutlineTemplateId = body.outlineTemplateId || 'academic-obe';
+  startStudioAsyncJob(
+    res,
+    `week_${body.weekNumber}_outline.json`,
+    `กำลังร่างโครงร่างสไลด์ (Outline) จำนวน ${slideCount} หน้า สำหรับสัปดาห์ที่ ${body.weekNumber}...`,
+    (onStage) =>
+      generateStage6Outline({
+        tqf: body.tqfData ?? null,
+        syllabus: body.syllabusData ?? null,
+        stage3: body.stage3Mapping ?? null,
+        stage4: body.stage4Outline ?? null,
+        weekNumber: body.weekNumber!,
+        targetSlideCount: slideCount,
+        outlineTemplateId: templateId,
+        customWeekTitle: body.customWeekTitle,
+        customSubtopics: body.customSubtopics,
+        customSourceText: body.customSourceText,
+        audience: body.audience,
+        bloomLevels: body.bloomLevels,
+        onStage,
+      }),
+    'เกิดข้อผิดพลาดในการร่างโครงร่างสไลด์ (Outline)'
+  );
+});
+
 app.post('/api/studio/stage6-slides', (req, res) => {
   const body = req.body as {
     tqfData?: TqfExtractedData | null;
@@ -837,8 +981,8 @@ app.post('/api/studio/stage6-slides', (req, res) => {
     return;
   }
   const slideCount = Math.min(
-    60,
-    Math.max(5, Number(body.designConfig?.targetSlideCount || body.targetSlideCount) || 26)
+    STAGE6_MAX_SLIDES,
+    Math.max(STAGE6_MIN_SLIDES, Number(body.designConfig?.targetSlideCount || body.targetSlideCount) || 26)
   );
   startStudioAsyncJob(
     res,
