@@ -5,10 +5,7 @@ import type {
   CloLoSloUnlinkedItem,
 } from '../src/types/document.ts';
 
-import { getGeminiClient } from './geminiClient.ts';
-
-const PRIMARY_MODEL = 'gemini-4-hydrogen';
-const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+import { generateWithResilientFallback, getGeminiClient } from './geminiClient.ts';
 
 function getAiClient(): GoogleGenAI {
   return getGeminiClient();
@@ -216,50 +213,18 @@ ${input.rawInputText.trim()}
 
 โปรดวิเคราะห์ข้อมูลข้างต้นตามหลักเกณฑ์ทั้งหมดอย่างเคร่งครัด ห้ามสร้างรหัสหรือข้อความผลลัพธ์การเรียนรู้ที่ไม่มีอยู่ในข้อมูลต้นฉบับ รักษาถ้อยคำต้นฉบับให้ตรงกันทุกแถว และคืนค่าเป็น JSON ตามโครงสร้างที่กำหนด`;
 
-  const attempts: Array<{ model: string; level: ThinkingLevel; label: string; delayMs: number }> = [
-    {
-      model: PRIMARY_MODEL,
-      level: ThinkingLevel.LOW,
-      label: 'กำลังตรวจสอบนิยามและจับคู่ความสัมพันธ์ระหว่าง CLO, LO และ SLO...',
-      delayMs: 1200,
+  return generateWithResilientFallback<CloLoSloAnalysisData>({
+    ai,
+    contents: prompt,
+    baseConfig: {
+      systemInstruction: CLO_LO_SLO_SYSTEM_INSTRUCTION,
+      responseMimeType: 'application/json',
+      responseSchema: cloLoSloResponseSchema,
     },
-    {
-      model: PRIMARY_MODEL,
-      level: ThinkingLevel.LOW,
-      label: 'กำลังเชื่อมต่อโมเดลหลักอีกครั้งเพื่อวิเคราะห์ CLO / LO / SLO...',
-      delayMs: 1800,
-    },
-    {
-      model: FALLBACK_MODEL,
-      level: ThinkingLevel.MEDIUM,
-      label: 'กำลังวิเคราะห์ความสัมพันธ์ CLO, LO และ SLO ด้วยโมเดลสำรอง...',
-      delayMs: 2000,
-    },
-    {
-      model: FALLBACK_MODEL,
-      level: ThinkingLevel.LOW,
-      label: 'กำลังลองวิเคราะห์ด้วยโมเดลสำรองอีกครั้ง...',
-      delayMs: 0,
-    },
-  ];
-
-  let lastError: unknown;
-  for (let i = 0; i < attempts.length; i++) {
-    const { model, level, label, delayMs } = attempts[i];
-    onStage?.(label);
-
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          systemInstruction: CLO_LO_SLO_SYSTEM_INSTRUCTION,
-          thinkingConfig: { thinkingLevel: level },
-          responseMimeType: 'application/json',
-          responseSchema: cloLoSloResponseSchema,
-        },
-      });
-
+    stageLabel: 'กำลังตรวจสอบนิยามและจับคู่ความสัมพันธ์ระหว่าง CLO, LO และ SLO...',
+    onStage,
+    logTag: 'cloLoSloAnalyzer',
+    parseResponse: (response) => {
       const parsed = parseJsonResponse<Partial<CloLoSloAnalysisData>>(response.text);
       const nowIso = new Date().toISOString();
 
@@ -325,18 +290,6 @@ ${input.rawInputText.trim()}
         recommendations,
         analyzedAt: nowIso,
       };
-    } catch (err) {
-      lastError = err;
-      const raw = err instanceof Error ? err.message : String(err);
-      console.warn(`[cloLoSloAnalyzer] attempt ${i + 1} (${model}) failed:`, raw.slice(0, 260));
-      if (i === attempts.length - 1) {
-        throw err;
-      }
-      if (delayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
-      }
-    }
-  }
-
-  throw lastError;
+    },
+  });
 }

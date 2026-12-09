@@ -1,5 +1,7 @@
 import PptxGenJS from 'pptxgenjs';
 import {
+  formatKsecSummaryLabel,
+  getEffectiveCloLoSloKsecMatrix,
   SLIDE_THEME_PRESETS,
   STAGE6_BODY_FONT_SIZE_PT,
   type SlideOutlineTemplateId,
@@ -249,6 +251,14 @@ export function buildStage3Export(data: Stage3MappingData, courseLabel: string):
     )
     .join('');
 
+  const relationshipMatrix = getEffectiveCloLoSloKsecMatrix(data);
+  const relationshipMatrixHtmlRows = relationshipMatrix
+    .map(
+      (r) =>
+        `<tr><td><strong>${escapeHtml(r.clo)}</strong></td><td>${escapeHtml(r.lo)}</td><td>${escapeHtml(r.slo)}</td><td style="text-align:center;">${r.ksecK ? '✓' : '-'}</td><td style="text-align:center;">${r.ksecS ? '✓' : '-'}</td><td style="text-align:center;">${r.ksecE ? '✓' : '-'}</td><td style="text-align:center;">${r.ksecC ? '✓' : '-'}</td><td>${escapeHtml(formatKsecSummaryLabel(r))}</td><td>${escapeHtml(r.relatedWeek || '-')}${r.assessmentMethod ? `<br/><em>การประเมิน: ${escapeHtml(r.assessmentMethod)}</em>` : ''}</td></tr>`
+    )
+    .join('');
+
   const cloRows = data.clos
     .map(
       (c) =>
@@ -290,28 +300,46 @@ export function buildStage3Export(data: Stage3MappingData, courseLabel: string):
   const bodyHtml = `
     <h2>1. ข้อมูลสรุปรายวิชา</h2>
     <p class="body-para">${escapeHtml(data.courseSummary)}</p>
-    <h2>2. ตารางวิเคราะห์ CLO, LO และ SLO ตามกรอบ KSEC (พ.ศ. 2565)</h2>
+    <h2>2. ตารางความสัมพันธ์ CLO – LO – SLO – KSEC</h2>
+    ${
+      relationshipMatrixHtmlRows
+        ? `<table><thead><tr><th>CLO (ผลลัพธ์การเรียนรู้รายวิชา)</th><th>LO (ผลลัพธ์การเรียนรู้ระดับหน่วย)</th><th>SLO (ผลลัพธ์การเรียนรู้เฉพาะ)</th><th>K</th><th>S</th><th>E</th><th>C</th><th>สรุปมิติ KSEC</th><th>สัปดาห์ที่สอน / การประเมินผล</th></tr></thead><tbody>${relationshipMatrixHtmlRows}</tbody></table>`
+        : '<p class="body-para">-</p>'
+    }
+    <h2>3. ตารางวิเคราะห์ CLO, LO และ SLO ตามกรอบ KSEC (พ.ศ. 2565)</h2>
     ${ksecRows ? `<table><thead><tr><th>KSEC</th><th>CLO</th><th>LO</th><th>SLO</th><th>แผนการสอนรายสัปดาห์</th></tr></thead><tbody>${ksecRows}</tbody></table>` : ''}
-    <h3>2.1 รายละเอียดตาราง CLO</h3>
+    <h3>3.1 รายละเอียดตาราง CLO</h3>
     <table><thead><tr><th>รหัส</th><th>ด้าน KSEC</th><th>คำอธิบาย CLO</th><th>PLO</th><th>น้ำหนักคะแนน</th><th>สัปดาห์ประเมิน</th></tr></thead><tbody>${cloRows}</tbody></table>
-    <h3>2.2 รายละเอียดตาราง LO</h3>
+    <h3>3.2 รายละเอียดตาราง LO</h3>
     <table><thead><tr><th>รหัส</th><th>ด้าน KSEC</th><th>คำอธิบาย LO</th><th>CLO ที่เชื่อมโยง</th></tr></thead><tbody>${loRows}</tbody></table>
-    <h3>2.3 รายละเอียดตาราง SLO</h3>
+    <h3>3.3 รายละเอียดตาราง SLO</h3>
     <table><thead><tr><th>สัปดาห์</th><th>รหัส SLO</th><th>ด้าน KSEC</th><th>ระดับ Bloom</th><th>คำอธิบาย SLO ที่วัดผลได้</th><th>LO ที่เชื่อมโยง</th></tr></thead><tbody>${sloRows}</tbody></table>
-    <h2>3. ตาราง Mapping แผนการสอนรายสัปดาห์</h2>
+    <h2>4. ตาราง Mapping แผนการสอนรายสัปดาห์</h2>
     <table><thead><tr><th>สัปดาห์</th><th>หัวข้อ</th><th>KSEC</th><th>CLO</th><th>LO</th><th>SLO</th><th>วิธีการวัดและประเมินผล</th></tr></thead><tbody>${mapRows}</tbody></table>
-    <h2>4. ข้อสังเกตและข้อเสนอแนะในการปรับปรุงหลักสูตร (Gap Analysis)</h2>
+    <h2>5. ข้อสังเกตและข้อเสนอแนะในการปรับปรุงหลักสูตร (Gap Analysis)</h2>
     ${gapHtml}
     ${data.summaryNote ? `<p class="body-para">${escapeHtml(data.summaryNote)}</p>` : ''}
   `;
 
   const mdLines = [
-    `# ตารางวิเคราะห์ KSEC · CLO, LO, SLO และ Mapping — ${courseLabel}`,
+    `# ตารางความสัมพันธ์ CLO – LO – SLO – KSEC และ Mapping ประจำรายวิชา — ${courseLabel}`,
     '',
     '## 1. ข้อมูลสรุปรายวิชา',
     data.courseSummary,
     '',
-    '## 2. ตารางวิเคราะห์ CLO, LO และ SLO ตามกรอบ KSEC (พ.ศ. 2565)',
+    '## 2. ตารางความสัมพันธ์ CLO – LO – SLO – KSEC',
+    ...(relationshipMatrix.length > 0
+      ? [
+          '| CLO | LO | SLO | K (ความรู้) | S (ทักษะ) | E (จริยธรรม) | C (ลักษณะบุคคล) | สรุปมิติ KSEC | สัปดาห์ที่สอน / การประเมินผล |',
+          '|---|---|---|:---:|:---:|:---:|:---:|---|---|',
+          ...relationshipMatrix.map(
+            (r) =>
+              `| ${r.clo.replace(/\n/g, ' ')} | ${r.lo.replace(/\n/g, ' ')} | ${r.slo.replace(/\n/g, ' ')} | ${r.ksecK ? '✓' : '-'} | ${r.ksecS ? '✓' : '-'} | ${r.ksecE ? '✓' : '-'} | ${r.ksecC ? '✓' : '-'} | ${formatKsecSummaryLabel(r)} | ${[r.relatedWeek, r.assessmentMethod].filter(Boolean).join(' · ') || '-'} |`
+          ),
+          '',
+        ]
+      : ['-']),
+    '## 3. ตารางวิเคราะห์ CLO, LO และ SLO ตามกรอบ KSEC (พ.ศ. 2565)',
     ...(data.ksecAnalysis && data.ksecAnalysis.length > 0
       ? [
           '| KSEC | CLO | LO | SLO | แผนการสอนรายสัปดาห์ |',
@@ -323,7 +351,7 @@ export function buildStage3Export(data: Stage3MappingData, courseLabel: string):
           '',
         ]
       : []),
-    '### 2.1 ตาราง CLO',
+    '### 3.1 ตาราง CLO',
     '| รหัส | ด้าน KSEC | คำอธิบาย | PLO | น้ำหนัก | สัปดาห์ประเมิน |',
     '|---|---|---|---|---|---|',
     ...data.clos.map(
@@ -331,14 +359,14 @@ export function buildStage3Export(data: Stage3MappingData, courseLabel: string):
         `| ${c.code} | ${c.ksecDomain || '-'} | ${c.description} | ${c.ploMapping} | ${c.weightPercentage} | ${c.assessmentWeeks} |`
     ),
     '',
-    '### 2.2 ตาราง LO',
+    '### 3.2 ตาราง LO',
     '| รหัส | ด้าน KSEC | คำอธิบาย | CLO ที่เชื่อมโยง |',
     '|---|---|---|---|',
     ...data.los.map(
       (l) => `| ${l.code} | ${l.domain || l.ksecCategory || '-'} | ${l.description} | ${l.relatedCloCodes} |`
     ),
     '',
-    '### 2.3 ตาราง SLO',
+    '### 3.3 ตาราง SLO',
     '| สัปดาห์ | รหัส SLO | ด้าน KSEC | ระดับ Bloom | คำอธิบาย | LO |',
     '|---|---|---|---|---|---|',
     ...data.slos.map(
@@ -346,7 +374,7 @@ export function buildStage3Export(data: Stage3MappingData, courseLabel: string):
         `| สัปดาห์ที่ ${s.weekNumber} | ${s.code} | ${s.ksecCategory || '-'} | ${s.bloomLevel} | ${s.isAiDraft ? '[ร่างโดย AI] ' : ''}${s.description} | ${s.relatedLoCodes} |`
     ),
     '',
-    '## 3. ตาราง Mapping แผนการสอนรายสัปดาห์',
+    '## 4. ตาราง Mapping แผนการสอนรายสัปดาห์',
     '| สัปดาห์ | หัวข้อ | KSEC | CLO | LO | SLO | วิธีการวัดและประเมินผล |',
     '|---|---|---|---|---|---|---|',
     ...data.mappings.map(
@@ -354,7 +382,7 @@ export function buildStage3Export(data: Stage3MappingData, courseLabel: string):
         `| ${m.weekLabel} | ${m.topic} | ${(m.ksecDomains || []).join(', ') || '-'} | ${m.cloItems.join('; ')} | ${m.loItems.join('; ')} | ${m.sloItems.join('; ')} | ${m.assessmentMethods.join('; ')} |`
     ),
     '',
-    '## 4. ข้อสังเกตและข้อเสนอแนะในการปรับปรุงหลักสูตร (Gap Analysis)',
+    '## 5. ข้อสังเกตและข้อเสนอแนะในการปรับปรุงหลักสูตร (Gap Analysis)',
     ...(gap
       ? [
           `- **ความครอบคลุมด้าน E – Ethics (ด้านจริยธรรม):** ${gap.ethicsCoverageStatus || '-'}`,
@@ -368,7 +396,7 @@ export function buildStage3Export(data: Stage3MappingData, courseLabel: string):
 
   return {
     html: buildThaiA4WordHtml({
-      title: 'ตารางวิเคราะห์ KSEC · CLO, LO, SLO และ Mapping ประจำรายวิชา',
+      title: 'ตารางความสัมพันธ์ CLO – LO – SLO – KSEC และ Mapping ประจำรายวิชา',
       subtitle: 'เอกสารขั้นตอนที่ 3 · Outcome-Based Education & KSEC Alignment Matrix (พ.ศ. 2565)',
       courseLabel,
       bodyHtml,

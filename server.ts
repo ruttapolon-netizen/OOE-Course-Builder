@@ -9,6 +9,10 @@ import {
   ensureTqfWeeklyLearningOutcomes,
   extractSyllabusDocument,
   extractTqfDocument,
+  generateSyllabusObeWeeklyLos,
+  generateSyllabusSubtopicCloLoSlo,
+  generateSyllabusWeeklyAssessments,
+  reanalyzeTqfWeeklyPlanFromClos,
 } from './server/extractors.ts';
 import { hasGeminiApiKey } from './server/geminiClient.ts';
 import {
@@ -44,6 +48,8 @@ import {
   type TextbookBlueprintData,
   type TextbookGeneratedData,
   type TextbookInputConfig,
+  type TqfAssessmentItem,
+  type TqfCloItem,
   type TqfExtractedData,
   type TqfWeeklyPlanItem,
 } from './src/types/studio.ts';
@@ -344,6 +350,87 @@ app.post('/api/tqf/ensure-weekly-lo', optionalSingleFileUpload, (req, res) => {
   });
 });
 
+app.post('/api/tqf/reanalyze-weekly-from-clos', (req, res) => {
+  cleanupOldJobs();
+
+  let tqfData: TqfExtractedData | null = null;
+  const rawTqfData = req.body?.tqfData;
+  if (rawTqfData && typeof rawTqfData === 'object' && !Array.isArray(rawTqfData)) {
+    tqfData = rawTqfData as TqfExtractedData;
+  } else if (typeof rawTqfData === 'string' && rawTqfData.trim()) {
+    try {
+      const parsed = JSON.parse(rawTqfData);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        tqfData = parsed as TqfExtractedData;
+      }
+    } catch {
+      res.status(400).json({ error: 'รูปแบบข้อมูล มคอ.3 ไม่ถูกต้อง (JSON ไม่สมบูรณ์)' });
+      return;
+    }
+  }
+
+  if (
+    !tqfData ||
+    !tqfData.teachingAndAssessmentPlan ||
+    !Array.isArray(tqfData.teachingAndAssessmentPlan.weeklyPlan) ||
+    tqfData.teachingAndAssessmentPlan.weeklyPlan.length === 0
+  ) {
+    res.status(400).json({
+      error: 'ไม่พบข้อมูลแผนการสอนรายสัปดาห์ในหมวดที่ 5.1 สำหรับวิเคราะห์ใหม่ตาม CLOs',
+    });
+    return;
+  }
+
+  const cloCount = Array.isArray(tqfData.aimsAndObjectives?.clos)
+    ? tqfData.aimsAndObjectives.clos.length
+    : 0;
+  const jobId = crypto.randomUUID();
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'tqf',
+    status: 'processing',
+    stage: `กำลังวิเคราะห์หมวดที่ 5.1 ใหม่อีกครั้งให้สอดคล้องกับ CLOs ล่าสุด (${cloCount} ข้อ)...`,
+    fileName: 'tqf_section51_reanalysis.json',
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void reanalyzeTqfWeeklyPlanFromClos(tqfData, {
+    onStage: (stage) => {
+      const current = jobs.get(jobId);
+      if (current && current.status === 'processing') {
+        current.stage = stage;
+      }
+    },
+  })
+    .then((updated) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = 'วิเคราะห์หมวดที่ 5.1 ใหม่ตาม CLOs เสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = updated;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error =
+          err instanceof Error
+            ? err.message
+            : 'เกิดข้อผิดพลาดระหว่างวิเคราะห์หมวดที่ 5.1 ใหม่ตาม CLOs';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+  });
+});
+
 app.post('/api/extract/syllabus', optionalSingleFileUpload, (req, res) => {
   cleanupOldJobs();
   const resolved = resolveUploadedFile(req);
@@ -385,6 +472,36 @@ app.post('/api/extract/syllabus', optionalSingleFileUpload, (req, res) => {
     }
   }
 
+  let tqfClos: TqfCloItem[] | undefined;
+  const rawTqfClos = req.body?.tqfClos;
+  if (Array.isArray(rawTqfClos)) {
+    tqfClos = rawTqfClos as TqfCloItem[];
+  } else if (typeof rawTqfClos === 'string' && rawTqfClos.trim()) {
+    try {
+      const parsed = JSON.parse(rawTqfClos);
+      if (Array.isArray(parsed)) {
+        tqfClos = parsed as TqfCloItem[];
+      }
+    } catch {
+      // Ignore malformed optional reference payload
+    }
+  }
+
+  let tqfAssessmentPlan: TqfAssessmentItem[] | undefined;
+  const rawTqfAssessment = req.body?.tqfAssessmentPlan;
+  if (Array.isArray(rawTqfAssessment)) {
+    tqfAssessmentPlan = rawTqfAssessment as TqfAssessmentItem[];
+  } else if (typeof rawTqfAssessment === 'string' && rawTqfAssessment.trim()) {
+    try {
+      const parsed = JSON.parse(rawTqfAssessment);
+      if (Array.isArray(parsed)) {
+        tqfAssessmentPlan = parsed as TqfAssessmentItem[];
+      }
+    } catch {
+      // Ignore malformed optional reference payload
+    }
+  }
+
   void extractSyllabusDocument(
     fileBuffer,
     mimeType,
@@ -395,13 +512,15 @@ app.post('/api/extract/syllabus', optionalSingleFileUpload, (req, res) => {
         current.stage = stage;
       }
     },
-    tqfWeeklyPlan
+    tqfWeeklyPlan,
+    tqfClos,
+    tqfAssessmentPlan
   )
     .then((data) => {
       const current = jobs.get(jobId);
       if (current) {
         current.status = 'completed';
-        current.stage = 'สกัดข้อมูลเสร็จสมบูรณ์';
+        current.stage = 'สกัดข้อมูล เขียน LO และวิธีการวัดประเมินผลเสร็จสมบูรณ์';
         current.extractedAt = new Date().toISOString();
         current.data = data;
       }
@@ -420,6 +539,260 @@ app.post('/api/extract/syllabus', optionalSingleFileUpload, (req, res) => {
     stage: job.stage,
     fileName: originalName,
     fileSize,
+  });
+});
+
+app.post('/api/syllabus/generate-obe-lo', (req, res) => {
+  cleanupOldJobs();
+
+  const body = req.body as {
+    syllabusData?: SyllabusExtractedData | string;
+    tqfClos?: TqfCloItem[];
+    tqfWeeklyPlan?: TqfWeeklyPlanItem[];
+  };
+
+  let syllabusData: SyllabusExtractedData | null = null;
+  if (body?.syllabusData && typeof body.syllabusData === 'object' && !Array.isArray(body.syllabusData)) {
+    syllabusData = body.syllabusData;
+  } else if (typeof body?.syllabusData === 'string' && body.syllabusData.trim()) {
+    try {
+      const parsed = JSON.parse(body.syllabusData);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        syllabusData = parsed as SyllabusExtractedData;
+      }
+    } catch {
+      res.status(400).json({ error: 'รูปแบบข้อมูล Course Schedule ไม่ถูกต้อง (JSON ไม่สมบูรณ์)' });
+      return;
+    }
+  }
+
+  if (!syllabusData || !Array.isArray(syllabusData.weeklySchedule) || syllabusData.weeklySchedule.length === 0) {
+    res.status(400).json({
+      error: 'ไม่พบรายการสัปดาห์ในตาราง "3. แผนการเรียนและหัวข้อรายสัปดาห์" สำหรับเขียน LO',
+    });
+    return;
+  }
+
+  const tqfClos = Array.isArray(body?.tqfClos) ? body.tqfClos : undefined;
+  const tqfWeeklyPlan = Array.isArray(body?.tqfWeeklyPlan) ? body.tqfWeeklyPlan : undefined;
+
+  const jobId = crypto.randomUUID();
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'syllabus',
+    status: 'processing',
+    stage: `กำลังเขียน LO ตามแนวปฏิบัติ OBE (${syllabusData.weeklySchedule.length} สัปดาห์)...`,
+    fileName: 'syllabus_obe_lo.json',
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void generateSyllabusObeWeeklyLos(syllabusData, {
+    tqfClos,
+    tqfWeeklyPlan,
+    onStage: (stage) => {
+      const current = jobs.get(jobId);
+      if (current && current.status === 'processing') {
+        current.stage = stage;
+      }
+    },
+  })
+    .then((updated) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = 'เขียน LO ประจำสัปดาห์ตามแนวปฏิบัติ OBE เสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = updated;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error =
+          err instanceof Error
+            ? err.message
+            : 'เกิดข้อผิดพลาดระหว่างเขียน LO ประจำสัปดาห์ตามแนวปฏิบัติ OBE';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+  });
+});
+
+app.post('/api/syllabus/generate-assessments', (req, res) => {
+  cleanupOldJobs();
+
+  const body = req.body as {
+    syllabusData?: SyllabusExtractedData | string;
+    tqfClos?: TqfCloItem[];
+    tqfAssessmentPlan?: TqfAssessmentItem[];
+  };
+
+  let syllabusData: SyllabusExtractedData | null = null;
+  if (body?.syllabusData && typeof body.syllabusData === 'object' && !Array.isArray(body.syllabusData)) {
+    syllabusData = body.syllabusData;
+  } else if (typeof body?.syllabusData === 'string' && body.syllabusData.trim()) {
+    try {
+      const parsed = JSON.parse(body.syllabusData);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        syllabusData = parsed as SyllabusExtractedData;
+      }
+    } catch {
+      res.status(400).json({ error: 'รูปแบบข้อมูล Course Schedule ไม่ถูกต้อง (JSON ไม่สมบูรณ์)' });
+      return;
+    }
+  }
+
+  if (!syllabusData || !Array.isArray(syllabusData.weeklySchedule) || syllabusData.weeklySchedule.length === 0) {
+    res.status(400).json({
+      error: 'ไม่พบรายการสัปดาห์ในตาราง "3. แผนการเรียนและหัวข้อรายสัปดาห์" สำหรับเขียนวิธีการวัดและประเมินผล',
+    });
+    return;
+  }
+
+  const tqfClos = Array.isArray(body?.tqfClos) ? body.tqfClos : undefined;
+  const tqfAssessmentPlan = Array.isArray(body?.tqfAssessmentPlan) ? body.tqfAssessmentPlan : undefined;
+
+  const jobId = crypto.randomUUID();
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'syllabus',
+    status: 'processing',
+    stage: `กำลังเขียนวิธีการวัดและประเมินผล (${syllabusData.weeklySchedule.length} สัปดาห์)...`,
+    fileName: 'syllabus_assessments.json',
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void generateSyllabusWeeklyAssessments(syllabusData, {
+    tqfClos,
+    tqfAssessmentPlan,
+    onStage: (stage) => {
+      const current = jobs.get(jobId);
+      if (current && current.status === 'processing') {
+        current.stage = stage;
+      }
+    },
+  })
+    .then((updated) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = 'เขียนวิธีการวัดและประเมินผลประจำสัปดาห์เสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = updated;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error =
+          err instanceof Error
+            ? err.message
+            : 'เกิดข้อผิดพลาดระหว่างเขียนวิธีการวัดและประเมินผลประจำสัปดาห์';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+  });
+});
+
+app.post('/api/syllabus/generate-subtopic-clo-lo-slo', (req, res) => {
+  cleanupOldJobs();
+  const body = req.body as {
+    syllabusData?: SyllabusExtractedData;
+    tqfClos?: TqfCloItem[];
+    tqfWeeklyPlan?: TqfWeeklyPlanItem[];
+    tqfAssessmentPlan?: TqfAssessmentItem[];
+    weekIndex?: number;
+  };
+  const syllabusData = body?.syllabusData;
+
+  if (
+    !syllabusData ||
+    !Array.isArray(syllabusData.weeklySchedule) ||
+    syllabusData.weeklySchedule.length === 0
+  ) {
+    res.status(400).json({
+      error: 'ไม่พบข้อมูลตาราง "3. แผนการเรียนและหัวข้อรายสัปดาห์" สำหรับวิเคราะห์รายหัวข้อย่อย',
+    });
+    return;
+  }
+
+  const tqfClos = Array.isArray(body?.tqfClos) ? body.tqfClos : undefined;
+  const tqfWeeklyPlan = Array.isArray(body?.tqfWeeklyPlan) ? body.tqfWeeklyPlan : undefined;
+  const tqfAssessmentPlan = Array.isArray(body?.tqfAssessmentPlan) ? body.tqfAssessmentPlan : undefined;
+  const weekIndex =
+    typeof body?.weekIndex === 'number' &&
+    Number.isInteger(body.weekIndex) &&
+    body.weekIndex >= 0 &&
+    body.weekIndex < syllabusData.weeklySchedule.length
+      ? body.weekIndex
+      : undefined;
+
+  const jobId = crypto.randomUUID();
+  const targetLabel =
+    weekIndex !== undefined
+      ? syllabusData.weeklySchedule[weekIndex]?.week || `สัปดาห์ที่ ${weekIndex + 1}`
+      : `${syllabusData.weeklySchedule.length} สัปดาห์`;
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'syllabus',
+    status: 'processing',
+    stage: `กำลังวิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล) สำหรับ ${targetLabel}...`,
+    fileName: 'syllabus_subtopic_clo_lo_slo.json',
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void generateSyllabusSubtopicCloLoSlo(syllabusData, {
+    tqfClos,
+    tqfWeeklyPlan,
+    tqfAssessmentPlan,
+    weekIndex,
+    onStage: (stage) => {
+      const current = jobs.get(jobId);
+      if (current && current.status === 'processing') {
+        current.stage = stage;
+      }
+    },
+  })
+    .then((updated) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = 'วิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล) เสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = updated;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error =
+          err instanceof Error
+            ? err.message
+            : 'เกิดข้อผิดพลาดระหว่างวิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล)';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
   });
 });
 

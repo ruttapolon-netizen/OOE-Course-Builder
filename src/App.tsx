@@ -241,6 +241,10 @@ export default function App() {
   const [tqfEnsuringLo, setTqfEnsuringLo] = useState(false);
   const [tqfEnsureLoMsg, setTqfEnsureLoMsg] = useState('');
   const [tqfEnsureLoError, setTqfEnsureLoError] = useState<string | null>(null);
+  const [tqfReanalyzingWeekly, setTqfReanalyzingWeekly] = useState(false);
+  const [tqfReanalyzeWeeklyMsg, setTqfReanalyzeWeeklyMsg] = useState('');
+  const [tqfReanalyzeWeeklyError, setTqfReanalyzeWeeklyError] = useState<string | null>(null);
+  const [tqfReanalyzeWeeklyNotice, setTqfReanalyzeWeeklyNotice] = useState<string | null>(null);
 
   const [sylFile, setSylFile] = useState<File | null>(null);
   const [sylMeta, setSylMeta] = useState<UploadedDocMeta | null>(() =>
@@ -258,6 +262,19 @@ export default function App() {
   );
   const [sylStageMsg, setSylStageMsg] = useState('กำลังอ่านไฟล์ Course Schedule และจัดทำแผนรายสัปดาห์...');
   const [sylError, setSylError] = useState<string | null>(null);
+  const [sylGeneratingObeLo, setSylGeneratingObeLo] = useState(false);
+  const [sylObeLoMsg, setSylObeLoMsg] = useState('');
+  const [sylObeLoError, setSylObeLoError] = useState<string | null>(null);
+  const [sylObeLoNotice, setSylObeLoNotice] = useState<string | null>(null);
+  const [sylGeneratingAssessments, setSylGeneratingAssessments] = useState(false);
+  const [sylAssessmentMsg, setSylAssessmentMsg] = useState('');
+  const [sylAssessmentError, setSylAssessmentError] = useState<string | null>(null);
+  const [sylAssessmentNotice, setSylAssessmentNotice] = useState<string | null>(null);
+  const [sylGeneratingSubtopics, setSylGeneratingSubtopics] = useState(false);
+  const [sylAnalyzingWeekIdx, setSylAnalyzingWeekIdx] = useState<number | null>(null);
+  const [sylSubtopicMsg, setSylSubtopicMsg] = useState('');
+  const [sylSubtopicError, setSylSubtopicError] = useState<string | null>(null);
+  const [sylSubtopicNotice, setSylSubtopicNotice] = useState<string | null>(null);
   const [showStage2Compare, setShowStage2Compare] = useState(false);
 
   const [previewTarget, setPreviewTarget] = useState<'tqf' | 'syllabus' | null>(null);
@@ -721,6 +738,86 @@ export default function App() {
     }
   };
 
+  const handleReanalyzeTqfWeeklyFromClos = async (updatedTqfData?: TqfExtractedData) => {
+    const targetData = updatedTqfData || project.tqfData;
+    if (
+      !targetData ||
+      !targetData.teachingAndAssessmentPlan?.weeklyPlan ||
+      targetData.teachingAndAssessmentPlan.weeklyPlan.length === 0
+    ) {
+      return;
+    }
+
+    setTqfReanalyzingWeekly(true);
+    setTqfReanalyzeWeeklyError(null);
+    setTqfReanalyzeWeeklyNotice(null);
+    setTqfReanalyzeWeeklyMsg(
+      `ตรวจพบการเพิ่ม/แก้ไข CLOs — กำลังวิเคราะห์หมวดที่ 5.1 (${targetData.teachingAndAssessmentPlan.weeklyPlan.length} สัปดาห์) ใหม่อีกครั้ง...`
+    );
+
+    try {
+      const startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+        '/api/tqf/reanalyze-weekly-from-clos',
+        () => ({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tqfData: targetData }),
+        }),
+        'ไม่สามารถวิเคราะห์หมวดที่ 5.1 ใหม่ตาม CLOs ได้',
+        {
+          warmSession: true,
+          maxRetries: 2,
+          onRetry: (attempt, max) => {
+            setTqfReanalyzeWeeklyMsg(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+          },
+        }
+      );
+
+      if (startPayload.stage) setTqfReanalyzeWeeklyMsg(startPayload.stage);
+      const result = await pollExtractionJob<TqfExtractedData>(
+        startPayload.jobId,
+        setTqfReanalyzeWeeklyMsg
+      );
+      const normalized = normalizeTqfData(result.data);
+      const analyzedWeeksCount = normalized.teachingAndAssessmentPlan.weeklyPlan.length;
+      const cloCount = normalized.aimsAndObjectives.clos.length;
+
+      setProject((prev) => {
+        if (!prev.tqfData) {
+          return {
+            ...prev,
+            updatedAt: new Date().toISOString(),
+            tqfData: normalized,
+          };
+        }
+        return {
+          ...prev,
+          updatedAt: new Date().toISOString(),
+          tqfData: {
+            ...prev.tqfData,
+            extractionSummary: normalized.extractionSummary,
+            teachingAndAssessmentPlan: {
+              ...prev.tqfData.teachingAndAssessmentPlan,
+              weeklyPlan: normalized.teachingAndAssessmentPlan.weeklyPlan,
+            },
+          },
+        };
+      });
+
+      setTqfReanalyzeWeeklyNotice(
+        `วิเคราะห์ข้อมูลหมวดที่ 5.1 แผนการสอนรายสัปดาห์และผลลัพธ์การเรียนรู้ (LO) ใหม่ครบ ${analyzedWeeksCount} สัปดาห์ ให้สอดคล้องกับ CLOs ล่าสุด (${cloCount} ข้อ) เรียบร้อยแล้ว`
+      );
+    } catch (err) {
+      setTqfReanalyzeWeeklyError(
+        err instanceof Error
+          ? err.message
+          : 'เกิดข้อผิดพลาดระหว่างวิเคราะห์หมวดที่ 5.1 ใหม่ตาม CLOs'
+      );
+    } finally {
+      setTqfReanalyzingWeekly(false);
+    }
+  };
+
   const handleClearTqf = () => {
     if (tqfMeta?.previewUrl) URL.revokeObjectURL(tqfMeta.previewUrl);
     setTqfFile(null);
@@ -728,6 +825,8 @@ export default function App() {
     setTqfStatus('idle');
     setTqfError(null);
     setTqfEnsureLoError(null);
+    setTqfReanalyzeWeeklyError(null);
+    setTqfReanalyzeWeeklyNotice(null);
     setProject((prev) => ({
       ...prev,
       updatedAt: new Date().toISOString(),
@@ -745,16 +844,30 @@ export default function App() {
       return;
     }
     setSylStatus('extracting');
-    setSylStageMsg('กำลังอัปโหลดและสกัดแผนจัดการเรียนรู้รายสัปดาห์ 1–15...');
+    setSylStageMsg('กำลังอัปโหลด สกัดแผนการเรียน และวิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล)...');
     setSylError(null);
+    setSylObeLoError(null);
+    setSylObeLoNotice(null);
+    setSylAssessmentError(null);
+    setSylAssessmentNotice(null);
+    setSylSubtopicError(null);
+    setSylSubtopicNotice(null);
 
     try {
       const tqfWeeklyPlan = project.tqfData?.teachingAndAssessmentPlan.weeklyPlan || [];
+      const tqfClos = project.tqfData?.aimsAndObjectives.clos || [];
+      const tqfAssessmentPlan = project.tqfData?.teachingAndAssessmentPlan.assessmentPlan || [];
       const buildSyllabusFormData = () => {
         const fd = new FormData();
         fd.append('file', file);
         if (tqfWeeklyPlan.length) {
           fd.append('tqfWeeklyPlan', JSON.stringify(tqfWeeklyPlan));
+        }
+        if (tqfClos.length) {
+          fd.append('tqfClos', JSON.stringify(tqfClos));
+        }
+        if (tqfAssessmentPlan.length) {
+          fd.append('tqfAssessmentPlan', JSON.stringify(tqfAssessmentPlan));
         }
         return fd;
       };
@@ -787,6 +900,8 @@ export default function App() {
                 mimeType: file.type || 'application/octet-stream',
                 fileBase64,
                 tqfWeeklyPlan: tqfWeeklyPlan.length ? tqfWeeklyPlan : undefined,
+                tqfClos: tqfClos.length ? tqfClos : undefined,
+                tqfAssessmentPlan: tqfAssessmentPlan.length ? tqfAssessmentPlan : undefined,
               }),
             }),
             'ไม่สามารถเริ่มต้นสกัดข้อมูลจาก Course Schedule ได้',
@@ -851,12 +966,235 @@ export default function App() {
     void extractSyllabus(file);
   };
 
+  const handleGenerateSyllabusObeLos = async () => {
+    const currentSyllabus = project.syllabusData;
+    if (!currentSyllabus || currentSyllabus.weeklySchedule.length === 0) return;
+
+    setSylGeneratingObeLo(true);
+    setSylObeLoError(null);
+    setSylObeLoNotice(null);
+    setSylObeLoMsg(
+      `กำลังเขียน LO ตามแนวปฏิบัติ OBE (${currentSyllabus.weeklySchedule.length} สัปดาห์)...`
+    );
+
+    try {
+      const startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+        '/api/syllabus/generate-obe-lo',
+        () => ({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            syllabusData: currentSyllabus,
+            tqfClos: project.tqfData?.aimsAndObjectives.clos || [],
+            tqfWeeklyPlan: project.tqfData?.teachingAndAssessmentPlan.weeklyPlan || [],
+          }),
+        }),
+        'ไม่สามารถเริ่มต้นเขียน LO ประจำสัปดาห์ตามแนวปฏิบัติ OBE ได้',
+        {
+          warmSession: true,
+          maxRetries: 2,
+          onRetry: (attempt, max) => {
+            setSylObeLoMsg(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+          },
+        }
+      );
+
+      if (startPayload.stage) setSylObeLoMsg(startPayload.stage);
+      const result = await pollExtractionJob<SyllabusExtractedData>(
+        startPayload.jobId,
+        setSylObeLoMsg
+      );
+      const updated = normalizeSyllabusData(result.data);
+      const generatedCount = updated.weeklySchedule.filter(
+        (w) => w.loSource === 'obe_guideline' && (w.learningOutcomes?.length ?? 0) > 0
+      ).length;
+
+      setProject((prev) => ({
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        syllabusData: updated,
+      }));
+      setSylObeLoNotice(
+        `เขียน LO ตามแนวปฏิบัติ OBE (Action Verb + Object + Context · SMART · 3 ด้าน Bloom’s Taxonomy) เพิ่มเข้าคอลัมน์ "LO" เรียบร้อยแล้วครบ ${generatedCount} สัปดาห์`
+      );
+    } catch (err) {
+      setSylObeLoError(
+        err instanceof Error
+          ? err.message
+          : 'เกิดข้อผิดพลาดระหว่างเขียน LO ประจำสัปดาห์ตามแนวปฏิบัติ OBE'
+      );
+    } finally {
+      setSylGeneratingObeLo(false);
+    }
+  };
+
+  const handleGenerateSyllabusAssessments = async () => {
+    const currentSyllabus = project.syllabusData;
+    if (!currentSyllabus || currentSyllabus.weeklySchedule.length === 0) return;
+
+    setSylGeneratingAssessments(true);
+    setSylAssessmentError(null);
+    setSylAssessmentNotice(null);
+    setSylAssessmentMsg(
+      `กำลังเขียนวิธีการวัดและประเมินผลในช่อง "กิจกรรม / งาน / การประเมิน" (${currentSyllabus.weeklySchedule.length} สัปดาห์)...`
+    );
+
+    try {
+      const startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+        '/api/syllabus/generate-assessments',
+        () => ({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            syllabusData: currentSyllabus,
+            tqfClos: project.tqfData?.aimsAndObjectives.clos || [],
+            tqfAssessmentPlan: project.tqfData?.teachingAndAssessmentPlan.assessmentPlan || [],
+          }),
+        }),
+        'ไม่สามารถเริ่มต้นเขียนวิธีการวัดและประเมินผลประจำสัปดาห์ได้',
+        {
+          warmSession: true,
+          maxRetries: 2,
+          onRetry: (attempt, max) => {
+            setSylAssessmentMsg(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+          },
+        }
+      );
+
+      if (startPayload.stage) setSylAssessmentMsg(startPayload.stage);
+      const result = await pollExtractionJob<SyllabusExtractedData>(
+        startPayload.jobId,
+        setSylAssessmentMsg
+      );
+      const updated = normalizeSyllabusData(result.data);
+      const generatedCount = updated.weeklySchedule.filter(
+        (w) => w.assessmentSource === 'obe_guideline' && Boolean(w.activitiesOrAssignments?.trim())
+      ).length;
+
+      setProject((prev) => ({
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        syllabusData: updated,
+      }));
+      setSylAssessmentNotice(
+        `เขียนวิธีการวัดและประเมินผล (Formative / Summative · Rubric / ระบบ 0-1 / Rating scale) ลงในช่อง "กิจกรรม / งาน / การประเมิน" เรียบร้อยแล้วครบ ${generatedCount} สัปดาห์`
+      );
+    } catch (err) {
+      setSylAssessmentError(
+        err instanceof Error
+          ? err.message
+          : 'เกิดข้อผิดพลาดระหว่างเขียนวิธีการวัดและประเมินผลประจำสัปดาห์'
+      );
+    } finally {
+      setSylGeneratingAssessments(false);
+    }
+  };
+
+  const handleGenerateSyllabusSubtopicCloLoSlo = async (weekIndex?: number) => {
+    const currentSyllabus = project.syllabusData;
+    if (!currentSyllabus || currentSyllabus.weeklySchedule.length === 0) return;
+
+    const isSingleWeek =
+      typeof weekIndex === 'number' &&
+      weekIndex >= 0 &&
+      weekIndex < currentSyllabus.weeklySchedule.length;
+    const targetWeekLabel = isSingleWeek
+      ? currentSyllabus.weeklySchedule[weekIndex]?.week || `สัปดาห์ที่ ${weekIndex + 1}`
+      : `${currentSyllabus.weeklySchedule.length} สัปดาห์`;
+
+    setSylGeneratingSubtopics(true);
+    setSylAnalyzingWeekIdx(isSingleWeek ? weekIndex : null);
+    setSylSubtopicError(null);
+    setSylSubtopicNotice(null);
+    setSylSubtopicMsg(
+      `กำลังวิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล) สำหรับ ${targetWeekLabel}...`
+    );
+
+    try {
+      const startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+        '/api/syllabus/generate-subtopic-clo-lo-slo',
+        () => ({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            syllabusData: currentSyllabus,
+            tqfClos: project.tqfData?.aimsAndObjectives.clos || [],
+            tqfWeeklyPlan: project.tqfData?.teachingAndAssessmentPlan.weeklyPlan || [],
+            tqfAssessmentPlan: project.tqfData?.teachingAndAssessmentPlan.assessmentPlan || [],
+            ...(isSingleWeek ? { weekIndex } : {}),
+          }),
+        }),
+        'ไม่สามารถเริ่มต้นวิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล) ได้',
+        {
+          warmSession: true,
+          maxRetries: 2,
+          onRetry: (attempt, max) => {
+            setSylSubtopicMsg(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+          },
+        }
+      );
+
+      if (startPayload.stage) setSylSubtopicMsg(startPayload.stage);
+      const result = await pollExtractionJob<SyllabusExtractedData>(
+        startPayload.jobId,
+        setSylSubtopicMsg
+      );
+      const updated = normalizeSyllabusData(result.data);
+
+      setProject((prev) => ({
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        syllabusData: updated,
+      }));
+
+      if (isSingleWeek) {
+        const subCount = updated.weeklySchedule[weekIndex]?.subtopicEntries?.length ?? 0;
+        setSylSubtopicNotice(
+          `วิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล และรายงาน 6 หัวข้อ) ของ ${targetWeekLabel} เสร็จเรียบร้อย (${subCount} หัวข้อย่อย)`
+        );
+      } else {
+        const analyzedWeeks = updated.weeklySchedule.filter(
+          (w) => (w.subtopicEntries?.length ?? 0) > 0
+        ).length;
+        const totalSubtopics = updated.weeklySchedule.reduce(
+          (sum, w) => sum + (w.subtopicEntries?.length ?? 0),
+          0
+        );
+        setSylSubtopicNotice(
+          `วิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล และรายงาน 6 หัวข้อ) ครบ ${analyzedWeeks} สัปดาห์ (${totalSubtopics} หัวข้อย่อย) โดยยึดข้อความ CLO เดิมจาก มคอ. เรียบร้อยแล้ว`
+        );
+      }
+    } catch (err) {
+      setSylSubtopicError(
+        err instanceof Error
+          ? err.message
+          : 'เกิดข้อผิดพลาดระหว่างวิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล)'
+      );
+    } finally {
+      setSylGeneratingSubtopics(false);
+      setSylAnalyzingWeekIdx(null);
+    }
+  };
+
   const handleClearSyllabus = () => {
     if (sylMeta?.previewUrl) URL.revokeObjectURL(sylMeta.previewUrl);
     setSylFile(null);
     setSylMeta(null);
     setSylStatus('idle');
     setSylError(null);
+    setSylGeneratingObeLo(false);
+    setSylObeLoMsg('');
+    setSylObeLoError(null);
+    setSylObeLoNotice(null);
+    setSylGeneratingAssessments(false);
+    setSylAssessmentMsg('');
+    setSylAssessmentError(null);
+    setSylAssessmentNotice(null);
+    setSylGeneratingSubtopics(false);
+    setSylAnalyzingWeekIdx(null);
+    setSylSubtopicMsg('');
+    setSylSubtopicError(null);
+    setSylSubtopicNotice(null);
     setProject((prev) => ({
       ...prev,
       updatedAt: new Date().toISOString(),
@@ -2235,6 +2573,11 @@ export default function App() {
                     isEnsuringWeeklyLo={tqfEnsuringLo}
                     ensureWeeklyLoMessage={tqfEnsureLoMsg}
                     ensureWeeklyLoError={tqfEnsureLoError}
+                    onReanalyzeWeeklyFromClos={handleReanalyzeTqfWeeklyFromClos}
+                    isReanalyzingWeeklyFromClos={tqfReanalyzingWeekly}
+                    reanalyzeWeeklyMessage={tqfReanalyzeWeeklyMsg}
+                    reanalyzeWeeklyError={tqfReanalyzeWeeklyError}
+                    reanalyzeWeeklyNotice={tqfReanalyzeWeeklyNotice}
                     onUpdateData={(updated) =>
                       setProject((prev) => ({
                         ...prev,
@@ -2390,6 +2733,24 @@ export default function App() {
                         syllabusData: updated,
                       }))
                     }
+                    onGenerateObeLos={() => void handleGenerateSyllabusObeLos()}
+                    isGeneratingObeLos={sylGeneratingObeLo}
+                    obeLoStageMessage={sylObeLoMsg}
+                    obeLoError={sylObeLoError}
+                    obeLoNotice={sylObeLoNotice}
+                    onGenerateAssessments={() => void handleGenerateSyllabusAssessments()}
+                    isGeneratingAssessments={sylGeneratingAssessments}
+                    assessmentStageMessage={sylAssessmentMsg}
+                    assessmentError={sylAssessmentError}
+                    assessmentNotice={sylAssessmentNotice}
+                    onGenerateSubtopicAnalysis={(weekIdx) =>
+                      void handleGenerateSyllabusSubtopicCloLoSlo(weekIdx)
+                    }
+                    isGeneratingSubtopicAnalysis={sylGeneratingSubtopics}
+                    analyzingWeekIndex={sylAnalyzingWeekIdx}
+                    subtopicAnalysisStageMessage={sylSubtopicMsg}
+                    subtopicAnalysisError={sylSubtopicError}
+                    subtopicAnalysisNotice={sylSubtopicNotice}
                   />
                 </div>
               )}

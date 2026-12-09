@@ -1,16 +1,21 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertCircle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   FileCode2,
   FileSpreadsheet,
+  FileText,
   LayoutList,
   ListOrdered,
+  Loader2,
   Pencil,
   Plus,
-  RotateCcw,
   Search,
+  Sparkles,
   Trash2,
   Undo2,
   X,
@@ -22,6 +27,7 @@ import type {
   SyllabusGradingComponent,
   SyllabusRelationshipMapping,
   SyllabusScheduleItem,
+  SyllabusSubtopicEntry,
   TqfCloItem,
   TqfWeeklyPlanItem,
 } from '../types/document';
@@ -34,6 +40,22 @@ interface SyllabusViewerProps {
   tqfWeeklyPlan?: TqfWeeklyPlanItem[];
   tqfClos?: TqfCloItem[];
   onUpdateData?: (updated: SyllabusExtractedData) => void;
+  onGenerateObeLos?: () => void;
+  isGeneratingObeLos?: boolean;
+  obeLoStageMessage?: string;
+  obeLoError?: string | null;
+  obeLoNotice?: string | null;
+  onGenerateAssessments?: () => void;
+  isGeneratingAssessments?: boolean;
+  assessmentStageMessage?: string;
+  assessmentError?: string | null;
+  assessmentNotice?: string | null;
+  onGenerateSubtopicAnalysis?: (weekIndex?: number) => void;
+  isGeneratingSubtopicAnalysis?: boolean;
+  analyzingWeekIndex?: number | null;
+  subtopicAnalysisStageMessage?: string;
+  subtopicAnalysisError?: string | null;
+  subtopicAnalysisNotice?: string | null;
 }
 
 const FieldRow: React.FC<{ label: string; value: string | string[] | undefined }> = ({ label, value }) => {
@@ -69,12 +91,109 @@ function linesToArray(raw: string): string[] {
     .filter(Boolean);
 }
 
+const NO_DIRECT_CLO_LABEL = 'ไม่เชื่อมโยงโดยตรงในหัวข้อนี้';
+
+function getEffectiveSubtopicEntries(
+  row: SyllabusScheduleItem,
+  alignedLos: string[],
+  weekIdx: number
+): SyllabusSubtopicEntry[] {
+  if (Array.isArray(row.subtopicEntries) && row.subtopicEntries.length > 0) {
+    return row.subtopicEntries;
+  }
+  const rawSubs = (row.subtopics || []).map((s) => s.trim()).filter(Boolean);
+  if (rawSubs.length > 0) {
+    return rawSubs.map((sub, subIdx) => ({
+      id: `w${weekIdx + 1}-s${subIdx + 1}`,
+      subtopic: sub,
+      clos: [],
+      los: subIdx === 0 ? alignedLos : [],
+      slos: [],
+      activitiesAndAssessment: subIdx === 0 ? row.activitiesOrAssignments || '' : '',
+    }));
+  }
+  return [
+    {
+      id: `w${weekIdx + 1}-s1`,
+      subtopic: '',
+      clos: [],
+      los: alignedLos,
+      slos: [],
+      activitiesAndAssessment: row.activitiesOrAssignments || '',
+    },
+  ];
+}
+
+function syncWeekFromSubtopicEntries(
+  weekItem: SyllabusScheduleItem,
+  nextEntries: SyllabusSubtopicEntry[]
+): SyllabusScheduleItem {
+  const cleanedEntries = nextEntries.map((entry, idx) => ({
+    ...entry,
+    id: entry.id || `sub-${idx + 1}`,
+    subtopic: entry.subtopic.trim(),
+    clos: entry.clos.map((c) => c.trim()).filter(Boolean),
+    los: entry.los.map((l) => l.trim()).filter(Boolean),
+    slos: entry.slos.map((s) => s.trim()).filter(Boolean),
+    activitiesAndAssessment: entry.activitiesAndAssessment.trim(),
+    ...(entry.assessmentMethod?.trim() ? { assessmentMethod: entry.assessmentMethod.trim() } : {}),
+    ...(entry.assessmentEvidence?.trim()
+      ? { assessmentEvidence: entry.assessmentEvidence.trim() }
+      : {}),
+  }));
+
+  const syncedSubtopics = cleanedEntries.map((e) => e.subtopic).filter(Boolean);
+  const syncedLos = Array.from(new Set(cleanedEntries.flatMap((e) => e.los).filter(Boolean)));
+  const activityParts = cleanedEntries
+    .map((e) => e.activitiesAndAssessment)
+    .filter(Boolean);
+  const syncedActivities =
+    activityParts.length > 0
+      ? Array.from(new Set(activityParts)).join('\n')
+      : weekItem.activitiesOrAssignments;
+
+  return {
+    ...weekItem,
+    subtopics: syncedSubtopics,
+    subtopicEntries: cleanedEntries,
+    learningOutcomes: syncedLos.length > 0 ? syncedLos : weekItem.learningOutcomes || [],
+    ...(syncedLos.length > 0 ? { customLearningOutcomes: true } : {}),
+    activitiesOrAssignments: syncedActivities,
+  };
+}
+
+function getAlignmentBadgeStyle(
+  level: 'โดยตรง' | 'ทางอ้อม' | 'ไม่เชื่อมโยงโดยตรง'
+): string {
+  if (level === 'โดยตรง') {
+    return 'bg-emerald-50 text-emerald-800 border-emerald-200';
+  }
+  if (level === 'ทางอ้อม') {
+    return 'bg-amber-50 text-amber-800 border-amber-200';
+  }
+  return 'bg-slate-100 text-slate-600 border-slate-200';
+}
+
 export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
   data,
   fileName,
   tqfWeeklyPlan,
   tqfClos,
   onUpdateData,
+  isGeneratingObeLos = false,
+  obeLoStageMessage,
+  obeLoError,
+  obeLoNotice,
+  isGeneratingAssessments = false,
+  assessmentStageMessage,
+  assessmentError,
+  assessmentNotice,
+  onGenerateSubtopicAnalysis,
+  isGeneratingSubtopicAnalysis = false,
+  analyzingWeekIndex = null,
+  subtopicAnalysisStageMessage,
+  subtopicAnalysisError,
+  subtopicAnalysisNotice,
 }) => {
   const canEdit = Boolean(onUpdateData);
   const [viewMode, setViewMode] = useState<'structured' | 'json'>('structured');
@@ -86,11 +205,34 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
   const [draftDocTitle, setDraftDocTitle] = useState('');
   const [draftCourseInfo, setDraftCourseInfo] = useState<SyllabusExtractedData['courseInfo']>(data.courseInfo);
 
-  // Weekly schedule CRUD
+  // Weekly schedule CRUD (week-level + per-subtopic)
   const [editingWeekIdx, setEditingWeekIdx] = useState<number | null>(null);
   const [draftWeek, setDraftWeek] = useState<SyllabusScheduleItem | null>(null);
-  const [editSubtopicInput, setEditSubtopicInput] = useState('');
-  const [editLoInput, setEditLoInput] = useState('');
+
+  const [editingSubtopic, setEditingSubtopic] = useState<{
+    weekIdx: number;
+    subIdx: number;
+  } | null>(null);
+  const [draftSubtopic, setDraftSubtopic] = useState<{
+    subtopic: string;
+    clos: string[];
+    customCloInput: string;
+    losText: string;
+    slosText: string;
+    activitiesAndAssessment: string;
+  } | null>(null);
+
+  const [addingSubtopicWeekIdx, setAddingSubtopicWeekIdx] = useState<number | null>(null);
+  const [newSubtopicRowDraft, setNewSubtopicRowDraft] = useState<{
+    subtopic: string;
+    clos: string[];
+    customCloInput: string;
+    losText: string;
+    slosText: string;
+    activitiesAndAssessment: string;
+  } | null>(null);
+
+  const [expandedReportWeeks, setExpandedReportWeeks] = useState<Record<number, boolean>>({});
 
   const [isAddingWeek, setIsAddingWeek] = useState(false);
   const [newWeekDraft, setNewWeekDraft] = useState<SyllabusScheduleItem | null>(null);
@@ -184,6 +326,27 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
       .filter(({ row, alignedLos }) => !query || matchesQuery({ ...row, learningOutcomes: alignedLos }));
   }, [data.weeklySchedule, tqfWeeklyPlan, query]);
 
+  const subtopicAnalysisStats = useMemo(() => {
+    const total = data.weeklySchedule.length;
+    const analyzed = data.weeklySchedule.filter(
+      (w) =>
+        Array.isArray(w.subtopicEntries) &&
+        w.subtopicEntries.length > 0 &&
+        w.subtopicEntries.some(
+          (e) =>
+            (e.clos?.length ?? 0) > 0 ||
+            (e.los?.length ?? 0) > 0 ||
+            (e.slos?.length ?? 0) > 0
+        )
+    ).length;
+    const totalSubtopics = data.weeklySchedule.reduce((sum, w) => {
+      if (w.subtopicEntries && w.subtopicEntries.length > 0) return sum + w.subtopicEntries.length;
+      if (w.subtopics && w.subtopics.length > 0) return sum + w.subtopics.length;
+      return sum + 1;
+    }, 0);
+    return { total, analyzed, missing: Math.max(0, total - analyzed), totalSubtopics };
+  }, [data.weeklySchedule]);
+
   const gradingRowsWithIndex = useMemo(() => {
     return data.gradingAndEvaluation.components
       .map((item, idx) => ({ item, idx }))
@@ -203,7 +366,17 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
   }, [data.additionalSections, query]);
 
   const cloQuickOptions = useMemo(() => {
-    return (tqfClos || []).map((c, idx) => {
+    if (tqfClos && tqfClos.length > 0) {
+      return tqfClos.map((c, idx) => {
+        const code = c.code?.trim() || `CLO ${idx + 1}`;
+        const desc = c.description?.trim() || '';
+        return {
+          shortCode: code,
+          fullText: desc ? `${code}: ${desc}` : code,
+        };
+      });
+    }
+    return (data.learningOutcomes || []).map((c, idx) => {
       const code = c.code?.trim() || `CLO ${idx + 1}`;
       const desc = c.description?.trim() || '';
       return {
@@ -211,7 +384,7 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
         fullText: desc ? `${code}: ${desc}` : code,
       };
     });
-  }, [tqfClos]);
+  }, [tqfClos, data.learningOutcomes]);
 
   const commitUpdate = (updated: SyllabusExtractedData) => {
     onUpdateData?.(updated);
@@ -251,112 +424,47 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
     setIsEditingCourseInfo(false);
   };
 
-  // --- Weekly Schedule CRUD Handlers ---
+  // --- Weekly Schedule CRUD Handlers (Week-level & Per-Subtopic) ---
+  const toggleReportExpanded = (weekIdx: number) => {
+    setExpandedReportWeeks((prev) => ({ ...prev, [weekIdx]: !prev[weekIdx] }));
+  };
+
+  const cancelEditSubtopic = () => {
+    setEditingSubtopic(null);
+    setDraftSubtopic(null);
+  };
+
+  const cancelAddSubtopicRow = () => {
+    setAddingSubtopicWeekIdx(null);
+    setNewSubtopicRowDraft(null);
+  };
+
   const startEditWeek = (idx: number) => {
     const target = data.weeklySchedule[idx];
     if (!target) return;
-    const match = findMatchingTqfWeeklyLos(target, idx, tqfWeeklyPlan);
+    cancelEditSubtopic();
+    cancelAddSubtopicRow();
     setIsAddingWeek(false);
     setNewWeekDraft(null);
     setNewSubtopicInput('');
     setNewLoInput('');
     setEditingWeekIdx(idx);
-    setDraftWeek({
-      ...target,
-      subtopics: [...(target.subtopics || [])],
-      learningOutcomes: [...match.los],
-    });
-    setEditSubtopicInput('');
-    setEditLoInput('');
+    setDraftWeek({ ...target });
   };
 
   const cancelEditWeek = () => {
     setEditingWeekIdx(null);
     setDraftWeek(null);
-    setEditSubtopicInput('');
-    setEditLoInput('');
-  };
-
-  const addSubtopicToDraft = () => {
-    const val = editSubtopicInput.trim();
-    if (!val || !draftWeek) return;
-    const list = draftWeek.subtopics || [];
-    if (!list.includes(val)) {
-      setDraftWeek({ ...draftWeek, subtopics: [...list, val] });
-    }
-    setEditSubtopicInput('');
-  };
-
-  const removeSubtopicFromDraft = (sub: string) => {
-    if (!draftWeek) return;
-    setDraftWeek({
-      ...draftWeek,
-      subtopics: (draftWeek.subtopics || []).filter((s) => s !== sub),
-    });
-  };
-
-  const toggleDraftLo = (loText: string) => {
-    if (!draftWeek) return;
-    const current = draftWeek.learningOutcomes || [];
-    const exists = current.includes(loText);
-    setDraftWeek({
-      ...draftWeek,
-      learningOutcomes: exists ? current.filter((l) => l !== loText) : [...current, loText],
-      customLearningOutcomes: true,
-    });
-  };
-
-  const addCustomLoToDraft = () => {
-    const val = editLoInput.trim();
-    if (!val || !draftWeek) return;
-    const current = draftWeek.learningOutcomes || [];
-    if (!current.includes(val)) {
-      setDraftWeek({
-        ...draftWeek,
-        learningOutcomes: [...current, val],
-        customLearningOutcomes: true,
-      });
-    }
-    setEditLoInput('');
-  };
-
-  const resetDraftLoToTqfAuto = () => {
-    if (!draftWeek || editingWeekIdx === null) return;
-    const autoMatch = findMatchingTqfWeeklyLos(
-      { ...draftWeek, customLearningOutcomes: false },
-      editingWeekIdx,
-      tqfWeeklyPlan
-    );
-    setDraftWeek({
-      ...draftWeek,
-      learningOutcomes: autoMatch.los,
-      customLearningOutcomes: false,
-    });
   };
 
   const saveEditWeek = () => {
     if (editingWeekIdx === null || !draftWeek) return;
-    const pendingSub = editSubtopicInput.trim();
-    const baseSubs = draftWeek.subtopics || [];
-    const combinedSubs =
-      pendingSub && !baseSubs.includes(pendingSub) ? [...baseSubs, pendingSub] : baseSubs;
-
-    const pendingLo = editLoInput.trim();
-    const baseLos = draftWeek.learningOutcomes || [];
-    const combinedLos =
-      pendingLo && !baseLos.includes(pendingLo) ? [...baseLos, pendingLo] : baseLos;
-
     const nextSchedule = [...data.weeklySchedule];
     nextSchedule[editingWeekIdx] = {
-      ...draftWeek,
+      ...nextSchedule[editingWeekIdx],
       week: draftWeek.week.trim() || `สัปดาห์ที่ ${editingWeekIdx + 1}`,
       dateRange: draftWeek.dateRange.trim(),
       topics: draftWeek.topics.trim(),
-      subtopics: combinedSubs.map((s) => s.trim()).filter(Boolean),
-      learningOutcomes: combinedLos.map((l) => l.trim()).filter(Boolean),
-      customLearningOutcomes:
-        draftWeek.customLearningOutcomes === true || Boolean(pendingLo) ? true : undefined,
-      activitiesOrAssignments: draftWeek.activitiesOrAssignments.trim(),
       readings: draftWeek.readings.trim(),
       instructor: draftWeek.instructor.trim(),
     };
@@ -364,8 +472,205 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
     cancelEditWeek();
   };
 
+  const startEditSubtopic = (weekIdx: number, subIdx: number, alignedLos: string[]) => {
+    const weekItem = data.weeklySchedule[weekIdx];
+    if (!weekItem) return;
+    const entries = getEffectiveSubtopicEntries(weekItem, alignedLos, weekIdx);
+    const target = entries[subIdx];
+    if (!target) return;
+
+    cancelEditWeek();
+    cancelAddSubtopicRow();
+    setIsAddingWeek(false);
+    setNewWeekDraft(null);
+    setEditingSubtopic({ weekIdx, subIdx });
+    setDraftSubtopic({
+      subtopic: target.subtopic || '',
+      clos: [...(target.clos || [])],
+      customCloInput: '',
+      losText: (target.los || []).join('\n'),
+      slosText: (target.slos || []).join('\n'),
+      activitiesAndAssessment: target.activitiesAndAssessment || '',
+    });
+  };
+
+  const toggleDraftSubtopicClo = (cloText: string) => {
+    if (!draftSubtopic) return;
+    const current = draftSubtopic.clos;
+    if (cloText === NO_DIRECT_CLO_LABEL) {
+      setDraftSubtopic({
+        ...draftSubtopic,
+        clos: current.includes(NO_DIRECT_CLO_LABEL) ? [] : [NO_DIRECT_CLO_LABEL],
+      });
+      return;
+    }
+    const withoutNoDirect = current.filter((c) => c !== NO_DIRECT_CLO_LABEL);
+    const exists = withoutNoDirect.includes(cloText);
+    setDraftSubtopic({
+      ...draftSubtopic,
+      clos: exists ? withoutNoDirect.filter((c) => c !== cloText) : [...withoutNoDirect, cloText],
+    });
+  };
+
+  const addCustomCloToDraftSubtopic = () => {
+    if (!draftSubtopic) return;
+    const val = draftSubtopic.customCloInput.trim();
+    if (!val) return;
+    const nextClos = draftSubtopic.clos.filter((c) => c !== NO_DIRECT_CLO_LABEL);
+    if (!nextClos.includes(val)) nextClos.push(val);
+    setDraftSubtopic({ ...draftSubtopic, clos: nextClos, customCloInput: '' });
+  };
+
+  const saveEditSubtopic = (alignedLos: string[]) => {
+    if (!editingSubtopic || !draftSubtopic) return;
+    const { weekIdx, subIdx } = editingSubtopic;
+    const weekItem = data.weeklySchedule[weekIdx];
+    if (!weekItem) return;
+
+    const entries = [...getEffectiveSubtopicEntries(weekItem, alignedLos, weekIdx)];
+    const pendingClo = draftSubtopic.customCloInput.trim();
+    const closList = pendingClo
+      ? Array.from(
+          new Set([
+            ...draftSubtopic.clos.filter((c) => c !== NO_DIRECT_CLO_LABEL),
+            pendingClo,
+          ])
+        )
+      : draftSubtopic.clos;
+
+    const existing = entries[subIdx];
+    entries[subIdx] = {
+      id: existing?.id || `w${weekIdx + 1}-s${subIdx + 1}`,
+      subtopic: draftSubtopic.subtopic.trim(),
+      clos: closList.map((c) => c.trim()).filter(Boolean),
+      los: linesToArray(draftSubtopic.losText),
+      slos: linesToArray(draftSubtopic.slosText),
+      activitiesAndAssessment: draftSubtopic.activitiesAndAssessment.trim(),
+    };
+
+    const nextSchedule = [...data.weeklySchedule];
+    nextSchedule[weekIdx] = syncWeekFromSubtopicEntries(weekItem, entries);
+    commitUpdate({ ...data, weeklySchedule: nextSchedule });
+    cancelEditSubtopic();
+  };
+
+  const openAddSubtopicRow = (weekIdx: number) => {
+    cancelEditWeek();
+    cancelEditSubtopic();
+    setIsAddingWeek(false);
+    setNewWeekDraft(null);
+    setAddingSubtopicWeekIdx(weekIdx);
+    setNewSubtopicRowDraft({
+      subtopic: '',
+      clos: [],
+      customCloInput: '',
+      losText: '',
+      slosText: '',
+      activitiesAndAssessment: '',
+    });
+  };
+
+  const toggleNewSubtopicClo = (cloText: string) => {
+    if (!newSubtopicRowDraft) return;
+    const current = newSubtopicRowDraft.clos;
+    if (cloText === NO_DIRECT_CLO_LABEL) {
+      setNewSubtopicRowDraft({
+        ...newSubtopicRowDraft,
+        clos: current.includes(NO_DIRECT_CLO_LABEL) ? [] : [NO_DIRECT_CLO_LABEL],
+      });
+      return;
+    }
+    const withoutNoDirect = current.filter((c) => c !== NO_DIRECT_CLO_LABEL);
+    const exists = withoutNoDirect.includes(cloText);
+    setNewSubtopicRowDraft({
+      ...newSubtopicRowDraft,
+      clos: exists ? withoutNoDirect.filter((c) => c !== cloText) : [...withoutNoDirect, cloText],
+    });
+  };
+
+  const addCustomCloToNewSubtopic = () => {
+    if (!newSubtopicRowDraft) return;
+    const val = newSubtopicRowDraft.customCloInput.trim();
+    if (!val) return;
+    const nextClos = newSubtopicRowDraft.clos.filter((c) => c !== NO_DIRECT_CLO_LABEL);
+    if (!nextClos.includes(val)) nextClos.push(val);
+    setNewSubtopicRowDraft({ ...newSubtopicRowDraft, clos: nextClos, customCloInput: '' });
+  };
+
+  const saveNewSubtopicRow = (weekIdx: number, alignedLos: string[]) => {
+    if (!newSubtopicRowDraft) return;
+    const weekItem = data.weeklySchedule[weekIdx];
+    if (!weekItem) return;
+
+    const currentEntries = getEffectiveSubtopicEntries(weekItem, alignedLos, weekIdx);
+    const hasOnlyEmptyPlaceholder =
+      currentEntries.length === 1 &&
+      !currentEntries[0].subtopic.trim() &&
+      currentEntries[0].clos.length === 0 &&
+      currentEntries[0].los.length === 0 &&
+      currentEntries[0].slos.length === 0 &&
+      !currentEntries[0].activitiesAndAssessment.trim();
+
+    const pendingClo = newSubtopicRowDraft.customCloInput.trim();
+    const closList = pendingClo
+      ? Array.from(
+          new Set([
+            ...newSubtopicRowDraft.clos.filter((c) => c !== NO_DIRECT_CLO_LABEL),
+            pendingClo,
+          ])
+        )
+      : newSubtopicRowDraft.clos;
+
+    const newEntry: SyllabusSubtopicEntry = {
+      id: `w${weekIdx + 1}-s${Date.now()}`,
+      subtopic: newSubtopicRowDraft.subtopic.trim(),
+      clos: closList.map((c) => c.trim()).filter(Boolean),
+      los: linesToArray(newSubtopicRowDraft.losText),
+      slos: linesToArray(newSubtopicRowDraft.slosText),
+      activitiesAndAssessment: newSubtopicRowDraft.activitiesAndAssessment.trim(),
+    };
+
+    const nextEntries = hasOnlyEmptyPlaceholder
+      ? [newEntry]
+      : [...currentEntries, newEntry];
+
+    const nextSchedule = [...data.weeklySchedule];
+    nextSchedule[weekIdx] = syncWeekFromSubtopicEntries(weekItem, nextEntries);
+    commitUpdate({ ...data, weeklySchedule: nextSchedule });
+    cancelAddSubtopicRow();
+  };
+
+  const handleDeleteSubtopicRow = (weekIdx: number, subIdx: number, alignedLos: string[]) => {
+    const weekItem = data.weeklySchedule[weekIdx];
+    if (!weekItem) return;
+    if (editingSubtopic?.weekIdx === weekIdx && editingSubtopic.subIdx === subIdx) {
+      cancelEditSubtopic();
+    }
+    const currentEntries = getEffectiveSubtopicEntries(weekItem, alignedLos, weekIdx);
+    let nextEntries: SyllabusSubtopicEntry[];
+    if (currentEntries.length <= 1) {
+      nextEntries = [
+        {
+          id: `w${weekIdx + 1}-s1`,
+          subtopic: '',
+          clos: [],
+          los: [],
+          slos: [],
+          activitiesAndAssessment: '',
+        },
+      ];
+    } else {
+      nextEntries = currentEntries.filter((_, i) => i !== subIdx);
+    }
+    const nextSchedule = [...data.weeklySchedule];
+    nextSchedule[weekIdx] = syncWeekFromSubtopicEntries(weekItem, nextEntries);
+    commitUpdate({ ...data, weeklySchedule: nextSchedule });
+  };
+
   const openAddWeekForm = () => {
     cancelEditWeek();
+    cancelEditSubtopic();
+    cancelAddSubtopicRow();
     const nextNumber = data.weeklySchedule.length + 1;
     const defaultInstructor =
       data.weeklySchedule[data.weeklySchedule.length - 1]?.instructor ||
@@ -440,23 +745,40 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
     if (!newWeekDraft) return;
     const pendingSub = newSubtopicInput.trim();
     const baseSubs = newWeekDraft.subtopics || [];
-    const combinedSubs =
-      pendingSub && !baseSubs.includes(pendingSub) ? [...baseSubs, pendingSub] : baseSubs;
+    const combinedSubs = (
+      pendingSub && !baseSubs.includes(pendingSub) ? [...baseSubs, pendingSub] : baseSubs
+    )
+      .map((s) => s.trim())
+      .filter(Boolean);
 
     const pendingLo = newLoInput.trim();
     const baseLos = newWeekDraft.learningOutcomes || [];
     const combinedLos =
       pendingLo && !baseLos.includes(pendingLo) ? [...baseLos, pendingLo] : baseLos;
     const cleanedLos = combinedLos.map((l) => l.trim()).filter(Boolean);
+    const cleanedActivities = newWeekDraft.activitiesOrAssignments.trim();
+
+    const subtopicEntries: SyllabusSubtopicEntry[] =
+      combinedSubs.length > 0
+        ? combinedSubs.map((sub, sIdx) => ({
+            id: `w${data.weeklySchedule.length + 1}-s${sIdx + 1}`,
+            subtopic: sub,
+            clos: [],
+            los: sIdx === 0 ? cleanedLos : [],
+            slos: [],
+            activitiesAndAssessment: sIdx === 0 ? cleanedActivities : '',
+          }))
+        : [];
 
     const nextItem: SyllabusScheduleItem = {
       week: newWeekDraft.week.trim() || `สัปดาห์ที่ ${data.weeklySchedule.length + 1}`,
       dateRange: newWeekDraft.dateRange.trim(),
       topics: newWeekDraft.topics.trim(),
-      subtopics: combinedSubs.map((s) => s.trim()).filter(Boolean),
+      subtopics: combinedSubs,
+      ...(subtopicEntries.length > 0 ? { subtopicEntries } : {}),
       learningOutcomes: cleanedLos,
       ...(cleanedLos.length > 0 ? { customLearningOutcomes: true } : {}),
-      activitiesOrAssignments: newWeekDraft.activitiesOrAssignments.trim(),
+      activitiesOrAssignments: cleanedActivities,
       readings: newWeekDraft.readings.trim(),
       instructor: newWeekDraft.instructor.trim(),
     };
@@ -472,6 +794,8 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
     if (!target) return;
     if (editingWeekIdx === idx) cancelEditWeek();
     else if (editingWeekIdx !== null && editingWeekIdx > idx) setEditingWeekIdx(editingWeekIdx - 1);
+    if (editingSubtopic?.weekIdx === idx) cancelEditSubtopic();
+    if (addingSubtopicWeekIdx === idx) cancelAddSubtopicRow();
 
     setLastDeletedWeek({ index: idx, item: target });
     commitUpdate({
@@ -491,6 +815,8 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
 
   const handleRenumberWeeks = () => {
     cancelEditWeek();
+    cancelEditSubtopic();
+    cancelAddSubtopicRow();
     const renumbered = data.weeklySchedule.map((item, idx) => ({
       ...item,
       week: `สัปดาห์ที่ ${idx + 1}`,
@@ -1435,32 +1761,50 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
             )}
           </div>
 
-          {/* 3. ตารางเรียนรายสัปดาห์ */}
+          {/* 3. ตารางเรียนรายสัปดาห์ (รายหัวข้อย่อยประจำสัปดาห์: CLO · LO · SLO · การประเมิน) */}
           <div id="syl-schedule" className="scroll-mt-24 pt-8 border-t border-slate-200 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">3. แผนการเรียนและหัวข้อรายสัปดาห์</h3>
                 <p className="mt-0.5 text-xs text-slate-600">
-                  {canEdit
-                    ? 'สามารถเพิ่ม ลบ หรือแก้ไขรายละเอียดแต่ละสัปดาห์ (วันที่ หัวข้อ หัวข้อย่อย LO/CLO กิจกรรม เอกสารอ่านประกอบ และผู้สอน) ได้โดยตรง'
-                    : tqfWeeklyPlan && tqfWeeklyPlan.length > 0
-                      ? 'ช่อง LO / CLO ที่สอดคล้อง เชื่อมโยงกับ LO ประจำสัปดาห์จากขั้นตอนที่ 1 โดยอัตโนมัติ'
-                      : 'แผนการจัดการเรียนรู้รายสัปดาห์จาก Course Schedule'}
+                  แจกแจงรายหัวข้อย่อยประจำสัปดาห์ครบ 10 คอลัมน์ (CLO ยึดข้อความเดิมจาก มคอ. · LO · SLO · กิจกรรม / งาน / การประเมิน) พร้อมรายงานวิเคราะห์ 6 หัวข้อ และแก้ไขได้รายหัวข้อย่อย
                 </p>
               </div>
-              {canEdit && (
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {data.weeklySchedule.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleRenumberWeeks}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                      title="จัดเลขลำดับสัปดาห์ที่ 1 ถึงสัปดาห์สุดท้ายใหม่"
-                    >
-                      <ListOrdered className="w-3.5 h-3.5" />
-                      <span>เรียงเลขสัปดาห์ 1–{data.weeklySchedule.length}</span>
-                    </button>
-                  )}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onGenerateSubtopicAnalysis && data.weeklySchedule.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onGenerateSubtopicAnalysis()}
+                    disabled={isGeneratingSubtopicAnalysis || isGeneratingObeLos || isGeneratingAssessments}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                    title="วิเคราะห์รายหัวข้อย่อยประจำสัปดาห์ (CLO เดิมจาก มคอ. · LO · SLO · วิธีประเมินผล · รายงาน 6 หัวข้อ)"
+                  >
+                    {isGeneratingSubtopicAnalysis && analyzingWeekIndex === null ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {isGeneratingSubtopicAnalysis && analyzingWeekIndex === null
+                        ? 'กำลังวิเคราะห์รายหัวข้อย่อย...'
+                        : subtopicAnalysisStats.analyzed > 0
+                          ? 'วิเคราะห์รายหัวข้อย่อยใหม่ (CLO · LO · SLO)'
+                          : 'วิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · การประเมิน)'}
+                    </span>
+                  </button>
+                )}
+                {canEdit && data.weeklySchedule.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleRenumberWeeks}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    title="จัดเลขลำดับสัปดาห์ที่ 1 ถึงสัปดาห์สุดท้ายใหม่"
+                  >
+                    <ListOrdered className="w-3.5 h-3.5" />
+                    <span>เรียงเลขสัปดาห์ 1–{data.weeklySchedule.length}</span>
+                  </button>
+                )}
+                {canEdit && (
                   <button
                     type="button"
                     onClick={openAddWeekForm}
@@ -1469,9 +1813,110 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
                     <Plus className="w-3.5 h-3.5" />
                     <span>เพิ่มสัปดาห์</span>
                   </button>
+                )}
+              </div>
+            </div>
+
+            {isGeneratingSubtopicAnalysis && (
+              <div className="px-4 py-3 bg-teal-50 border border-teal-200 rounded-lg flex items-center gap-2.5 text-xs text-teal-900">
+                <Loader2 className="w-4 h-4 text-teal-700 animate-spin shrink-0" />
+                <span>
+                  {subtopicAnalysisStageMessage ||
+                    'กำลังวิเคราะห์รายหัวข้อย่อยประจำสัปดาห์ (ยึด CLO เดิมจาก มคอ. · ออกแบบ LO, SLO, วิธีประเมินผล และรายงาน 6 หัวข้อ)...'}
+                </span>
+              </div>
+            )}
+
+            {isGeneratingObeLos && (
+              <div className="px-4 py-3 bg-teal-50 border border-teal-200 rounded-lg flex items-center gap-2.5 text-xs text-teal-900">
+                <Loader2 className="w-4 h-4 text-teal-700 animate-spin shrink-0" />
+                <span>{obeLoStageMessage || 'กำลังเขียน LO ประจำสัปดาห์...'}</span>
+              </div>
+            )}
+
+            {isGeneratingAssessments && (
+              <div className="px-4 py-3 bg-indigo-50 border border-indigo-200 rounded-lg flex items-center gap-2.5 text-xs text-indigo-900">
+                <Loader2 className="w-4 h-4 text-indigo-700 animate-spin shrink-0" />
+                <span>{assessmentStageMessage || 'กำลังเขียนวิธีการวัดและประเมินผล...'}</span>
+              </div>
+            )}
+
+            {!isGeneratingSubtopicAnalysis && subtopicAnalysisError && (
+              <div className="px-4 py-3 bg-red-50 border border-red-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-red-800">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <span>{subtopicAnalysisError}</span>
+                </div>
+                {onGenerateSubtopicAnalysis && (
+                  <button
+                    type="button"
+                    onClick={() => onGenerateSubtopicAnalysis()}
+                    className="px-3 py-1.5 text-xs font-medium text-red-800 bg-white border border-red-300 rounded-md hover:bg-red-50 whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                  >
+                    ลองวิเคราะห์อีกครั้ง
+                  </button>
+                )}
+              </div>
+            )}
+
+            {!isGeneratingObeLos && obeLoError && (
+              <div className="px-4 py-3 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2 text-xs text-red-800">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <span>{obeLoError}</span>
+              </div>
+            )}
+
+            {!isGeneratingAssessments && assessmentError && (
+              <div className="px-4 py-3 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2 text-xs text-red-800">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <span>{assessmentError}</span>
+              </div>
+            )}
+
+            {!isGeneratingSubtopicAnalysis && subtopicAnalysisNotice && (
+              <div className="px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center gap-2 text-xs text-emerald-900">
+                <Check className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>{subtopicAnalysisNotice}</span>
+              </div>
+            )}
+
+            {!isGeneratingObeLos && obeLoNotice && (
+              <div className="px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center gap-2 text-xs text-emerald-900">
+                <Check className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>{obeLoNotice}</span>
+              </div>
+            )}
+
+            {!isGeneratingAssessments && assessmentNotice && (
+              <div className="px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center gap-2 text-xs text-emerald-900">
+                <Check className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>{assessmentNotice}</span>
+              </div>
+            )}
+
+            {!isGeneratingSubtopicAnalysis &&
+              !subtopicAnalysisError &&
+              onGenerateSubtopicAnalysis &&
+              subtopicAnalysisStats.total > 0 &&
+              subtopicAnalysisStats.missing > 0 && (
+                <div className="px-4 py-3 bg-teal-50/70 border border-teal-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-700">
+                  <div className="leading-relaxed">
+                    <span className="font-semibold text-teal-900">
+                      ยังไม่ได้วิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล) จำนวน {subtopicAnalysisStats.missing} จาก {subtopicAnalysisStats.total} สัปดาห์
+                    </span>{' '}
+                    — กดปุ่มเพื่อแตกตารางเป็นรายหัวข้อย่อยประจำสัปดาห์ โดยยึดข้อความ CLO เดิมจาก มคอ. ออกแบบ LO, SLO, วิธีประเมินผล และสร้างรายงานวิเคราะห์ 6 หัวข้อให้อัตโนมัติ
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onGenerateSubtopicAnalysis()}
+                    disabled={isGeneratingObeLos || isGeneratingAssessments}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer w-fit disabled:opacity-60"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>วิเคราะห์รายหัวข้อย่อยครบทุกสัปดาห์</span>
+                  </button>
                 </div>
               )}
-            </div>
 
             {/* Add New Week Inline Form */}
             {canEdit && isAddingWeek && newWeekDraft && (
@@ -1490,7 +1935,7 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
 
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
                   <div className="md:col-span-3 space-y-1">
-                    <label className="block text-xs font-medium text-slate-600">สัปดาห์</label>
+                    <label className="block text-xs font-medium text-slate-600">สัปดาห์ที่</label>
                     <input
                       type="text"
                       value={newWeekDraft.week}
@@ -1539,7 +1984,7 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
                       onChange={(e) =>
                         setNewWeekDraft({ ...newWeekDraft, activitiesOrAssignments: e.target.value })
                       }
-                      placeholder="บรรยาย / กรณีศึกษา / แบบฝึกหัด / สอบย่อย..."
+                      placeholder="บรรยาย / กรณีศึกษา / แบบฝึกหัด / วิธีประเมินผล..."
                       className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
                     />
                   </div>
@@ -1603,7 +2048,7 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
 
                   <div className="md:col-span-12 space-y-2">
                     <label className="block text-xs font-medium text-slate-600">
-                      LO / CLO ที่สอดคล้อง (ปล่อยว่างเพื่อให้ระบบเชื่อมโยงจาก มคอ.3 อัตโนมัติ)
+                      LO เบื้องต้นประจำสัปดาห์ (สามารถให้ AI วิเคราะห์แยกเป็นรายหัวข้อย่อย CLO / LO / SLO ภายหลังได้)
                     </label>
                     {(newWeekDraft.learningOutcomes || []).length > 0 && (
                       <div className="flex flex-wrap gap-1.5">
@@ -1625,30 +2070,6 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
                         ))}
                       </div>
                     )}
-                    {cloQuickOptions.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11px] font-medium text-slate-500 mr-1">เลือกจาก CLO มคอ.3:</span>
-                        {cloQuickOptions.map((opt, optIdx) => {
-                          const selected = (newWeekDraft.learningOutcomes || []).includes(opt.fullText);
-                          return (
-                            <button
-                              key={optIdx}
-                              type="button"
-                              onClick={() => toggleNewWeekLo(opt.fullText)}
-                              title={opt.fullText}
-                              className={`px-2 py-1 text-[11px] font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
-                                selected
-                                  ? 'bg-blue-800 text-white border-blue-800'
-                                  : 'bg-white text-slate-700 border-slate-300 hover:border-blue-700'
-                              }`}
-                            >
-                              {selected ? '✓ ' : '+ '}
-                              {opt.shortCode}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
                     <div className="flex items-center gap-2 max-w-lg">
                       <input
                         type="text"
@@ -1660,7 +2081,7 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
                             addCustomLoToNewWeek();
                           }
                         }}
-                        placeholder="พิมพ์ LO เฉพาะสัปดาห์แล้วกดเพิ่ม..."
+                        placeholder="เช่น อธิบายหลักการทำงานของ... เพื่อประยุกต์ใช้ใน..."
                         className="flex-1 min-w-0 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
                       />
                       <button
@@ -1741,295 +2162,908 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
               <div className="overflow-x-auto border border-slate-200 rounded-lg">
                 <table className="w-full text-left border-collapse text-sm">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-600">
-                      <th className="py-2.5 px-3 w-24 whitespace-nowrap">สัปดาห์</th>
-                      <th className="py-2.5 px-3 w-28">วันที่</th>
-                      <th className="py-2.5 px-3 min-w-[180px]">หัวข้อการสอน</th>
-                      <th className="py-2.5 px-3 min-w-[220px]">หัวข้อย่อยประจำสัปดาห์</th>
-                      <th className="py-2.5 px-3 min-w-[220px]">LO / CLO ที่สอดคล้อง</th>
-                      <th className="py-2.5 px-3 min-w-[160px]">กิจกรรม / งาน / การประเมิน</th>
-                      <th className="py-2.5 px-3 min-w-[140px]">เอกสารอ่านประกอบ</th>
-                      <th className="py-2.5 px-3 w-32">ผู้สอน</th>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700">
+                      <th className="py-2.5 px-3 w-28 whitespace-nowrap border-r border-slate-200/70">สัปดาห์ที่</th>
+                      <th className="py-2.5 px-3 min-w-[180px] border-r border-slate-200/70">หัวข้อการสอน</th>
+                      <th className="py-2.5 px-3 min-w-[180px] border-r border-slate-200/70">หัวข้อย่อยประจำสัปดาห์</th>
+                      <th className="py-2.5 px-3 min-w-[200px] border-r border-slate-200/70">CLO</th>
+                      <th className="py-2.5 px-3 min-w-[220px] border-r border-slate-200/70">LO</th>
+                      <th className="py-2.5 px-3 min-w-[240px] border-r border-slate-200/70">SLO</th>
+                      <th className="py-2.5 px-3 min-w-[230px] border-r border-slate-200/70">กิจกรรม / งาน / การประเมิน</th>
+                      <th className="py-2.5 px-3 min-w-[140px] border-r border-slate-200/70">เอกสารอ่านประกอบ</th>
+                      <th className="py-2.5 px-3 w-32 border-r border-slate-200/70">ผู้สอน</th>
                       {canEdit && <th className="py-2.5 px-3 w-28 text-right whitespace-nowrap">จัดการ</th>}
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody>
                     {scheduleRowsWithAlignment.map(({ row, idx, alignedLos }) => {
-                      const isEditing = canEdit && editingWeekIdx === idx && draftWeek !== null;
-
-                      if (isEditing && draftWeek) {
-                        return (
-                          <tr key={idx} className="bg-blue-50/35 align-top">
-                            <td className="p-2.5">
-                              <input
-                                type="text"
-                                value={draftWeek.week}
-                                onChange={(e) => setDraftWeek({ ...draftWeek, week: e.target.value })}
-                                className="w-full px-2 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                                placeholder="สัปดาห์ที่ 1"
-                              />
-                            </td>
-                            <td className="p-2.5">
-                              <input
-                                type="text"
-                                value={draftWeek.dateRange}
-                                onChange={(e) => setDraftWeek({ ...draftWeek, dateRange: e.target.value })}
-                                className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                                placeholder="วันที่"
-                              />
-                            </td>
-                            <td className="p-2.5">
-                              <textarea
-                                rows={3}
-                                value={draftWeek.topics}
-                                onChange={(e) => setDraftWeek({ ...draftWeek, topics: e.target.value })}
-                                className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
-                                placeholder="หัวข้อการสอน..."
-                              />
-                            </td>
-                            <td className="p-2.5 space-y-2">
-                              {(draftWeek.subtopics || []).length > 0 && (
-                                <div className="space-y-1">
-                                  {(draftWeek.subtopics || []).map((sub, sIdx) => (
-                                    <div
-                                      key={sIdx}
-                                      className="flex items-start justify-between gap-1.5 bg-white border border-slate-200 rounded-md px-2 py-1 text-xs text-slate-800"
-                                    >
-                                      <span className="leading-snug">{sub}</span>
-                                      <button
-                                        type="button"
-                                        onClick={() => removeSubtopicFromDraft(sub)}
-                                        className="text-slate-400 hover:text-red-600 shrink-0 cursor-pointer"
-                                        aria-label="ลบหัวข้อย่อย"
-                                      >
-                                        <X className="w-3.5 h-3.5" />
-                                      </button>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                              <div className="flex items-center gap-1">
-                                <input
-                                  type="text"
-                                  value={editSubtopicInput}
-                                  onChange={(e) => setEditSubtopicInput(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      addSubtopicToDraft();
-                                    }
-                                  }}
-                                  placeholder="เพิ่มหัวข้อย่อย..."
-                                  className="flex-1 min-w-0 px-2 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={addSubtopicToDraft}
-                                  className="px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 shrink-0 cursor-pointer"
-                                >
-                                  เพิ่ม
-                                </button>
-                              </div>
-                            </td>
-                            <td className="p-2.5 space-y-2">
-                              {(draftWeek.learningOutcomes || []).length > 0 && (
-                                <div className="space-y-1">
-                                  {(draftWeek.learningOutcomes || []).map((lo, loIdx) => (
-                                    <div
-                                      key={loIdx}
-                                      className="flex items-start justify-between gap-1.5 bg-white border border-slate-200 rounded-md px-2 py-1 text-xs text-slate-800"
-                                    >
-                                      <span className="leading-snug">{lo}</span>
-                                      <button
-                                        type="button"
-                                        onClick={() => toggleDraftLo(lo)}
-                                        className="text-slate-400 hover:text-red-600 shrink-0 cursor-pointer"
-                                        aria-label="ลบ LO นี้"
-                                      >
-                                        <X className="w-3.5 h-3.5" />
-                                      </button>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                              {cloQuickOptions.length > 0 && (
-                                <div className="flex flex-wrap gap-1">
-                                  {cloQuickOptions.map((opt, optIdx) => {
-                                    const selected = (draftWeek.learningOutcomes || []).includes(opt.fullText);
-                                    return (
-                                      <button
-                                        key={optIdx}
-                                        type="button"
-                                        onClick={() => toggleDraftLo(opt.fullText)}
-                                        title={opt.fullText}
-                                        className={`px-1.5 py-0.5 text-[11px] font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
-                                          selected
-                                            ? 'bg-blue-800 text-white border-blue-800'
-                                            : 'bg-white text-slate-700 border-slate-300 hover:border-blue-700'
-                                        }`}
-                                      >
-                                        {selected ? '✓ ' : '+ '}
-                                        {opt.shortCode}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                              <div className="flex items-center gap-1">
-                                <input
-                                  type="text"
-                                  value={editLoInput}
-                                  onChange={(e) => setEditLoInput(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      addCustomLoToDraft();
-                                    }
-                                  }}
-                                  placeholder="เพิ่ม LO/CLO..."
-                                  className="flex-1 min-w-0 px-2 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={addCustomLoToDraft}
-                                  className="px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 shrink-0 cursor-pointer"
-                                >
-                                  เพิ่ม
-                                </button>
-                              </div>
-                              {tqfWeeklyPlan && tqfWeeklyPlan.length > 0 && draftWeek.customLearningOutcomes && (
-                                <button
-                                  type="button"
-                                  onClick={resetDraftLoToTqfAuto}
-                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:text-blue-900 cursor-pointer"
-                                >
-                                  <RotateCcw className="w-3 h-3" />
-                                  <span>ดึง LO อัตโนมัติจาก มคอ.3</span>
-                                </button>
-                              )}
-                            </td>
-                            <td className="p-2.5">
-                              <textarea
-                                rows={3}
-                                value={draftWeek.activitiesOrAssignments}
-                                onChange={(e) =>
-                                  setDraftWeek({ ...draftWeek, activitiesOrAssignments: e.target.value })
-                                }
-                                className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
-                                placeholder="กิจกรรม / งาน..."
-                              />
-                            </td>
-                            <td className="p-2.5">
-                              <textarea
-                                rows={3}
-                                value={draftWeek.readings}
-                                onChange={(e) => setDraftWeek({ ...draftWeek, readings: e.target.value })}
-                                className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
-                                placeholder="เอกสารอ่านประกอบ..."
-                              />
-                            </td>
-                            <td className="p-2.5">
-                              <input
-                                type="text"
-                                value={draftWeek.instructor}
-                                onChange={(e) => setDraftWeek({ ...draftWeek, instructor: e.target.value })}
-                                className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                                placeholder="ผู้สอน"
-                              />
-                            </td>
-                            <td className="p-2.5 text-right">
-                              <div className="flex flex-col gap-1.5 items-end">
-                                <button
-                                  type="button"
-                                  onClick={saveEditWeek}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-blue-800 rounded-md hover:bg-blue-900 whitespace-nowrap cursor-pointer"
-                                >
-                                  <Check className="w-3.5 h-3.5" />
-                                  <span>บันทึก</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={cancelEditWeek}
-                                  className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-                                >
-                                  ยกเลิก
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      }
+                      const colCount = canEdit ? 10 : 9;
+                      const isEditingWeekMeta = canEdit && editingWeekIdx === idx && draftWeek !== null;
+                      const entries = getEffectiveSubtopicEntries(row, alignedLos, idx);
+                      const isAddingSubHere =
+                        canEdit && addingSubtopicWeekIdx === idx && newSubtopicRowDraft !== null;
+                      const totalSpanRows = entries.length + (isAddingSubHere ? 1 : 0);
+                      const isReportOpen = Boolean(expandedReportWeeks[idx]) && Boolean(row.cloLoSloReport);
+                      const isAnalyzingThisWeek =
+                        isGeneratingSubtopicAnalysis && analyzingWeekIndex === idx;
 
                       return (
-                        <tr key={idx} className="hover:bg-slate-50/60 align-top">
-                          <td className="py-2.5 px-3 font-mono text-xs font-medium text-slate-700 tabular-nums whitespace-nowrap">
-                            {row.week}
-                          </td>
-                          <td className="py-2.5 px-3 text-xs text-slate-600 tabular-nums">{row.dateRange || '-'}</td>
-                          <td className="py-2.5 px-3 font-medium text-slate-900 leading-relaxed whitespace-pre-line">
-                            {row.topics || <span className="text-slate-400 font-normal">ยังไม่ได้ระบุหัวข้อ</span>}
-                          </td>
-                          <td className="py-2.5 px-3 text-xs text-slate-700 leading-relaxed">
-                            {row.subtopics && row.subtopics.length > 0 ? (
-                              <ul className="space-y-1">
-                                {row.subtopics.map((sub, subIdx) => (
-                                  <li key={subIdx} className="flex items-start gap-1.5">
-                                    <span className="text-slate-400 shrink-0">•</span>
-                                    <span>{sub}</span>
-                                  </li>
-                                ))}
-                              </ul>
-                            ) : (
-                              <span className="text-slate-400">-</span>
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3 text-xs text-slate-800 leading-relaxed">
-                            {alignedLos.length > 0 ? (
-                              <ul className="space-y-1">
-                                {alignedLos.map((lo, loIdx) => (
-                                  <li key={loIdx} className="flex items-start gap-1.5">
-                                    <span className="text-blue-800 font-mono shrink-0">•</span>
-                                    <span>{lo}</span>
-                                  </li>
-                                ))}
-                              </ul>
-                            ) : (
-                              <span className="text-slate-400">-</span>
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-700 text-xs leading-relaxed whitespace-pre-line">
-                            {row.activitiesOrAssignments || '-'}
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-600 text-xs leading-relaxed whitespace-pre-line">
-                            {row.readings || '-'}
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-700 text-xs">{row.instructor || '-'}</td>
-                          {canEdit && (
-                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => startEditWeek(idx)}
-                                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
-                                  title="แก้ไขสัปดาห์นี้"
-                                >
-                                  <Pencil className="w-3 h-3" />
-                                  <span>แก้ไข</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteWeek(idx)}
-                                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-red-700 bg-white border border-slate-200 rounded-md hover:bg-red-50 hover:border-red-200 transition-colors cursor-pointer"
-                                  title="ลบสัปดาห์นี้"
-                                  aria-label={`ลบ ${row.week}`}
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                  <span>ลบ</span>
-                                </button>
-                              </div>
-                            </td>
+                        <React.Fragment key={idx}>
+                          {/* Inline Week Metadata Editor */}
+                          {isEditingWeekMeta && draftWeek ? (
+                            <tr className="bg-blue-50/45 border-b border-slate-200">
+                              <td colSpan={colCount} className="p-4">
+                                <div className="space-y-3">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-semibold text-blue-900">
+                                      แก้ไขข้อมูลหลักของ {row.week} (หัวข้อย่อย CLO / LO / SLO เดิมจะถูกคงไว้ครบถ้วน)
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={cancelEditWeek}
+                                      className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                                      aria-label="ปิดการแก้ไขสัปดาห์"
+                                    >
+                                      <X className="w-4 h-4" />
+                                    </button>
+                                  </div>
+                                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                                    <div className="md:col-span-2 space-y-1">
+                                      <label className="block text-[11px] font-medium text-slate-600">สัปดาห์ที่</label>
+                                      <input
+                                        type="text"
+                                        value={draftWeek.week}
+                                        onChange={(e) => setDraftWeek({ ...draftWeek, week: e.target.value })}
+                                        className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                      />
+                                    </div>
+                                    <div className="md:col-span-2 space-y-1">
+                                      <label className="block text-[11px] font-medium text-slate-600">ช่วงวันที่</label>
+                                      <input
+                                        type="text"
+                                        value={draftWeek.dateRange}
+                                        onChange={(e) => setDraftWeek({ ...draftWeek, dateRange: e.target.value })}
+                                        placeholder="เช่น 12 ส.ค. 68"
+                                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                      />
+                                    </div>
+                                    <div className="md:col-span-4 space-y-1">
+                                      <label className="block text-[11px] font-medium text-slate-600">หัวข้อการสอน</label>
+                                      <textarea
+                                        rows={2}
+                                        value={draftWeek.topics}
+                                        onChange={(e) => setDraftWeek({ ...draftWeek, topics: e.target.value })}
+                                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
+                                      />
+                                    </div>
+                                    <div className="md:col-span-2 space-y-1">
+                                      <label className="block text-[11px] font-medium text-slate-600">เอกสารอ่านประกอบ</label>
+                                      <textarea
+                                        rows={2}
+                                        value={draftWeek.readings}
+                                        onChange={(e) => setDraftWeek({ ...draftWeek, readings: e.target.value })}
+                                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
+                                      />
+                                    </div>
+                                    <div className="md:col-span-2 space-y-1">
+                                      <label className="block text-[11px] font-medium text-slate-600">ผู้สอน</label>
+                                      <input
+                                        type="text"
+                                        value={draftWeek.instructor}
+                                        onChange={(e) => setDraftWeek({ ...draftWeek, instructor: e.target.value })}
+                                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                      />
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center justify-end gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={cancelEditWeek}
+                                      className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                                    >
+                                      ยกเลิก
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={saveEditWeek}
+                                      className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-800 rounded-md hover:bg-blue-900 cursor-pointer"
+                                    >
+                                      <Check className="w-3.5 h-3.5" />
+                                      <span>บันทึกข้อมูลสัปดาห์</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          ) : (
+                            <>
+                              {entries.map((entry, subIdx) => {
+                                const isFirstSub = subIdx === 0;
+                                const isLastVisualSub =
+                                  subIdx === entries.length - 1 && !isAddingSubHere;
+                                const isEditingThisSub =
+                                  canEdit &&
+                                  editingSubtopic?.weekIdx === idx &&
+                                  editingSubtopic?.subIdx === subIdx &&
+                                  draftSubtopic !== null;
+                                const rowBorderClass = isLastVisualSub
+                                  ? 'border-b border-slate-300'
+                                  : 'border-b border-slate-100';
+
+                                return (
+                                  <tr
+                                    key={entry.id || `${idx}-${subIdx}`}
+                                    className={`${
+                                      isEditingThisSub ? 'bg-blue-50/40' : 'hover:bg-slate-50/60'
+                                    } ${rowBorderClass} align-top`}
+                                  >
+                                    {/* Column 1: สัปดาห์ที่ (merged across subtopics of this week) */}
+                                    {isFirstSub && (
+                                      <td
+                                        rowSpan={totalSpanRows}
+                                        className="py-3 px-3 bg-slate-50/40 border-r border-slate-200/80 border-b border-slate-300 align-top"
+                                      >
+                                        <div className="font-mono text-xs font-semibold text-slate-800 tabular-nums whitespace-nowrap">
+                                          {row.week}
+                                        </div>
+                                        {row.dateRange && (
+                                          <div className="mt-1 text-[11px] text-slate-500 tabular-nums leading-snug">
+                                            {row.dateRange}
+                                          </div>
+                                        )}
+                                      </td>
+                                    )}
+
+                                    {/* Column 2: หัวข้อการสอน (merged across subtopics of this week) */}
+                                    {isFirstSub && (
+                                      <td
+                                        rowSpan={totalSpanRows}
+                                        className="py-3 px-3 bg-white border-r border-slate-200/80 border-b border-slate-300 align-top"
+                                      >
+                                        <div className="font-medium text-xs sm:text-sm text-slate-900 leading-relaxed whitespace-pre-line">
+                                          {row.topics || (
+                                            <span className="text-slate-400 font-normal">ยังไม่ได้ระบุหัวข้อ</span>
+                                          )}
+                                        </div>
+
+                                        <div className="mt-2.5 pt-2 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
+                                          {row.cloLoSloReport && (
+                                            <button
+                                              type="button"
+                                              onClick={() => toggleReportExpanded(idx)}
+                                              className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                                                isReportOpen
+                                                  ? 'bg-teal-700 text-white border-teal-700'
+                                                  : 'bg-teal-50 text-teal-900 border-teal-200 hover:bg-teal-100'
+                                              }`}
+                                            >
+                                              <FileText className="w-3 h-3" />
+                                              <span>รายงาน 6 หัวข้อ</span>
+                                              {isReportOpen ? (
+                                                <ChevronUp className="w-3 h-3" />
+                                              ) : (
+                                                <ChevronDown className="w-3 h-3" />
+                                              )}
+                                            </button>
+                                          )}
+
+                                          {onGenerateSubtopicAnalysis && (
+                                            <button
+                                              type="button"
+                                              onClick={() => onGenerateSubtopicAnalysis(idx)}
+                                              disabled={
+                                                isGeneratingSubtopicAnalysis ||
+                                                isGeneratingObeLos ||
+                                                isGeneratingAssessments
+                                              }
+                                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-50 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                                              title="วิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล) เฉพาะสัปดาห์นี้"
+                                            >
+                                              {isAnalyzingThisWeek ? (
+                                                <Loader2 className="w-3 h-3 animate-spin text-teal-700" />
+                                              ) : (
+                                                <Sparkles className="w-3 h-3 text-teal-700" />
+                                              )}
+                                              <span>{isAnalyzingThisWeek ? 'กำลังวิเคราะห์...' : 'วิเคราะห์สัปดาห์นี้'}</span>
+                                            </button>
+                                          )}
+
+                                          {canEdit && (
+                                            <>
+                                              <button
+                                                type="button"
+                                                onClick={() => openAddSubtopicRow(idx)}
+                                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-800 bg-blue-50 border border-blue-200 rounded hover:bg-blue-100 cursor-pointer whitespace-nowrap"
+                                                title="เพิ่มแถวหัวข้อย่อยในสัปดาห์นี้"
+                                              >
+                                                <Plus className="w-3 h-3" />
+                                                <span>เพิ่มหัวข้อย่อย</span>
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() => startEditWeek(idx)}
+                                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded hover:bg-slate-100 cursor-pointer whitespace-nowrap"
+                                                title="แก้ไขชื่อสัปดาห์ หัวข้อหลัก เอกสารอ่านประกอบ และผู้สอน"
+                                              >
+                                                <Pencil className="w-3 h-3" />
+                                                <span>แก้สัปดาห์</span>
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() => handleDeleteWeek(idx)}
+                                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-red-700 bg-white border border-slate-200 rounded hover:bg-red-50 hover:border-red-200 cursor-pointer whitespace-nowrap"
+                                                title="ลบสัปดาห์นี้ทั้งหมด"
+                                              >
+                                                <Trash2 className="w-3 h-3" />
+                                                <span>ลบสัปดาห์</span>
+                                              </button>
+                                            </>
+                                          )}
+                                        </div>
+                                      </td>
+                                    )}
+
+                                    {/* Column 3: หัวข้อย่อยประจำสัปดาห์ */}
+                                    <td className="py-2.5 px-3 text-xs text-slate-800 leading-relaxed border-r border-slate-100">
+                                      {isEditingThisSub && draftSubtopic ? (
+                                        <textarea
+                                          rows={3}
+                                          value={draftSubtopic.subtopic}
+                                          onChange={(e) =>
+                                            setDraftSubtopic({ ...draftSubtopic, subtopic: e.target.value })
+                                          }
+                                          placeholder="ระบุหัวข้อย่อยประจำสัปดาห์..."
+                                          className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
+                                        />
+                                      ) : entry.subtopic ? (
+                                        <div className="flex items-start gap-1.5">
+                                          <span className="font-mono text-[11px] text-slate-400 shrink-0 mt-0.5">
+                                            {subIdx + 1}.
+                                          </span>
+                                          <span className="font-medium text-slate-800 whitespace-pre-line">
+                                            {entry.subtopic}
+                                          </span>
+                                        </div>
+                                      ) : (
+                                        <span className="text-slate-400">-</span>
+                                      )}
+                                    </td>
+
+                                    {/* Column 4: CLO (ยึดข้อความเดิมจาก มคอ.) */}
+                                    <td className="py-2.5 px-3 text-xs text-slate-800 leading-relaxed border-r border-slate-100">
+                                      {isEditingThisSub && draftSubtopic ? (
+                                        <div className="space-y-2">
+                                          {draftSubtopic.clos.length > 0 && (
+                                            <div className="space-y-1">
+                                              {draftSubtopic.clos.map((clo, cIdx) => (
+                                                <div
+                                                  key={cIdx}
+                                                  className="flex items-start justify-between gap-1.5 bg-white border border-slate-200 rounded px-2 py-1 text-[11px] text-slate-800"
+                                                >
+                                                  <span className="leading-snug">{clo}</span>
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => toggleDraftSubtopicClo(clo)}
+                                                    className="text-slate-400 hover:text-red-600 shrink-0 cursor-pointer"
+                                                    aria-label="ลบ CLO นี้"
+                                                  >
+                                                    <X className="w-3 h-3" />
+                                                  </button>
+                                                </div>
+                                              ))}
+                                            </div>
+                                          )}
+                                          <div className="flex flex-wrap gap-1">
+                                            {cloQuickOptions.map((opt, optIdx) => {
+                                              const selected = draftSubtopic.clos.includes(opt.fullText);
+                                              return (
+                                                <button
+                                                  key={optIdx}
+                                                  type="button"
+                                                  onClick={() => toggleDraftSubtopicClo(opt.fullText)}
+                                                  title={opt.fullText}
+                                                  className={`px-1.5 py-0.5 text-[10px] font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                                                    selected
+                                                      ? 'bg-blue-800 text-white border-blue-800'
+                                                      : 'bg-white text-slate-700 border-slate-300 hover:border-blue-700'
+                                                  }`}
+                                                >
+                                                  {selected ? '✓ ' : '+ '}
+                                                  {opt.shortCode}
+                                                </button>
+                                              );
+                                            })}
+                                            <button
+                                              type="button"
+                                              onClick={() => toggleDraftSubtopicClo(NO_DIRECT_CLO_LABEL)}
+                                              className={`px-1.5 py-0.5 text-[10px] font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                                                draftSubtopic.clos.includes(NO_DIRECT_CLO_LABEL)
+                                                  ? 'bg-slate-700 text-white border-slate-700'
+                                                  : 'bg-white text-slate-600 border-slate-300 hover:border-slate-500'
+                                              }`}
+                                            >
+                                              ไม่เชื่อมโยงโดยตรง
+                                            </button>
+                                          </div>
+                                          <div className="flex items-center gap-1">
+                                            <input
+                                              type="text"
+                                              value={draftSubtopic.customCloInput}
+                                              onChange={(e) =>
+                                                setDraftSubtopic({
+                                                  ...draftSubtopic,
+                                                  customCloInput: e.target.value,
+                                                })
+                                              }
+                                              onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                  e.preventDefault();
+                                                  addCustomCloToDraftSubtopic();
+                                                }
+                                              }}
+                                              placeholder="ระบุ CLO เดิมจาก มคอ...."
+                                              className="flex-1 min-w-0 px-2 py-1 text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-700"
+                                            />
+                                            <button
+                                              type="button"
+                                              onClick={addCustomCloToDraftSubtopic}
+                                              className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 cursor-pointer shrink-0"
+                                            >
+                                              เพิ่ม
+                                            </button>
+                                          </div>
+                                        </div>
+                                      ) : entry.clos && entry.clos.length > 0 ? (
+                                        <ul className="space-y-1.5">
+                                          {entry.clos.map((clo, cIdx) => {
+                                            const isNoDirect = clo.includes('ไม่เชื่อมโยงโดยตรง');
+                                            return (
+                                              <li
+                                                key={cIdx}
+                                                className={
+                                                  isNoDirect
+                                                    ? 'text-[11px] italic text-slate-500 bg-slate-50 border border-slate-200 rounded px-2 py-1'
+                                                    : 'text-xs text-slate-800 pl-2 border-l-2 border-blue-600 leading-relaxed whitespace-pre-line'
+                                                }
+                                              >
+                                                {clo}
+                                              </li>
+                                            );
+                                          })}
+                                        </ul>
+                                      ) : (
+                                        <span className="text-slate-400">-</span>
+                                      )}
+                                    </td>
+
+                                    {/* Column 5: LO */}
+                                    <td className="py-2.5 px-3 text-xs text-slate-800 leading-relaxed border-r border-slate-100">
+                                      {isEditingThisSub && draftSubtopic ? (
+                                        <textarea
+                                          rows={4}
+                                          value={draftSubtopic.losText}
+                                          onChange={(e) =>
+                                            setDraftSubtopic({ ...draftSubtopic, losText: e.target.value })
+                                          }
+                                          placeholder="ระบุ LO (1 ข้อต่อ 1 บรรทัด)..."
+                                          className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
+                                        />
+                                      ) : entry.los && entry.los.length > 0 ? (
+                                        <ul className="space-y-1.5">
+                                          {entry.los.map((lo, lIdx) => (
+                                            <li key={lIdx} className="flex items-start gap-1.5">
+                                              <span className="text-teal-700 font-bold shrink-0">•</span>
+                                              <span className="text-slate-900 whitespace-pre-line">{lo}</span>
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      ) : (
+                                        <span className="text-slate-400">-</span>
+                                      )}
+                                    </td>
+
+                                    {/* Column 6: SLO */}
+                                    <td className="py-2.5 px-3 text-xs text-slate-800 leading-relaxed border-r border-slate-100">
+                                      {isEditingThisSub && draftSubtopic ? (
+                                        <textarea
+                                          rows={4}
+                                          value={draftSubtopic.slosText}
+                                          onChange={(e) =>
+                                            setDraftSubtopic({ ...draftSubtopic, slosText: e.target.value })
+                                          }
+                                          placeholder="ระบุ SLO เช่น SLO 1.1 ... (1 ข้อต่อ 1 บรรทัด)"
+                                          className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
+                                        />
+                                      ) : entry.slos && entry.slos.length > 0 ? (
+                                        <ul className="space-y-1.5">
+                                          {entry.slos.map((slo, slIdx) => {
+                                            const sloMatch = slo.match(/^(SLO\s*[\d.]+[:：]?)\s*(.*)$/i);
+                                            return (
+                                              <li key={slIdx} className="flex items-start gap-1.5">
+                                                <span className="text-indigo-600 shrink-0">▸</span>
+                                                <span className="text-slate-800 whitespace-pre-line">
+                                                  {sloMatch ? (
+                                                    <>
+                                                      <span className="font-mono font-semibold text-indigo-800">
+                                                        {sloMatch[1]}
+                                                      </span>{' '}
+                                                      {sloMatch[2]}
+                                                    </>
+                                                  ) : (
+                                                    slo
+                                                  )}
+                                                </span>
+                                              </li>
+                                            );
+                                          })}
+                                        </ul>
+                                      ) : (
+                                        <span className="text-slate-400">-</span>
+                                      )}
+                                    </td>
+
+                                    {/* Column 7: กิจกรรม / งาน / การประเมิน */}
+                                    <td className="py-2.5 px-3 text-xs text-slate-700 leading-relaxed border-r border-slate-100">
+                                      {isEditingThisSub && draftSubtopic ? (
+                                        <textarea
+                                          rows={4}
+                                          value={draftSubtopic.activitiesAndAssessment}
+                                          onChange={(e) =>
+                                            setDraftSubtopic({
+                                              ...draftSubtopic,
+                                              activitiesAndAssessment: e.target.value,
+                                            })
+                                          }
+                                          placeholder="กิจกรรม / งาน / วิธีประเมินผล / หลักฐานและเกณฑ์..."
+                                          className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
+                                        />
+                                      ) : entry.activitiesAndAssessment ||
+                                        entry.assessmentMethod ||
+                                        entry.assessmentEvidence ? (
+                                        <div className="space-y-1.5">
+                                          {entry.activitiesAndAssessment && (
+                                            <div className="whitespace-pre-line">
+                                              {entry.activitiesAndAssessment.split('\n').map((line, lIdx) => {
+                                                const match = line.match(
+                                                  /^(กิจกรรม\/งาน|วิธีประเมินผล|การวัดและประเมินผล|หลักฐาน\/เกณฑ์):\s*(.*)$/u
+                                                );
+                                                if (match) {
+                                                  return (
+                                                    <div key={lIdx} className={lIdx > 0 ? 'mt-1' : undefined}>
+                                                      <span className="font-semibold text-slate-900">
+                                                        {match[1]}:
+                                                      </span>{' '}
+                                                      <span>{match[2]}</span>
+                                                    </div>
+                                                  );
+                                                }
+                                                return (
+                                                  <div key={lIdx} className={lIdx > 0 ? 'mt-1' : undefined}>
+                                                    {line}
+                                                  </div>
+                                                );
+                                              })}
+                                            </div>
+                                          )}
+                                          {entry.assessmentMethod &&
+                                            !entry.activitiesAndAssessment?.includes(entry.assessmentMethod) && (
+                                              <div className="text-[11px] text-slate-700">
+                                                <span className="font-semibold text-slate-900">วิธีประเมินผล:</span>{' '}
+                                                {entry.assessmentMethod}
+                                              </div>
+                                            )}
+                                          {entry.assessmentEvidence &&
+                                            !entry.activitiesAndAssessment?.includes(entry.assessmentEvidence) && (
+                                              <div className="text-[11px] text-slate-600">
+                                                <span className="font-semibold text-slate-800">หลักฐาน/เกณฑ์:</span>{' '}
+                                                {entry.assessmentEvidence}
+                                              </div>
+                                            )}
+                                        </div>
+                                      ) : (
+                                        <span className="text-slate-400">-</span>
+                                      )}
+                                    </td>
+
+                                    {/* Column 8: เอกสารอ่านประกอบ (merged across subtopics of this week) */}
+                                    {isFirstSub && (
+                                      <td
+                                        rowSpan={totalSpanRows}
+                                        className="py-3 px-3 text-slate-600 text-xs leading-relaxed whitespace-pre-line border-r border-slate-200/80 border-b border-slate-300 align-top"
+                                      >
+                                        {row.readings || '-'}
+                                      </td>
+                                    )}
+
+                                    {/* Column 9: ผู้สอน (merged across subtopics of this week) */}
+                                    {isFirstSub && (
+                                      <td
+                                        rowSpan={totalSpanRows}
+                                        className="py-3 px-3 text-slate-700 text-xs border-r border-slate-200/80 border-b border-slate-300 align-top"
+                                      >
+                                        {row.instructor || '-'}
+                                      </td>
+                                    )}
+
+                                    {/* Column 10: จัดการ (per subtopic row) */}
+                                    {canEdit && (
+                                      <td className="py-2.5 px-3 text-right whitespace-nowrap align-top">
+                                        {isEditingThisSub ? (
+                                          <div className="flex flex-col gap-1.5 items-end">
+                                            <button
+                                              type="button"
+                                              onClick={() => saveEditSubtopic(alignedLos)}
+                                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-blue-800 rounded-md hover:bg-blue-900 whitespace-nowrap cursor-pointer"
+                                            >
+                                              <Check className="w-3 h-3" />
+                                              <span>บันทึก</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={cancelEditSubtopic}
+                                              className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                                            >
+                                              ยกเลิก
+                                            </button>
+                                          </div>
+                                        ) : (
+                                          <div className="inline-flex items-center gap-1">
+                                            <button
+                                              type="button"
+                                              onClick={() => startEditSubtopic(idx, subIdx, alignedLos)}
+                                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
+                                              title="แก้ไขหัวข้อย่อยนี้ (หัวข้อย่อย · CLO · LO · SLO · การประเมิน)"
+                                            >
+                                              <Pencil className="w-3 h-3" />
+                                              <span>แก้ไข</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleDeleteSubtopicRow(idx, subIdx, alignedLos)}
+                                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-red-700 bg-white border border-slate-200 rounded-md hover:bg-red-50 hover:border-red-200 transition-colors cursor-pointer"
+                                              title="ลบหัวข้อย่อยนี้"
+                                            >
+                                              <Trash2 className="w-3 h-3" />
+                                              <span>ลบ</span>
+                                            </button>
+                                          </div>
+                                        )}
+                                      </td>
+                                    )}
+                                  </tr>
+                                );
+                              })}
+
+                              {/* Inline Add New Subtopic Row inside this Week */}
+                              {isAddingSubHere && newSubtopicRowDraft && (
+                                <tr className="bg-blue-50/40 border-b border-slate-300 align-top">
+                                  <td className="p-2.5 border-r border-slate-100">
+                                    <textarea
+                                      rows={3}
+                                      value={newSubtopicRowDraft.subtopic}
+                                      onChange={(e) =>
+                                        setNewSubtopicRowDraft({
+                                          ...newSubtopicRowDraft,
+                                          subtopic: e.target.value,
+                                        })
+                                      }
+                                      placeholder="พิมพ์หัวข้อย่อยใหม่..."
+                                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                    />
+                                  </td>
+                                  <td className="p-2.5 border-r border-slate-100 space-y-1.5">
+                                    {newSubtopicRowDraft.clos.length > 0 && (
+                                      <div className="space-y-1">
+                                        {newSubtopicRowDraft.clos.map((clo, cIdx) => (
+                                          <div
+                                            key={cIdx}
+                                            className="flex items-start justify-between gap-1 bg-white border border-slate-200 rounded px-2 py-1 text-[11px]"
+                                          >
+                                            <span>{clo}</span>
+                                            <button
+                                              type="button"
+                                              onClick={() => toggleNewSubtopicClo(clo)}
+                                              className="text-slate-400 hover:text-red-600 shrink-0 cursor-pointer"
+                                            >
+                                              <X className="w-3 h-3" />
+                                            </button>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                    <div className="flex flex-wrap gap-1">
+                                      {cloQuickOptions.map((opt, optIdx) => {
+                                        const selected = newSubtopicRowDraft.clos.includes(opt.fullText);
+                                        return (
+                                          <button
+                                            key={optIdx}
+                                            type="button"
+                                            onClick={() => toggleNewSubtopicClo(opt.fullText)}
+                                            title={opt.fullText}
+                                            className={`px-1.5 py-0.5 text-[10px] font-medium rounded border cursor-pointer whitespace-nowrap ${
+                                              selected
+                                                ? 'bg-blue-800 text-white border-blue-800'
+                                                : 'bg-white text-slate-700 border-slate-300 hover:border-blue-700'
+                                            }`}
+                                          >
+                                            {selected ? '✓ ' : '+ '}
+                                            {opt.shortCode}
+                                          </button>
+                                        );
+                                      })}
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleNewSubtopicClo(NO_DIRECT_CLO_LABEL)}
+                                        className={`px-1.5 py-0.5 text-[10px] font-medium rounded border cursor-pointer whitespace-nowrap ${
+                                          newSubtopicRowDraft.clos.includes(NO_DIRECT_CLO_LABEL)
+                                            ? 'bg-slate-700 text-white border-slate-700'
+                                            : 'bg-white text-slate-600 border-slate-300'
+                                        }`}
+                                      >
+                                        ไม่เชื่อมโยงโดยตรง
+                                      </button>
+                                    </div>
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="text"
+                                        value={newSubtopicRowDraft.customCloInput}
+                                        onChange={(e) =>
+                                          setNewSubtopicRowDraft({
+                                            ...newSubtopicRowDraft,
+                                            customCloInput: e.target.value,
+                                          })
+                                        }
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            addCustomCloToNewSubtopic();
+                                          }
+                                        }}
+                                        placeholder="CLO เดิมจาก มคอ...."
+                                        className="flex-1 min-w-0 px-2 py-1 text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-700"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={addCustomCloToNewSubtopic}
+                                        className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 rounded cursor-pointer shrink-0"
+                                      >
+                                        เพิ่ม
+                                      </button>
+                                    </div>
+                                  </td>
+                                  <td className="p-2.5 border-r border-slate-100">
+                                    <textarea
+                                      rows={3}
+                                      value={newSubtopicRowDraft.losText}
+                                      onChange={(e) =>
+                                        setNewSubtopicRowDraft({
+                                          ...newSubtopicRowDraft,
+                                          losText: e.target.value,
+                                        })
+                                      }
+                                      placeholder="LO (1 ข้อต่อบรรทัด)..."
+                                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                    />
+                                  </td>
+                                  <td className="p-2.5 border-r border-slate-100">
+                                    <textarea
+                                      rows={3}
+                                      value={newSubtopicRowDraft.slosText}
+                                      onChange={(e) =>
+                                        setNewSubtopicRowDraft({
+                                          ...newSubtopicRowDraft,
+                                          slosText: e.target.value,
+                                        })
+                                      }
+                                      placeholder="SLO เช่น SLO 1.1 ... (1 ข้อต่อบรรทัด)"
+                                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                    />
+                                  </td>
+                                  <td className="p-2.5 border-r border-slate-100">
+                                    <textarea
+                                      rows={3}
+                                      value={newSubtopicRowDraft.activitiesAndAssessment}
+                                      onChange={(e) =>
+                                        setNewSubtopicRowDraft({
+                                          ...newSubtopicRowDraft,
+                                          activitiesAndAssessment: e.target.value,
+                                        })
+                                      }
+                                      placeholder="กิจกรรม / งาน / วิธีประเมินผล..."
+                                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                    />
+                                  </td>
+                                  {canEdit && (
+                                    <td className="p-2.5 text-right whitespace-nowrap">
+                                      <div className="flex flex-col gap-1.5 items-end">
+                                        <button
+                                          type="button"
+                                          onClick={() => saveNewSubtopicRow(idx, alignedLos)}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-blue-800 rounded-md hover:bg-blue-900 cursor-pointer"
+                                        >
+                                          <Check className="w-3 h-3" />
+                                          <span>บันทึก</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={cancelAddSubtopicRow}
+                                          className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                                        >
+                                          ยกเลิก
+                                        </button>
+                                      </div>
+                                    </td>
+                                  )}
+                                </tr>
+                              )}
+                            </>
                           )}
-                        </tr>
+
+                          {/* Expandable 6-Section CLO/LO/SLO Analysis Report */}
+                          {isReportOpen && row.cloLoSloReport && (
+                            <tr className="bg-slate-50/90 border-b border-slate-300">
+                              <td colSpan={colCount} className="p-5">
+                                <div className="bg-white border border-teal-200 rounded-xl p-5 space-y-5 shadow-xs">
+                                  <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-200">
+                                    <div>
+                                      <h4 className="text-sm font-semibold text-teal-900">
+                                        รายงานการวิเคราะห์และออกแบบ CLO · LO · SLO และวิธีประเมินผล ({row.week})
+                                      </h4>
+                                      <p className="text-xs text-slate-600 mt-0.5">{row.topics}</p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleReportExpanded(idx)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer shrink-0"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                      <span>ปิดรายงาน</span>
+                                    </button>
+                                  </div>
+
+                                  {/* Section 1 */}
+                                  <div className="space-y-1.5">
+                                    <h5 className="text-xs font-semibold text-slate-900">
+                                      1. ข้อสมมติฐานและขอบเขต
+                                    </h5>
+                                    <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-line">
+                                      {row.cloLoSloReport.assumptionsAndScope || '-'}
+                                    </p>
+                                  </div>
+
+                                  {/* Section 2 */}
+                                  <div className="space-y-2">
+                                    <h5 className="text-xs font-semibold text-slate-900">
+                                      2. ตารางความเชื่อมโยง CLO กับ LO
+                                    </h5>
+                                    {row.cloLoSloReport.cloLoLinks.length > 0 ? (
+                                      <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                                        <table className="w-full text-left border-collapse text-xs">
+                                          <thead>
+                                            <tr className="bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold">
+                                              <th className="py-2 px-3 min-w-[220px]">CLO เดิมจาก มคอ.</th>
+                                              <th className="py-2 px-3 min-w-[220px]">LO ที่สนับสนุน</th>
+                                              <th className="py-2 px-3 w-36 whitespace-nowrap">ระดับความเชื่อมโยง</th>
+                                              <th className="py-2 px-3 min-w-[200px]">เหตุผล</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody className="divide-y divide-slate-100">
+                                            {row.cloLoSloReport.cloLoLinks.map((link, lIdx) => (
+                                              <tr key={lIdx} className="align-top">
+                                                <td className="py-2 px-3 text-slate-800 whitespace-pre-line">
+                                                  {link.cloOriginal}
+                                                </td>
+                                                <td className="py-2 px-3 text-slate-800 whitespace-pre-line">
+                                                  {link.supportingLo}
+                                                </td>
+                                                <td className="py-2 px-3 whitespace-nowrap">
+                                                  <span
+                                                    className={`inline-flex items-center px-2 py-0.5 text-[11px] font-medium rounded border ${getAlignmentBadgeStyle(
+                                                      link.alignmentLevel
+                                                    )}`}
+                                                  >
+                                                    {link.alignmentLevel}
+                                                  </span>
+                                                </td>
+                                                <td className="py-2 px-3 text-slate-700 whitespace-pre-line">
+                                                  {link.rationale}
+                                                </td>
+                                              </tr>
+                                            ))}
+                                          </tbody>
+                                        </table>
+                                      </div>
+                                    ) : (
+                                      <p className="text-xs text-slate-500">-</p>
+                                    )}
+                                  </div>
+
+                                  {/* Section 3 */}
+                                  <div className="space-y-1.5">
+                                    <h5 className="text-xs font-semibold text-slate-900">
+                                      3. LO ของหัวข้อ
+                                    </h5>
+                                    {row.cloLoSloReport.topicLos.length > 0 ? (
+                                      <ul className="space-y-1 text-xs text-slate-800">
+                                        {row.cloLoSloReport.topicLos.map((lo, lIdx) => (
+                                          <li key={lIdx} className="flex items-start gap-2">
+                                            <span className="font-mono text-teal-700 font-semibold shrink-0">
+                                              {lIdx + 1}.
+                                            </span>
+                                            <span className="leading-relaxed">{lo}</span>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    ) : (
+                                      <p className="text-xs text-slate-500">-</p>
+                                    )}
+                                  </div>
+
+                                  {/* Section 4 */}
+                                  <div className="space-y-2">
+                                    <h5 className="text-xs font-semibold text-slate-900">
+                                      4. ตัวอย่าง SLO ที่สอดคล้องกับ LO
+                                    </h5>
+                                    {row.cloLoSloReport.sloTable.length > 0 ? (
+                                      <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                                        <table className="w-full text-left border-collapse text-xs">
+                                          <thead>
+                                            <tr className="bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold">
+                                              <th className="py-2 px-3 min-w-[200px]">LO</th>
+                                              <th className="py-2 px-3 min-w-[220px]">SLO</th>
+                                              <th className="py-2 px-3 min-w-[180px]">วิธีประเมินผล</th>
+                                              <th className="py-2 px-3 min-w-[180px]">หลักฐาน/เกณฑ์</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody className="divide-y divide-slate-100">
+                                            {row.cloLoSloReport.sloTable.map((item, sIdx) => (
+                                              <tr key={sIdx} className="align-top">
+                                                <td className="py-2 px-3 text-slate-800 whitespace-pre-line">
+                                                  {item.lo}
+                                                </td>
+                                                <td className="py-2 px-3 text-slate-800 whitespace-pre-line">
+                                                  {item.slo}
+                                                </td>
+                                                <td className="py-2 px-3 text-slate-700 whitespace-pre-line">
+                                                  {item.assessmentMethod}
+                                                </td>
+                                                <td className="py-2 px-3 text-slate-700 whitespace-pre-line">
+                                                  {item.evidenceOrCriteria}
+                                                </td>
+                                              </tr>
+                                            ))}
+                                          </tbody>
+                                        </table>
+                                      </div>
+                                    ) : (
+                                      <p className="text-xs text-slate-500">-</p>
+                                    )}
+                                  </div>
+
+                                  {/* Section 5 & 6 */}
+                                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+                                    <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
+                                      <h5 className="text-xs font-semibold text-slate-900">
+                                        5. สรุปการนำไปใช้
+                                      </h5>
+                                      <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-line">
+                                        {row.cloLoSloReport.applicationSummary || '-'}
+                                      </p>
+                                    </div>
+                                    <div className="p-3.5 bg-amber-50/50 border border-amber-200 rounded-lg space-y-1">
+                                      <h5 className="text-xs font-semibold text-amber-950">
+                                        6. ข้อเสนอแนะเพิ่มเติม
+                                      </h5>
+                                      <p className="text-xs text-amber-950/90 leading-relaxed whitespace-pre-line">
+                                        {row.cloLoSloReport.additionalSuggestions || '-'}
+                                      </p>
+                                    </div>
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
                       );
                     })}
                   </tbody>

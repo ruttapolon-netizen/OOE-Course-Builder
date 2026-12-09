@@ -1,13 +1,20 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
-import type { SyllabusExtractedData, TqfExtractedData, TqfWeeklyPlanItem } from '../src/types/document.ts';
+import type {
+  SyllabusExtractedData,
+  SyllabusSubtopicEntry,
+  SyllabusWeekCloLoSloReport,
+  SyllabusWeeklyAssessmentDetail,
+  SyllabusWeeklyLoDetail,
+  TqfAssessmentItem,
+  TqfCloItem,
+  TqfExtractedData,
+  TqfWeeklyPlanItem,
+} from '../src/types/document.ts';
 import { alignSyllabusWithTqfWeeklyLo } from '../src/utils/alignWeeklyLo.ts';
 import { normalizeSyllabusData, normalizeTqfData } from '../src/utils/normalizeData.ts';
-import { getGeminiClient } from './geminiClient.ts';
-
-const PRIMARY_MODEL = 'gemini-4-hydrogen';
-const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+import { generateWithResilientFallback, getGeminiClient } from './geminiClient.ts';
 
 async function generateJsonWithFallback<T>(
   ai: GoogleGenAI,
@@ -17,54 +24,21 @@ async function generateJsonWithFallback<T>(
   onStage?: (stage: string) => void,
   systemInstruction?: string
 ): Promise<T> {
-  const attempts: Array<{ model: string; level: ThinkingLevel; label: string; delayMs: number }> = [
-    { model: PRIMARY_MODEL, level: ThinkingLevel.LOW, label: 'กำลังวิเคราะห์และสกัดข้อมูลจากเอกสาร...', delayMs: 1500 },
-    { model: PRIMARY_MODEL, level: ThinkingLevel.LOW, label: 'กำลังลองเชื่อมต่อโมเดลหลักอีกครั้ง...', delayMs: 2500 },
-    { model: FALLBACK_MODEL, level: ThinkingLevel.MEDIUM, label: 'กำลังสลับใช้โมเดลสำรอง...', delayMs: 3000 },
-    { model: FALLBACK_MODEL, level: ThinkingLevel.LOW, label: 'กำลังลองเชื่อมต่อโมเดลสำรองอีกครั้ง...', delayMs: 0 },
-  ];
-
-  let lastError: unknown;
-  for (let i = 0; i < attempts.length; i++) {
-    const { model, level, label, delayMs } = attempts[i];
-    onStage?.(label);
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: {
-          parts: [...parts, { text: prompt }],
-        },
-        config: {
-          ...(systemInstruction ? { systemInstruction } : {}),
-          thinkingConfig: { thinkingLevel: level },
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      });
-      return parseModelJson<T>(response.text);
-    } catch (err) {
-      lastError = err;
-      const raw = err instanceof Error ? err.message : String(err);
-      console.warn(`[extractors] attempt ${i + 1} (${model}) failed:`, raw.slice(0, 260));
-      const isRetryable =
-        raw.includes('503') ||
-        raw.includes('UNAVAILABLE') ||
-        raw.includes('429') ||
-        raw.includes('RESOURCE_EXHAUSTED') ||
-        raw.includes('ECONNRESET') ||
-        raw.includes('ETIMEDOUT') ||
-        raw.includes('fetch failed') ||
-        raw.includes('JSON') ||
-        raw.includes('โมเดลไม่ได้ส่งคืนข้อมูล');
-      if (!isRetryable || i === attempts.length - 1) {
-        throw err;
-      }
-      if (delayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
-      }
-    }
-  }
-  throw lastError;
+  return generateWithResilientFallback<T>({
+    ai,
+    contents: {
+      parts: [...parts, { text: prompt }],
+    },
+    baseConfig: {
+      ...(systemInstruction ? { systemInstruction } : {}),
+      responseMimeType: 'application/json',
+      responseSchema,
+    },
+    stageLabel: 'กำลังวิเคราะห์และสกัดข้อมูลจากเอกสาร...',
+    onStage,
+    logTag: 'extractors',
+    parseResponse: (response) => parseModelJson<T>(response.text),
+  });
 }
 
 function parseModelJson<T>(rawText: string | undefined): T {
@@ -75,7 +49,29 @@ function parseModelJson<T>(rawText: string | undefined): T {
   if (cleaned.startsWith('```')) {
     cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
   }
-  return JSON.parse(cleaned) as T;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch (err) {
+    const objStart = cleaned.indexOf('{');
+    const objEnd = cleaned.lastIndexOf('}');
+    if (objStart >= 0 && objEnd > objStart) {
+      try {
+        return JSON.parse(cleaned.slice(objStart, objEnd + 1)) as T;
+      } catch {
+        // Fall through to array / original error
+      }
+    }
+    const arrStart = cleaned.indexOf('[');
+    const arrEnd = cleaned.lastIndexOf(']');
+    if (arrStart >= 0 && arrEnd > arrStart) {
+      try {
+        return JSON.parse(cleaned.slice(arrStart, arrEnd + 1)) as T;
+      } catch {
+        // Fall through
+      }
+    }
+    throw err;
+  }
 }
 
 function getAiClient(): GoogleGenAI {
@@ -1050,6 +1046,185 @@ export async function ensureTqfWeeklyLearningOutcomes(
   }
 }
 
+const tqfReanalyzeSection51Schema = {
+  type: Type.OBJECT,
+  required: ['items', 'summaryNote'],
+  properties: {
+    summaryNote: {
+      type: Type.STRING,
+      description: 'สรุปสั้นๆ 1-2 ประโยคเกี่ยวกับการปรับปรุงหมวดที่ 5.1 ให้สอดคล้องกับ CLOs ที่เพิ่มหรือแก้ไขใหม่',
+    },
+    items: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        required: ['weekIndex', 'bloomLevel', 'learningOutcomes', 'activitiesAndMedia'],
+        properties: {
+          weekIndex: {
+            type: Type.INTEGER,
+            description: 'ลำดับ index ของสัปดาห์ (เริ่มจาก 0) ตามรายการหมวดที่ 5.1 ที่ส่งไป',
+          },
+          bloomLevel: {
+            type: Type.STRING,
+            description:
+              'ระดับหลักของ Revised Bloom Taxonomy ที่เหมาะสมกับสัปดาห์นี้ เช่น "Remember (จำ)", "Understand (เข้าใจ)", "Apply (ประยุกต์ใช้)", "Analyze (วิเคราะห์)", "Evaluate (ประเมินค่า)", หรือ "Create (สร้างสรรค์)"',
+          },
+          learningOutcomes: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description:
+              'รายการผลลัพธ์การเรียนรู้ประจำสัปดาห์ (LO) ที่วิเคราะห์และปรับปรุงใหม่ให้สอดคล้องกับ CLOs ล่าสุดของรายวิชา (1-3 ข้อต่อสัปดาห์) โดยระบุรหัส CLO ที่เชื่อมโยงและคำกริยาเชิงพฤติกรรมที่วัดผลได้ตามหลัก Bloom Taxonomy',
+          },
+          activitiesAndMedia: {
+            type: Type.STRING,
+            description:
+              'กิจกรรมการเรียนการสอนและสื่อที่สอดคล้องกับหัวข้อและ CLO/LO ที่ปรับปรุงใหม่ (คงสาระเดิมที่ดีอยู่แล้วและปรับเสริมเฉพาะส่วนที่ช่วยให้บรรลุ CLO ที่เพิ่ม/แก้ไข)',
+          },
+        },
+      },
+    },
+  },
+};
+
+export async function reanalyzeTqfWeeklyPlanFromClos(
+  tqfData: TqfExtractedData,
+  options?: {
+    onStage?: (stage: string) => void;
+  }
+): Promise<TqfExtractedData> {
+  const ai = getAiClient();
+  const normalized = normalizeTqfData(tqfData);
+  const weeklyPlan = normalized.teachingAndAssessmentPlan.weeklyPlan;
+
+  if (!Array.isArray(weeklyPlan) || weeklyPlan.length === 0) {
+    const error = new Error('ไม่พบข้อมูลแผนการสอนรายสัปดาห์ในหมวดที่ 5.1 สำหรับวิเคราะห์ใหม่') as Error & {
+      statusCode?: number;
+    };
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const clos = normalized.aimsAndObjectives.clos || [];
+  const closText =
+    clos.length > 0
+      ? clos
+          .map(
+            (c, idx) =>
+              `- ${c.code || `CLO ${idx + 1}`}: ${c.description || '(ไม่ระบุคำอธิบาย)'}${
+                c.ploMapping ? ` | PLO: ${c.ploMapping}` : ''
+              }${c.domainOrLevel ? ` | ด้าน/ระดับ: ${c.domainOrLevel}` : ''}`
+          )
+          .join('\n')
+      : '(ยังไม่มีรายการ CLO ในหมวดที่ 2 ให้วิเคราะห์อิงจากคำอธิบายรายวิชา จุดมุ่งหมาย และหมวดที่ 4 ตามหลัก Bloom’s Taxonomy)';
+
+  const domainsText = normalized.learningOutcomesDevelopment.domains
+    .map((d) => `- ${d.domainName}: ${d.outcomes.join(' ; ')}`)
+    .join('\n');
+
+  const weeksText = weeklyPlan
+    .map((w, idx) => {
+      const existingLos = sanitizeWeeklyLoList(w.learningOutcomes).join(' ; ') || '(ยังไม่มี LO)';
+      return `weekIndex=${idx} | ${w.week} | ชั่วโมง: ${w.hours || '-'} | หัวข้อ: ${
+        w.topic || '(ไม่ระบุหัวข้อ)'
+      } | LO เดิม: ${existingLos} | กิจกรรม/สื่อเดิม: ${w.activitiesAndMedia || '-'}`;
+    })
+    .join('\n');
+
+  options?.onStage?.(
+    `กำลังวิเคราะห์หมวดที่ 5.1 (${weeklyPlan.length} สัปดาห์) ใหม่ให้สอดคล้องกับ CLOs ล่าสุด (${clos.length} ข้อ)...`
+  );
+
+  const systemInstruction =
+    'คุณคือผู้เชี่ยวชาญการออกแบบหลักสูตรอุดมศึกษาแบบ Outcome-Based Education (OBE) และ Constructive Alignment ของไทย ตอบเป็น JSON ที่ถูกต้องตาม schema เท่านั้น วิเคราะห์และปรับปรุงหมวดที่ 5.1 แผนการสอนรายสัปดาห์และผลลัพธ์การเรียนรู้ (LO) ให้สอดคล้องครบถ้วนกับรายการ CLOs ล่าสุดที่ผู้สอนเพิ่มหรือแก้ไข';
+
+  const prompt = `ผู้สอนได้เพิ่มหรือแก้ไข "ผลลัพธ์การเรียนรู้ที่คาดหวังของรายวิชา (CLOs)" ในขั้นตอนที่ 1 (เอกสาร มคอ.3) กรุณาวิเคราะห์ข้อมูลใน **"หมวดที่ 5.1 แผนการสอนรายสัปดาห์และผลลัพธ์การเรียนรู้ (LO)"** ใหม่อีกครั้งทั้งตารางเพื่อให้สอดคล้องกับ CLOs ล่าสุดอย่างครบถ้วนและแม่นยำ
+
+ข้อมูลรายวิชา มคอ.3:
+- รหัสและชื่อรายวิชา: ${normalized.generalInfo.courseCode} ${normalized.generalInfo.courseTitleTh} (${normalized.generalInfo.courseTitleEn})
+- หน่วยกิต: ${normalized.generalInfo.credits || '-'}
+- คำอธิบายรายวิชา (ไทย): ${normalized.aimsAndObjectives.courseDescriptionTh || '-'}
+- คำอธิบายรายวิชา (อังกฤษ): ${normalized.aimsAndObjectives.courseDescriptionEn || '-'}
+- จุดมุ่งหมายรายวิชา: ${normalized.aimsAndObjectives.courseAims.join(' ; ') || '-'}
+
+รายการ CLOs ล่าสุดของรายวิชา (ฉบับที่เพิ่ม/แก้ไขแล้ว — ยึดชุดนี้เป็นหลัก):
+${closText}
+
+หมวดที่ 4 การพัฒนาผลการเรียนรู้:
+${domainsText || '-'}
+
+ข้อมูลหมวดที่ 5.1 แผนการสอนรายสัปดาห์ปัจจุบัน (${weeklyPlan.length} สัปดาห์):
+${weeksText}
+
+ข้อกำหนดในการวิเคราะห์หมวดที่ 5.1 ใหม่:
+1. วิเคราะห์ใหม่ครบทุกสัปดาห์ตั้งแต่ weekIndex=0 ถึง weekIndex=${weeklyPlan.length - 1} ห้ามข้ามสัปดาห์ใด
+2. กำหนดและปรับปรุงรายการ \`learningOutcomes\` (LO ประจำสัปดาห์) ของแต่ละสัปดาห์จำนวน 1–3 ข้อ ให้เชื่อมโยงตรงกับ **CLOs ล่าสุด** ที่สอดคล้องกับหัวข้อการสอนของสัปดาห์นั้นอย่างชัดเจน
+   - หากมี CLO ที่ถูกเพิ่มใหม่หรือแก้ไขเนื้อหา ต้องจัดสรรและสะท้อนลงในสัปดาห์ที่เกี่ยวข้องให้ครบ **100% ของ CLOs ทั้งหมด** (ห้ามมี CLO ใดหลุดจากการสอนในหมวดที่ 5.1)
+   - หากมีรหัส CLO เดิมที่ถูกลบหรือเปลี่ยนความหมาย ให้ปรับ LO ประจำสัปดาห์ออก/แก้ไขให้ตรงตามรายการ CLOs ปัจจุบันเท่านั้น
+   - เขียน LO ประจำสัปดาห์ด้วยคำกริยาเชิงพฤติกรรมที่วัดผลได้ตาม Revised Bloom's Taxonomy พร้อมระบุรหัส CLO ที่เชื่อมโยง เช่น "LO-W1 (เชื่อมโยง CLO1): อธิบายหลักการและองค์ประกอบของ... ได้อย่างถูกต้อง"
+3. เลือก \`bloomLevel\` ที่เหมาะสมกับระดับพัฒนาการของแต่ละสัปดาห์ (Scaffolding ตั้งแต่ Remember/Understand ไปจนถึง Apply/Analyze/Evaluate/Create)
+4. ตรวจสอบ \`activitiesAndMedia\` (กิจกรรมการเรียนการสอนและสื่อ) ของแต่ละสัปดาห์ ให้สอดคล้องกับ CLO/LO ใหม่ (คงสาระกิจกรรมเดิมที่ดีอยู่แล้วไว้ และปรับเสริมให้รองรับการบรรลุ CLO ที่เพิ่มหรือแก้ไขอย่างเป็นรูปธรรม)
+5. เขียน \`summaryNote\` สั้นๆ 1–2 ประโยค สรุปการปรับความสอดคล้องของหมวดที่ 5.1 กับ CLOs ล่าสุด`;
+
+  try {
+    const result = await generateJsonWithFallback<{
+      summaryNote?: string;
+      items?: Array<{
+        weekIndex: number;
+        bloomLevel?: string;
+        learningOutcomes?: string[];
+        activitiesAndMedia?: string;
+      }>;
+    }>(
+      ai,
+      [],
+      prompt,
+      tqfReanalyzeSection51Schema,
+      (msg) => options?.onStage?.(`วิเคราะห์หมวดที่ 5.1 ใหม่ตาม CLOs: ${msg}`),
+      systemInstruction
+    );
+
+    let updatedWeeks = 0;
+    for (const item of result?.items || []) {
+      const idx = item.weekIndex;
+      if (typeof idx !== 'number' || idx < 0 || idx >= weeklyPlan.length) continue;
+      const target = weeklyPlan[idx];
+      const nextLos = sanitizeWeeklyLoList(item.learningOutcomes);
+      if (nextLos.length > 0) {
+        target.learningOutcomes = nextLos;
+        target.learningOutcomeSource = 'clo_reanalyzed';
+        if (item.bloomLevel?.trim()) {
+          target.bloomTaxonomyLevel = item.bloomLevel.trim();
+        }
+        if (item.activitiesAndMedia?.trim()) {
+          target.activitiesAndMedia = item.activitiesAndMedia.trim();
+        }
+        updatedWeeks += 1;
+      }
+    }
+
+    if (updatedWeeks === 0) {
+      throw new Error('โมเดลไม่สามารถวิเคราะห์ผลลัพธ์การเรียนรู้ประจำสัปดาห์ใหม่ได้ กรุณาลองใหม่อีกครั้ง');
+    }
+
+    const cleanBaseSummary = (normalized.extractionSummary || '')
+      .replace(/\s*\(วิเคราะห์หมวดที่ 5\.1 ใหม่ตาม CLOs[^)]*\)\s*$/g, '')
+      .trim();
+    const note =
+      result?.summaryNote?.trim() ||
+      `วิเคราะห์หมวดที่ 5.1 ใหม่ครบ ${updatedWeeks} สัปดาห์ให้สอดคล้องกับ CLOs ล่าสุด (${clos.length} ข้อ)`;
+    normalized.extractionSummary = cleanBaseSummary
+      ? `${cleanBaseSummary} (วิเคราะห์หมวดที่ 5.1 ใหม่ตาม CLOs: ${note})`
+      : `วิเคราะห์หมวดที่ 5.1 ใหม่ตาม CLOs: ${note}`;
+
+    return normalized;
+  } catch (err) {
+    const parsed = parseGeminiError(err);
+    const error = new Error(parsed.message) as Error & { statusCode?: number };
+    error.statusCode = parsed.status;
+    throw error;
+  }
+}
+
 function normalizeThaiDigits(text: string): string {
   const thaiDigits = '๐๑๒๓๔๕๖๗๘๙';
   return text.replace(/[๐-๙]/g, (ch) => String(thaiDigits.indexOf(ch)));
@@ -1499,12 +1674,1085 @@ function synthesizeSyllabusRelationships(data: SyllabusExtractedData): SyllabusE
   };
 }
 
+const OBE_LO_GUIDELINE_RULES = `แนวปฏิบัติการเขียนผลลัพธ์การเรียนรู้ (Learning Outcomes: LO) ตามเอกสารอ้างอิง "การออกแบบการเรียนรู้และกลยุทธ์การประเมินผลการเรียนรู้เพื่อการพัฒนาผู้เรียน" (คณะวิทยาศาสตร์ มหาวิทยาลัยสยาม / แนวทาง OBE):
+
+1. หลักการสำคัญของ Learning Outcomes (มุมมองผู้เรียน ไม่ใช่มุมมองผู้สอน):
+   ต้องครบ 3 ประเด็น (OMD) เสมอ:
+   - Observable (สิ่งที่สังเกตเห็นได้)
+   - Measurable (สามารถวัดและประเมินผลได้)
+   - Done by the learners (ผู้เรียนสามารถทำออกมาได้จริง)
+   *ห้ามขึ้นต้นด้วยคำกริยาที่วัดไม่ได้หรือคลุมเครือ เช่น "เข้าใจ", "รู้", "ทราบ", "ตระหนัก", "เรียนรู้"*
+
+2. โครงสร้างประโยคบังคับ (Formula):
+   "Begin with an action verb followed by the object of the verb, then followed by a phrase that gives the context."
+   รูปแบบภาษาไทย: [Action Verb] + [Object (กรรม/สิ่งที่ทำ)] + [Context (บริบท/จุดประสงค์/เงื่อนไข)]
+   ตัวอย่างจากแนวปฏิบัติ:
+   - "สร้างโปรแกรมคอมพิวเตอร์เพื่อประมวลผลข้อมูล"
+   - "ประเมินคุณค่าทางโภชนาการของอาหารที่วัยรุ่นชอบรับประทานได้"
+   - "แสดงออกถึงการยอมรับความแตกต่างระหว่างบุคคลในการทำงานร่วมกันเป็นทีม"
+   - "เลือกใช้เครื่องมือ อุปกรณ์ สารเคมีทางวิทยาศาสตร์ เพื่อปฏิบัติงานและทดลองทางด้านเคมีได้อย่างถูกต้อง"
+
+3. เกณฑ์ SMART:
+   - Specific: ระบุชัดเจนว่าทำอะไรได้บ้าง
+   - Measurable: วัดได้จากพฤติกรรม/ชิ้นงาน/การทดสอบ
+   - Achievable: เหมาะสมทำได้จริงในสัปดาห์นั้น
+   - Relevant: สัมพันธ์กับหัวข้อ หัวข้อย่อย CLOs/PLOs ของรายวิชา
+   - Timely: บรรลุได้เมื่อเรียนจบในสัปดาห์นั้นๆ
+
+4. Action Verb ต้องคำนึงถึง 3 ด้านตาม Bloom's Taxonomy (เลือกใช้คำกริยาให้ตรงตามตารางต่อไปนี้):
+   [ด้านที่ 1: Cognitive outcomes (ความรู้ / พุทธิพิสัย)]
+   - Remember (จำ): บอก, ชี้, ให้รายการ, จับคู่, บอกชื่อ, ให้นิยาม, ระบุ, ท่อง, เล่า
+   - Understand (เข้าใจ): บรรยาย, ถอดความ, บอกความแตกต่าง, บอกความคล้ายคลึง, ขยายความ, พรรณนา, ยกตัวอย่าง, อธิบาย, สรุป, จัดเรียง, เรียงใหม่, ตีความ
+   - Apply (นำไปใช้): ประยุกต์, ทำนาย, จัดระบบ, แก้ปัญหา, ใช้, จัดชั้น, เลือก, คำนวณ, จัดทำโครงการใหม่, เสนอ, สาธิต
+   - Analyze (วิเคราะห์): เปรียบเทียบ, แยกแยะ, เชื่อมโยง, ทดลอง, วิเคราะห์, ตรวจสอบ, โต้แย้ง, สังเกต, ให้เหตุผล, จัดประเภท, จำแนก, สร้างแผนภาพ, วิพากษ์วิจารณ์
+   - Evaluate (ประเมินค่า): ตัดสินใจ, พิจารณา, สรุป, ประเมิน, ให้น้ำหนัก, ตีราคา, เลือก, วัดผล, เปรียบเทียบ, ทบทวน, ให้คะแนน, ให้ข้อคิดเห็น, ให้ข้อโต้แย้ง
+   - Create (สร้างสรรค์): ออกแบบ, พัฒนา, ผลิต, สร้าง, จัดการ, วางแผน, แก้ปัญหา
+
+   [ด้านที่ 2: Affective outcomes (เจตคติ / ทัศนคติ / การเห็นคุณค่า)]
+   - Receiving (การรับรู้): เลือก, ชี้, ติดตาม, ยอมรับ, บอก
+   - Responding (การตอบสนอง): อภิปราย, เลือก, เขียน, ปฏิบัติ, เสนอ, รายงาน
+   - Valuing (การเกิดค่านิยม): อธิบาย, ริเริ่ม, เลือก, แสวงหา, ประพฤติตาม, นำมาใช้, ทำตาม
+   - Organizing (การจัดระบบ): จัด, จำแนก, จัดลำดับ, จัดระเบียบ, ผสมผสาน, รวม, เปรียบเทียบ
+   - Characterizing (การสร้างคุณลักษณะ): สนับสนุน, ใช้เหตุผล, แสดงออก, ชักชวน, หลีกเลี่ยง, จัดการ
+
+   [ด้านที่ 3: Psychomotor outcomes (ทักษะปฏิบัติ / ลงมือปฏิบัติ)]
+   - Imitation (การทำตามแบบอย่าง): ดู, สังเกต, รู้สึก, สัมผัส, ปฏิบัติตาม
+   - Manipulation (จำได้และลงมือปฏิบัติได้): ปฏิบัติ, แสดงท่าทาง, ตั้งค่า
+   - Precision (ปฏิบัติได้เป็นอย่างดี ถูกต้อง): ปฏิบัติตามทักษะที่ถูกต้อง, ทดลอง, ฝึกหัด
+   - Articulation (การทำอย่างต่อเนื่อง): ปฏิบัติตามขั้นตอนที่ถูกต้อง, ทำงานได้เร็วขึ้น
+   - Naturalization (การทำได้อย่างเป็นธรรมชาติ): ปฏิบัติจนเป็นนิสัยหรือเป็นธรรมชาติ
+
+5. หลัก Constructive Alignment:
+   - LO ประจำสัปดาห์ต้องสอดคล้องเป็นหนึ่งเดียวกับหัวข้อ/หัวข้อย่อย กิจกรรมการเรียนรู้ (Interactive lecture, Think-pair-share, Jigsaw, Simulation, Role playing, Group discussion, Gallery walk, Practice doing) และการประเมินผล (Formative / Summative / Rubric) ของสัปดาห์นั้นๆ`;
+
+const syllabusObeLoSchema = {
+  type: Type.OBJECT,
+  required: ['summaryNote', 'items'],
+  properties: {
+    summaryNote: {
+      type: Type.STRING,
+      description: 'สรุปสั้นๆ 1–2 ประโยคว่าได้เขียน LO ตามแนวปฏิบัติ OBE ครบกี่สัปดาห์และครอบคลุม 3 ด้านอย่างไร',
+    },
+    items: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        required: ['weekIndex', 'loDetails'],
+        properties: {
+          weekIndex: {
+            type: Type.INTEGER,
+            description: 'ดัชนีของสัปดาห์ในตารางแผนการเรียน (เริ่มจาก 0)',
+          },
+          loDetails: {
+            type: Type.ARRAY,
+            description: 'รายการ LO ประจำสัปดาห์ จำนวน 2–3 ข้อที่เขียนตามสูตร Action Verb + Object + Context และเกณฑ์ SMART/OMD',
+            items: {
+              type: Type.OBJECT,
+              required: ['text', 'domain', 'bloomLevel', 'actionVerb', 'alignedClos'],
+              properties: {
+                text: {
+                  type: Type.STRING,
+                  description:
+                    'ข้อความ LO ฉบับสมบูรณ์ที่ขึ้นต้นด้วย Action Verb + Object + Context โดยตรง (ไม่ต้องใส่คำว่า "นักศึกษาสามารถ" นำหน้า) เช่น "วิเคราะห์โครงสร้างข้อมูลเชิงสัมพันธ์เพื่อออกแบบฐานข้อมูลได้อย่างถูกต้อง"',
+                },
+                domain: {
+                  type: Type.STRING,
+                  description: 'ระบุเพียงหนึ่งในสามค่า: "Cognitive", "Affective", หรือ "Psychomotor"',
+                },
+                bloomLevel: {
+                  type: Type.STRING,
+                  description:
+                    'ระดับใน Bloom’s Taxonomy ของด้านนั้น เช่น "Understand (เข้าใจ)", "Apply (นำไปใช้)", "Analyze (วิเคราะห์)", "Evaluate (ประเมินค่า)", "Create (สร้างสรรค์)", "Responding (การตอบสนอง)", "Valuing (การเกิดค่านิยม)", "Precision (ปฏิบัติได้เป็นอย่างดี ถูกต้อง)"',
+                },
+                actionVerb: {
+                  type: Type.STRING,
+                  description: 'คำกริยา Action Verb ที่ใช้ขึ้นต้นข้อความ LO นี้ เช่น "อธิบาย", "วิเคราะห์", "ออกแบบ", "ปฏิบัติ"',
+                },
+                alignedClos: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: 'รหัส CLO ที่เชื่อมโยง เช่น ["CLO1"] (ใส่ [] หากไม่มี CLO อ้างอิง)',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+export async function generateSyllabusObeWeeklyLos(
+  syllabusData: SyllabusExtractedData,
+  options?: {
+    tqfClos?: TqfCloItem[];
+    tqfWeeklyPlan?: TqfWeeklyPlanItem[];
+    onStage?: (stage: string) => void;
+  }
+): Promise<SyllabusExtractedData> {
+  const ai = getAiClient();
+  const normalized = normalizeSyllabusData(syllabusData);
+  const schedule = normalized.weeklySchedule;
+
+  if (!Array.isArray(schedule) || schedule.length === 0) {
+    const error = new Error(
+      'ไม่พบรายการสัปดาห์ในตาราง "3. แผนการเรียนและหัวข้อรายสัปดาห์" สำหรับเขียน LO'
+    ) as Error & { statusCode?: number };
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const courseClosList: string[] = [];
+  if (options?.tqfClos && options.tqfClos.length > 0) {
+    for (const c of options.tqfClos) {
+      const code = c.code?.trim();
+      const desc = c.description?.trim();
+      if (code || desc) {
+        courseClosList.push(`- ${code || 'CLO'}: ${desc || '-'}${c.ploMapping ? ` (PLO: ${c.ploMapping})` : ''}`);
+      }
+    }
+  } else if (normalized.learningOutcomes.length > 0) {
+    for (const lo of normalized.learningOutcomes) {
+      if (lo.code || lo.description) {
+        courseClosList.push(`- ${lo.code || 'CLO'}: ${lo.description || '-'}`);
+      }
+    }
+  }
+
+  const tqfRefByWeek =
+    options?.tqfWeeklyPlan && options.tqfWeeklyPlan.length > 0
+      ? options.tqfWeeklyPlan
+          .map(
+            (w) =>
+              `- ${w.week}: ${w.topic || '-'} | LO มคอ.3: ${(w.learningOutcomes || []).filter(Boolean).join('; ') || '-'}`
+          )
+          .join('\n')
+      : '';
+
+  const weeksSummary = schedule
+    .map((w, idx) => {
+      const subs = (w.subtopics || []).filter(Boolean).join(' ; ') || '-';
+      return `weekIndex=${idx} | ${w.week} (${w.dateRange || '-'}) | หัวข้อหลัก: ${
+        w.topics || '(ไม่ระบุหัวข้อ)'
+      } | หัวข้อย่อย: ${subs} | กิจกรรม/งาน/ประเมิน: ${w.activitiesOrAssignments || '-'} | เอกสารอ่านประกอบ: ${
+        w.readings || '-'
+      }`;
+    })
+    .join('\n');
+
+  options?.onStage?.(
+    `กำลังเขียน LO ประจำสัปดาห์ตามแนวปฏิบัติ OBE (${schedule.length} สัปดาห์)...`
+  );
+
+  const systemInstruction =
+    'คุณคือผู้เชี่ยวชาญการออกแบบการเรียนรู้เชิงผลลัพธ์ (Outcome-Based Education: OBE) และ Constructive Alignment ระดับอุดมศึกษาของไทย ตอบเป็น JSON ที่ถูกต้องตาม schema เท่านั้น เขียน LO ประจำสัปดาห์ให้ปฏิบัติตามสูตร Action Verb + Object + Context เกณฑ์ SMART หลัก OMD และตารางคำกริยา Bloom’s Taxonomy ครบทั้ง 3 ด้าน (Cognitive, Affective, Psychomotor) อย่างเคร่งครัด';
+
+  const prompt = `กรุณาเขียนผลลัพธ์การเรียนรู้ประจำสัปดาห์ (LO) สำหรับตาราง **"3. แผนการเรียนและหัวข้อรายสัปดาห์"** ในขั้นตอนที่ 2 (Course Schedule) ให้ครบทุกสัปดาห์ โดยยึดตามแนวปฏิบัติต่อไปนี้อย่างเคร่งครัด:
+
+${OBE_LO_GUIDELINE_RULES}
+
+ข้อมูลรายวิชา:
+- รหัสและชื่อรายวิชา: ${normalized.courseInfo.courseCode || '-'} ${normalized.courseInfo.courseTitleTh || ''} ${normalized.courseInfo.courseTitleEn ? `(${normalized.courseInfo.courseTitleEn})` : ''}
+- หน่วยกิต: ${normalized.courseInfo.credits || '-'}
+- คณะ/สาขาวิชา: ${normalized.courseInfo.facultyOrDepartment || '-'}
+- คำอธิบายรายวิชา: ${normalized.courseDescription || '-'}
+
+ผลลัพธ์การเรียนรู้ระดับรายวิชา (CLOs) ที่ต้องเชื่อมโยง (Relevant):
+${courseClosList.length > 0 ? courseClosList.join('\n') : '- อ้างอิงจากคำอธิบายรายวิชาและหัวข้อการสอนแต่ละสัปดาห์'}
+${tqfRefByWeek ? `\nข้อมูลแผนการสอนอ้างอิงจาก มคอ.3:\n${tqfRefByWeek}\n` : ''}
+ตาราง "3. แผนการเรียนและหัวข้อรายสัปดาห์" ปัจจุบัน (${schedule.length} สัปดาห์):
+${weeksSummary}
+
+ข้อกำหนดในการสร้าง LO สำหรับแต่ละสัปดาห์:
+1. สร้างครบทุกสัปดาห์ตั้งแต่ weekIndex=0 ถึง weekIndex=${schedule.length - 1} ห้ามข้ามสัปดาห์ใด
+2. สัปดาห์ปกติให้เขียน **2–3 ข้อ** (สัปดาห์สอบกลางภาค/ปลายภาค ให้เขียน **1–2 ข้อ** เป็น LO เชิงประเมินผลรวม Summative ที่วัดได้จริง เช่น "วิเคราะห์และแก้ปัญหา... ในการสอบกลางภาคได้อย่างถูกต้อง")
+3. ทุกข้อต้องขึ้นต้นด้วย **Action Verb ที่สังเกตเห็นได้และวัดผลได้ (Observable & Measurable)** จากตาราง 3 ด้านข้างต้นทันที ตามด้วย **Object** และ **Context** (ไม่ต้องใส่คำขึ้นต้นว่า "นักศึกษาสามารถ" หรือ "เพื่อให้นักศึกษา" ในข้อความ text)
+4. กระจายระดับ Bloom’s Taxonomy อย่างเหมาะสมตามพัฒนาการของเนื้อหาในสัปดาห์นั้นๆ:
+   - ทุกสัปดาห์ที่มีเนื้อหาวิชาการต้องมีอย่างน้อย 1 ข้อด้าน **Cognitive** (ไล่ระดับจาก Remember/Understand → Apply → Analyze → Evaluate/Create ตามความก้าวหน้าของรายวิชา)
+   - สัปดาห์ที่มีการลงมือปฏิบัติ ฝึกทักษะ ทดลอง เขียนโปรแกรม หรือใช้เครื่องมือ ให้เพิ่ม 1 ข้อด้าน **Psychomotor**
+   - สัปดาห์ที่มีการทำงานกลุ่ม อภิปราย นำเสนอ จริยธรรม หรือวิพากษ์ร่วมกัน ให้เพิ่ม 1 ข้อด้าน **Affective**
+5. ทุกข้อต้องสอดคล้องตามหลัก **Constructive Alignment** กับหัวข้อหลัก หัวข้อย่อย กิจกรรม/งาน และการประเมินผลของสัปดาห์นั้นๆ และระบุรหัส CLO ที่เชื่อมโยงใน \`alignedClos\` (หากมีรายการ CLOs ด้านบน)
+6. ระบุ \`domain\` เป็นค่าตรงตัวเพียงหนึ่งในสามค่า: \`"Cognitive"\`, \`"Affective"\`, หรือ \`"Psychomotor"\` และระบุ \`bloomLevel\` + \`actionVerb\` ให้ตรงกับตารางในแนวปฏิบัติ`;
+
+  try {
+    const result = await generateJsonWithFallback<{
+      summaryNote?: string;
+      items?: Array<{
+        weekIndex: number;
+        loDetails?: Array<{
+          text?: string;
+          domain?: string;
+          bloomLevel?: string;
+          actionVerb?: string;
+          alignedClos?: string[];
+        }>;
+      }>;
+    }>(
+      ai,
+      [],
+      prompt,
+      syllabusObeLoSchema,
+      (msg) => options?.onStage?.(`เขียน LO ตามแนวปฏิบัติ OBE: ${msg}`),
+      systemInstruction
+    );
+
+    let updatedWeeks = 0;
+    for (const item of result?.items || []) {
+      const idx = item.weekIndex;
+      if (typeof idx !== 'number' || idx < 0 || idx >= schedule.length) continue;
+      const cleanedDetails: SyllabusWeeklyLoDetail[] = [];
+      const seenText = new Set<string>();
+
+      for (const rawDetail of item.loDetails || []) {
+        let text = typeof rawDetail?.text === 'string' ? rawDetail.text.trim() : '';
+        // Strip leading "นักศึกษาสามารถ" if model accidentally prepended it
+        text = text.replace(/^(?:หลังจากเรียนสัปดาห์นี้แล้ว\s*)?(?:ผู้เรียน|นักศึกษา)?สามารถ/u, '').trim();
+        if (!text || seenText.has(text)) continue;
+        seenText.add(text);
+
+        const rawDomain = typeof rawDetail?.domain === 'string' ? rawDetail.domain.trim() : '';
+        const domain: 'Cognitive' | 'Affective' | 'Psychomotor' =
+          rawDomain === 'Affective' || rawDomain === 'Psychomotor' ? rawDomain : 'Cognitive';
+        const bloomLevel = typeof rawDetail?.bloomLevel === 'string' ? rawDetail.bloomLevel.trim() : '';
+        const actionVerb = typeof rawDetail?.actionVerb === 'string' ? rawDetail.actionVerb.trim() : '';
+        const alignedClos = Array.isArray(rawDetail?.alignedClos)
+          ? rawDetail.alignedClos.map((c) => (typeof c === 'string' ? c.trim() : '')).filter(Boolean)
+          : [];
+
+        cleanedDetails.push({
+          text,
+          domain,
+          bloomLevel,
+          actionVerb,
+          ...(alignedClos.length > 0 ? { alignedClos } : {}),
+        });
+      }
+
+      if (cleanedDetails.length > 0) {
+        schedule[idx] = {
+          ...schedule[idx],
+          learningOutcomes: cleanedDetails.map((d) => d.text),
+          loDetails: cleanedDetails,
+          loSource: 'obe_guideline',
+          customLearningOutcomes: true,
+        };
+        updatedWeeks += 1;
+      }
+    }
+
+    if (updatedWeeks === 0) {
+      throw new Error('โมเดลไม่สามารถสร้าง LO ประจำสัปดาห์ตามแนวปฏิบัติ OBE ได้ กรุณาลองใหม่อีกครั้ง');
+    }
+
+    const cleanBaseSummary = (normalized.extractionSummary || '')
+      .replace(/\s*\(เขียน LO ตามแนวปฏิบัติ OBE[^)]*\)\s*$/g, '')
+      .trim();
+    const note =
+      result?.summaryNote?.trim() ||
+      `เขียน LO ครบ ${updatedWeeks} สัปดาห์ตามสูตร Action Verb + Object + Context (SMART · 3 ด้าน Bloom’s Taxonomy)`;
+    normalized.extractionSummary = cleanBaseSummary
+      ? `${cleanBaseSummary} (เขียน LO ตามแนวปฏิบัติ OBE: ${note})`
+      : `เขียน LO ตามแนวปฏิบัติ OBE: ${note}`;
+
+    return synthesizeSyllabusRelationships(normalized);
+  } catch (err) {
+    const parsed = parseGeminiError(err);
+    const error = new Error(parsed.message) as Error & { statusCode?: number };
+    error.statusCode = parsed.status;
+    throw error;
+  }
+}
+
+const OBE_ASSESSMENT_GUIDELINE_RULES = `แนวปฏิบัติการออกแบบการวัดและประเมินผลการเรียนรู้เชิงผลลัพธ์ (Outcome-Based Assessment & Constructive Alignment) ตามเอกสารอ้างอิงคณะวิทยาศาสตร์ มหาวิทยาลัยสยาม:
+
+1. หลัก Constructive Alignment:
+   - วิธีการวัดและประเมินผล (Assessment method) ต้องสอดคล้องโดยตรงกับ Learning Outcomes (LO) และกิจกรรมการเรียนรู้ (Learning activities) ของสัปดาห์นั้นๆ และต้องมีความเที่ยงตรง (Validity) และความเชื่อมั่น (Reliability)
+   - กิจกรรมการเรียนรู้เชิงรุก (Active Learning) ที่ส่งเสริมความคงทนของความรู้:
+     * Interactive lecture, Think-Pair-Share, Jigsaw technique, Simulation, Role playing, Group discussion (คงเหลือ 50%), Practice doing (คงเหลือ 75%), Gallery walk / Teach other (คงเหลือ 90%)
+
+2. รูปแบบการประเมิน 2 รูปแบบหลัก:
+   - Formative assessment (การประเมินผลระหว่างเรียนเพื่อพัฒนาการเรียนรู้ — ใช้ตลอดภาคการศึกษาและเป็นฐานสู่ Summative):
+     * Written (งานเขียน/ข้อสอบย่อย): Essays, Notes, Journals, Reports, Portfolios, Quizzes
+     * Visual Tools (สื่อภาพ/แผนผัง): Concept Maps, Multimedia presentations, Diagrams, Graphs, Portfolios, Infographic
+     * Oral (การพูด/อภิปราย): Debates, Interviews, การนำเสนอและตอบคำถาม (Q&A)
+     * Performance / Lab (ปฏิบัติการ): การทดลอง การสาธิต การเขียนโปรแกรม หรือฝึกปฏิบัติจริง
+   - Summative assessment (การประเมินผลรวมเพื่อตัดสินผลการเรียนรู้ เช่น สอบกลางภาค สอบปลายภาค โครงงานปลายภาค หรือการนำเสนอผลงานสรุป)
+
+3. เกณฑ์และเครื่องมือให้คะแนน (Scoring Tools):
+   - Rubric scoring (เกณฑ์รูบริคที่มี Criteria + Scale of points + Standards + Descriptors): เหมาะสำหรับชิ้นงาน รายงาน ปฏิบัติการ Concept Map การนำเสนอ การอภิปรายกลุ่ม และโครงงาน เพื่อความเป็นปรนัยและให้ข้อมูลป้อนกลับ (Feedback)
+   - แบบถูก-ผิดชัดเจน (ระบบ 0-1): เหมาะสำหรับข้อสอบปรนัย (Multiple-choice) หรือ Quiz สั้นๆ
+   - มาตรประมาณค่า (Rating scales): เหมาะสำหรับประเมินคุณภาพ พฤติกรรมการมีส่วนร่วม เจตคติ หรือคุณลักษณะ`;
+
+const syllabusAssessmentSchema = {
+  type: Type.OBJECT,
+  required: ['summaryNote', 'items'],
+  properties: {
+    summaryNote: {
+      type: Type.STRING,
+      description: 'สรุปสั้นๆ 1–2 ประโยคว่าได้ออกแบบวิธีการวัดและประเมินผลครบกี่สัปดาห์และเชื่อมโยง Formative/Summative อย่างไร',
+    },
+    items: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        required: [
+          'weekIndex',
+          'activitiesText',
+          'assessmentType',
+          'methodCategory',
+          'scoringTool',
+          'assessmentText',
+        ],
+        properties: {
+          weekIndex: {
+            type: Type.INTEGER,
+            description: 'ดัชนีของสัปดาห์ในตารางแผนการเรียน (เริ่มจาก 0)',
+          },
+          activitiesText: {
+            type: Type.STRING,
+            description:
+              'กิจกรรมการเรียนการสอน/งานที่มอบหมายประจำสัปดาห์ที่คงสาระเดิมของเอกสารและสอดคล้องกับ LO เช่น "Interactive lecture และฝึกปฏิบัติกลุ่มย่อย (Think-Pair-Share)"',
+          },
+          assessmentType: {
+            type: Type.STRING,
+            description: 'ระบุเพียงหนึ่งในสามค่า: "Formative", "Summative", หรือ "Formative & Summative"',
+          },
+          methodCategory: {
+            type: Type.STRING,
+            description:
+              'หมวดวิธีการวัดผล เช่น "Written (Quiz/Report)", "Visual Tools (Concept Map/Diagram)", "Oral (Discussion/Presentation)", "Performance / Lab", หรือ "Summative Exam / Project"',
+          },
+          scoringTool: {
+            type: Type.STRING,
+            description:
+              'เครื่องมือ/เกณฑ์การให้คะแนนที่เหมาะสม เช่น "Rubric scoring", "ระบบ 0-1 (ปรนัย/Quiz)", "Rating scale", หรือ "Rubric scoring + ระบบ 0-1"',
+          },
+          assessmentText: {
+            type: Type.STRING,
+            description:
+              'คำอธิบายวิธีการวัดและประเมินผลประจำสัปดาห์แบบชัดเจน ระบุวิธีการวัด ชิ้นงาน/ข้อสอบ และเกณฑ์ประเมินที่วัดตาม LO ของสัปดาห์นั้นโดยตรง เช่น "ประเมิน Formative ด้วยแบบทดสอบสั้นท้ายคาบ (Quiz ระบบ 0-1) และตรวจแผนผัง Concept Map ด้วยเกณฑ์ Rubric scoring"',
+          },
+        },
+      },
+    },
+  },
+};
+
+function formatWeeklyActivityAndAssessment(activitiesText: string, assessmentText: string): string {
+  const act = activitiesText.trim();
+  const ass = assessmentText.trim();
+  if (act && ass) {
+    return `กิจกรรม/งาน: ${act}\nการวัดและประเมินผล: ${ass}`;
+  }
+  if (ass) {
+    return `การวัดและประเมินผล: ${ass}`;
+  }
+  return act;
+}
+
+export async function generateSyllabusWeeklyAssessments(
+  syllabusData: SyllabusExtractedData,
+  options?: {
+    tqfClos?: TqfCloItem[];
+    tqfAssessmentPlan?: TqfAssessmentItem[];
+    onStage?: (stage: string) => void;
+  }
+): Promise<SyllabusExtractedData> {
+  const ai = getAiClient();
+  const normalized = normalizeSyllabusData(syllabusData);
+  const schedule = normalized.weeklySchedule;
+
+  if (!Array.isArray(schedule) || schedule.length === 0) {
+    const error = new Error(
+      'ไม่พบรายการสัปดาห์ในตาราง "3. แผนการเรียนและหัวข้อรายสัปดาห์" สำหรับเขียนวิธีการวัดและประเมินผล'
+    ) as Error & { statusCode?: number };
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const gradingSummary =
+    normalized.gradingAndEvaluation.components.length > 0
+      ? normalized.gradingAndEvaluation.components
+          .map(
+            (c) =>
+              `- ${c.item} (${c.percentageText || (c.percentage !== null ? `${c.percentage}%` : '-')}): ${
+                c.description || '-'
+              }${c.dueDateOrWeek ? ` | ช่วงประเมิน: ${c.dueDateOrWeek}` : ''}${
+                c.alignedClos && c.alignedClos.length > 0 ? ` | CLO: ${c.alignedClos.join(', ')}` : ''
+              }`
+          )
+          .join('\n')
+      : options?.tqfAssessmentPlan && options.tqfAssessmentPlan.length > 0
+        ? options.tqfAssessmentPlan
+            .map(
+              (a) =>
+                `- ${a.assessmentMethod} (${a.percentageText || '-'}) | สัปดาห์: ${a.assessmentWeek || '-'} | LO/CLO: ${
+                  a.learningOutcome || '-'
+                }`
+            )
+            .join('\n')
+        : '- ไม่ระบุสัดส่วนคะแนนเดิม ให้ออกแบบ Formative และ Summative ให้เหมาะสมกับสัปดาห์สอนและสัปดาห์สอบ';
+
+  const closSummary =
+    options?.tqfClos && options.tqfClos.length > 0
+      ? options.tqfClos.map((c) => `- ${c.code}: ${c.description}`).join('\n')
+      : normalized.learningOutcomes.map((lo) => `- ${lo.code}: ${lo.description}`).join('\n');
+
+  const weeksSummary = schedule
+    .map((w, idx) => {
+      const subs = (w.subtopics || []).filter(Boolean).join(' ; ') || '-';
+      const los =
+        w.loDetails && w.loDetails.length > 0
+          ? w.loDetails
+              .map(
+                (d) =>
+                  `${d.text} [${d.domain}${d.bloomLevel ? ` · ${d.bloomLevel}` : ''}${
+                    d.alignedClos && d.alignedClos.length > 0 ? ` · ${d.alignedClos.join(',')}` : ''
+                  }]`
+              )
+              .join(' ; ')
+          : (w.learningOutcomes || []).filter(Boolean).join(' ; ') || '(ยังไม่มี LO)';
+      return `weekIndex=${idx} | ${w.week} (${w.dateRange || '-'}) | หัวข้อ: ${
+        w.topics || '(ไม่ระบุ)'
+      } | หัวข้อย่อย: ${subs} | LO: ${los} | กิจกรรม/งานเดิมในเอกสาร: ${w.activitiesOrAssignments || '(ว่าง)'}`;
+    })
+    .join('\n');
+
+  options?.onStage?.(
+    `กำลังเขียนวิธีการวัดและประเมินผลในช่อง "กิจกรรม / งาน / การประเมิน" (${schedule.length} สัปดาห์)...`
+  );
+
+  const systemInstruction =
+    'คุณคือผู้เชี่ยวชาญการวัดและประเมินผลการเรียนรู้แบบ Outcome-Based Assessment และ Constructive Alignment ระดับอุดมศึกษาของไทย ตอบเป็น JSON ที่ถูกต้องตาม schema เท่านั้น ออกแบบวิธีการวัดและประเมินผลประจำสัปดาห์ให้สอดคล้องตรงกับ LO หัวข้อการสอน และสัดส่วนการประเมินของรายวิชาอย่างเป็นรูปธรรมและวัดผลได้จริง';
+
+  const prompt = `กรุณาเขียน **"วิธีการวัดและประเมินผล"** (ร่วมกับกิจกรรม/งานที่สอดคล้อง) สำหรับใส่ลงในช่อง **"กิจกรรม / งาน / การประเมิน"** ของตาราง **"3. แผนการเรียนและหัวข้อรายสัปดาห์"** ในขั้นตอนที่ 2 (Course Schedule) ให้ครบทุกสัปดาห์ โดยยึดตามแนวปฏิบัติต่อไปนี้:
+
+${OBE_ASSESSMENT_GUIDELINE_RULES}
+
+ข้อมูลรายวิชา:
+- รหัสและชื่อรายวิชา: ${normalized.courseInfo.courseCode || '-'} ${normalized.courseInfo.courseTitleTh || ''} ${normalized.courseInfo.courseTitleEn ? `(${normalized.courseInfo.courseTitleEn})` : ''}
+- คำอธิบายรายวิชา: ${normalized.courseDescription || '-'}
+
+CLOs ของรายวิชา:
+${closSummary || '- อ้างอิงจาก LO ประจำสัปดาห์ด้านล่าง'}
+
+สัดส่วนและรายการวัดประเมินผลของรายวิชา:
+${gradingSummary}
+
+ตาราง "3. แผนการเรียนและหัวข้อรายสัปดาห์" ปัจจุบัน (${schedule.length} สัปดาห์):
+${weeksSummary}
+
+ข้อกำหนดในการเขียนวิธีการวัดและประเมินผลแต่ละสัปดาห์:
+1. สร้างครบทุกสัปดาห์ตั้งแต่ weekIndex=0 ถึง weekIndex=${schedule.length - 1} ห้ามข้ามสัปดาห์ใด
+2. ใน \`activitiesText\`: คงสาระกิจกรรมหรือชิ้นงานเดิมจากเอกสารไว้ (ถ้ามีและดีอยู่แล้ว) และระบุกิจกรรมการเรียนรู้เชิงรุก (Active Learning) ที่สอดคล้องกับหัวข้อและ LO ประจำสัปดาห์อย่างกระชับชัดเจน (ห้ามใส่คำนำหน้า "กิจกรรม/งาน:" ซ้ำในฟิลด์นี้)
+3. ใน \`assessmentText\`: เขียนวิธีการวัดและประเมินผลอย่างเฉพาะเจาะจงตามหลัก Constructive Alignment (ห้ามใส่คำนำหน้า "การวัดและประเมินผล:" ซ้ำในฟิลด์นี้):
+   - สัปดาห์การเรียนการสอนปกติ: ใช้ **Formative assessment** ที่หลากหลายและเหมาะกับโดเมนของ LO (เช่น Cognitive → Quiz/Essay/Concept Map/Diagram/Case Analysis; Psychomotor → ตรวจชิ้นงานปฏิบัติการ/สาธิต/ทดลอง; Affective → อภิปรายกลุ่ม/Debate/Peer review/การสะท้อนคิด) พร้อมระบุเครื่องมือ/เกณฑ์ให้คะแนนชัดเจน (Rubric scoring / ระบบ 0-1 / Rating scale)
+   - สัปดาห์สอบกลางภาค สอบปลายภาค หรือส่ง/นำเสนอโครงงานหลัก: ใช้ **Summative assessment** (หรือ Formative & Summative) ที่เชื่อมโยงกับสัดส่วนคะแนนของรายวิชาและระบุรูปแบบข้อสอบ/เกณฑ์ Rubric ชัดเจน
+4. ระบุ \`assessmentType\` เป็นเพียงหนึ่งในสามค่า: \`"Formative"\`, \`"Summative"\`, หรือ \`"Formative & Summative"\`
+5. ระบุ \`methodCategory\` และ \`scoringTool\` ให้สั้น กระชับ และตรงตามแนวปฏิบัติ (เช่น \`"Written (Quiz)"\`, \`"Visual Tools (Concept Map)"\`, \`"Oral (Group Discussion)"\`, \`"Performance / Lab"\`, \`"Summative Exam"\` และ \`"Rubric scoring"\`, \`"ระบบ 0-1"\`, \`"Rating scale"\`)`;
+
+  try {
+    const result = await generateJsonWithFallback<{
+      summaryNote?: string;
+      items?: Array<{
+        weekIndex: number;
+        activitiesText?: string;
+        assessmentType?: string;
+        methodCategory?: string;
+        scoringTool?: string;
+        assessmentText?: string;
+      }>;
+    }>(
+      ai,
+      [],
+      prompt,
+      syllabusAssessmentSchema,
+      (msg) => options?.onStage?.(`เขียนวิธีการวัดและประเมินผล: ${msg}`),
+      systemInstruction
+    );
+
+    let updatedWeeks = 0;
+    for (const item of result?.items || []) {
+      const idx = item.weekIndex;
+      if (typeof idx !== 'number' || idx < 0 || idx >= schedule.length) continue;
+
+      const activitiesText = (item.activitiesText || '')
+        .replace(/^\s*กิจกรรม\s*\/?\s*งาน\s*:\s*/u, '')
+        .trim();
+      const assessmentText = (item.assessmentText || '')
+        .replace(/^\s*(?:วิธีการวัดและประเมินผล|การวัดและประเมินผล)\s*:\s*/u, '')
+        .trim();
+      if (!assessmentText && !activitiesText) continue;
+
+      const rawType = (item.assessmentType || '').trim();
+      const assessmentType: SyllabusWeeklyAssessmentDetail['assessmentType'] =
+        rawType === 'Summative' || rawType === 'Formative & Summative' ? rawType : 'Formative';
+      const methodCategory = (item.methodCategory || '').trim();
+      const scoringTool = (item.scoringTool || '').trim();
+
+      const combinedText = formatWeeklyActivityAndAssessment(activitiesText, assessmentText);
+      const assessmentDetails: SyllabusWeeklyAssessmentDetail = {
+        assessmentType,
+        methodCategory,
+        scoringTool,
+        ...(activitiesText ? { activitiesText } : {}),
+        assessmentText: assessmentText || combinedText,
+      };
+
+      schedule[idx] = {
+        ...schedule[idx],
+        activitiesOrAssignments: combinedText,
+        assessmentDetails,
+        assessmentSource: 'obe_guideline',
+      };
+      updatedWeeks += 1;
+    }
+
+    if (updatedWeeks === 0) {
+      throw new Error('โมเดลไม่สามารถเขียนวิธีการวัดและประเมินผลประจำสัปดาห์ได้ กรุณาลองใหม่อีกครั้ง');
+    }
+
+    const cleanBaseSummary = (normalized.extractionSummary || '')
+      .replace(/\s*\(ออกแบบวิธีการวัดและประเมินผล[^)]*\)\s*$/g, '')
+      .trim();
+    const note =
+      result?.summaryNote?.trim() ||
+      `ออกแบบวิธีการวัดและประเมินผลครบ ${updatedWeeks} สัปดาห์ (Formative/Summative · Rubric/0-1/Rating scale)`;
+    normalized.extractionSummary = cleanBaseSummary
+      ? `${cleanBaseSummary} (ออกแบบวิธีการวัดและประเมินผล: ${note})`
+      : `ออกแบบวิธีการวัดและประเมินผล: ${note}`;
+
+    return synthesizeSyllabusRelationships(normalized);
+  } catch (err) {
+    const parsed = parseGeminiError(err);
+    const error = new Error(parsed.message) as Error & { statusCode?: number };
+    error.statusCode = parsed.status;
+    throw error;
+  }
+}
+
+const syllabusSubtopicCloLoSloBatchSchema = {
+  type: Type.OBJECT,
+  required: ['weeks'],
+  properties: {
+    weeks: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        required: ['weekIndex', 'subtopicEntries', 'report'],
+        properties: {
+          weekIndex: {
+            type: Type.INTEGER,
+            description: 'ดัชนีของสัปดาห์ (ตรงกับ weekIndex ที่ระบุในอินพุต)',
+          },
+          subtopicEntries: {
+            type: Type.ARRAY,
+            description:
+              'รายการแยกตามรายหัวข้อย่อยประจำสัปดาห์ (1 ออบเจ็กต์ต่อ 1 หัวข้อย่อย) หากสัปดาห์นั้นมีหัวข้อย่อยเดิมต้องแจกแจงให้ครบทุกข้อ หากไม่มีหัวข้อย่อยเดิมให้แตกจากหัวข้อหลักอย่างเหมาะสม',
+            items: {
+              type: Type.OBJECT,
+              required: [
+                'subtopic',
+                'clos',
+                'los',
+                'slos',
+                'assessmentMethod',
+                'assessmentEvidence',
+                'activitiesAndAssessment',
+              ],
+              properties: {
+                subtopic: {
+                  type: Type.STRING,
+                  description: 'ชื่อหัวข้อย่อยประจำสัปดาห์ เช่น "1.1 แนวคิดพื้นฐาน..."',
+                },
+                clos: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description:
+                    'CLO จากเอกสาร มคอ. ที่เชื่อมโยงกับหัวข้อย่อยนี้ (คัดลอกรหัสและข้อความเดิมห้ามแก้ไขคำ หากไม่เชื่อมโยงโดยตรงให้ใส่ ["ไม่เชื่อมโยงโดยตรงในหัวข้อนี้"])',
+                },
+                los: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description:
+                    'LO ของหัวข้อย่อย/หัวข้อนี้ที่สนับสนุน CLO ที่เกี่ยวข้องจริง (รูปแบบ "LOx: เมื่อสิ้นสุดการเรียนหัวข้อนี้ นักศึกษาสามารถ... (สนับสนุน CLO...)" หรือข้อความ LO ที่วัดผลได้)',
+                },
+                slos: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description:
+                    'SLO ย่อยที่เฉพาะเจาะจง สังเกตได้ และประเมินได้ เช่น ["SLO 1.1: ระบุ...", "SLO 1.2: เปรียบเทียบ...", "SLO 1.3: วิเคราะห์..."] (หลีกเลี่ยงคำกว้างๆ เช่น รู้ เข้าใจ)',
+                },
+                assessmentMethod: {
+                  type: Type.STRING,
+                  description:
+                    'วิธีประเมินที่สอดคล้องกับสิ่งที่ SLO ต้องการวัด เช่น แบบทดสอบ ใบงาน การวิเคราะห์กรณีศึกษา การนำเสนอ การสังเกตการปฏิบัติ หรือชิ้นงาน',
+                },
+                assessmentEvidence: {
+                  type: Type.STRING,
+                  description:
+                    'หลักฐานหรือเกณฑ์เบื้องต้นที่ใช้พิจารณาว่าผู้เรียนบรรลุ SLO หรือไม่ เช่น เกณฑ์ Rubric ผ่านระดับร้อยละ 70 ขึ้นไป / ตอบถูกอย่างน้อย 80%',
+                },
+                activitiesAndAssessment: {
+                  type: Type.STRING,
+                  description:
+                    'สรุปกิจกรรม/งาน + วิธีประเมินที่เหมาะสม + หลักฐาน/เกณฑ์เบื้องต้น สำหรับแสดงในช่อง "กิจกรรม / งาน / การประเมิน" ของหัวข้อย่อยนี้',
+                },
+              },
+            },
+          },
+          report: {
+            type: Type.OBJECT,
+            description: 'รายงานการวิเคราะห์ครบทั้ง 6 หัวข้อสำหรับสัปดาห์นี้ตามรูปแบบที่กำหนด',
+            required: [
+              'assumptionsAndScope',
+              'cloLoLinks',
+              'topicLos',
+              'sloTable',
+              'applicationSummary',
+              'additionalSuggestions',
+            ],
+            properties: {
+              assumptionsAndScope: {
+                type: Type.STRING,
+                description:
+                  '## 1. ข้อสมมติฐานและขอบเขต — ระบุความหมายของ LO/SLO ที่ใช้ (LO = ผลลัพธ์ของหัวข้อ/หน่วยการเรียน, SLO = ผลลัพธ์ย่อยที่เฉพาะเจาะจงกว่า) และข้อจำกัดของหัวข้อหากมี',
+              },
+              cloLoLinks: {
+                type: Type.ARRAY,
+                description: '## 2. ตารางความเชื่อมโยง CLO กับ LO — ครบทุก CLO จาก มคอ. โดยคงข้อความ CLO เดิมทั้งหมด',
+                items: {
+                  type: Type.OBJECT,
+                  required: ['cloOriginal', 'supportingLo', 'alignmentLevel', 'rationale'],
+                  properties: {
+                    cloOriginal: {
+                      type: Type.STRING,
+                      description: 'CLO จาก มคอ. (คงข้อความเดิมทุกตัวอักษร ห้ามแก้ไข)',
+                    },
+                    supportingLo: {
+                      type: Type.STRING,
+                      description: 'LO ที่สนับสนุน (หากไม่เชื่อมโยงให้ระบุ "ไม่เชื่อมโยงโดยตรงในหัวข้อนี้")',
+                    },
+                    alignmentLevel: {
+                      type: Type.STRING,
+                      description: 'ระบุเพียงหนึ่งในสามค่า: "โดยตรง", "ทางอ้อม", หรือ "ไม่เชื่อมโยงโดยตรง"',
+                    },
+                    rationale: {
+                      type: Type.STRING,
+                      description: 'เหตุผลประกอบความเชื่อมโยง',
+                    },
+                  },
+                },
+              },
+              topicLos: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description:
+                  '## 3. LO ของหัวข้อ — เขียนในรูปแบบ "เมื่อสิ้นสุดการเรียนหัวข้อนี้ นักศึกษาสามารถ..." เรียงลำดับจากความรู้พื้นฐานไปสู่การประยุกต์ใช้ พร้อมระบุ CLO ที่สนับสนุนไว้ท้ายข้อ',
+              },
+              sloTable: {
+                type: Type.ARRAY,
+                description: '## 4. ตัวอย่าง SLO ที่สอดคล้องกับ LO (เช่น LO1 มี SLO 1.1, 1.2, 1.3)',
+                items: {
+                  type: Type.OBJECT,
+                  required: ['lo', 'slo', 'assessmentMethod', 'evidenceOrCriteria'],
+                  properties: {
+                    lo: { type: Type.STRING },
+                    slo: { type: Type.STRING },
+                    assessmentMethod: { type: Type.STRING },
+                    evidenceOrCriteria: { type: Type.STRING },
+                  },
+                },
+              },
+              applicationSummary: {
+                type: Type.STRING,
+                description:
+                  '## 5. สรุปการนำไปใช้ — สรุปสั้นๆ ว่า LO และ SLO ข้อใดเหมาะใช้กับหัวข้อนี้ และ CLO ข้อใดควรไปประเมินในหัวข้อหรือหน่วยการเรียนอื่น',
+              },
+              additionalSuggestions: {
+                type: Type.STRING,
+                description:
+                  '## 6. ข้อเสนอแนะเพิ่มเติม — เสนอเฉพาะข้อเสนอแนะที่ช่วยให้ผลลัพธ์ชัดเจนหรือประเมินได้ดีขึ้น โดยแยกออกจาก CLO เดิมอย่างชัดเจน',
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+function resolveVerbatimCloText(
+  rawClo: string,
+  canonicalClos: Array<{ code: string; description: string; full: string }>
+): string {
+  const trimmed = rawClo.trim();
+  if (!trimmed) return '';
+  if (/ไม่เชื่อมโยงโดยตรง/u.test(trimmed)) {
+    return 'ไม่เชื่อมโยงโดยตรงในหัวข้อนี้';
+  }
+  if (canonicalClos.length === 0) return trimmed;
+  const lower = trimmed.toLowerCase();
+  for (const c of canonicalClos) {
+    const codeNorm = c.code.toLowerCase().replace(/\s+/g, '');
+    const rawCompact = lower.replace(/\s+/g, '');
+    if (
+      codeNorm &&
+      (rawCompact === codeNorm ||
+        rawCompact.startsWith(`${codeNorm}:`) ||
+        rawCompact.startsWith(`${codeNorm}-`) ||
+        rawCompact.startsWith(`${codeNorm}(`) ||
+        new RegExp(`\\b${codeNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(rawCompact))
+    ) {
+      return c.full;
+    }
+  }
+  return trimmed;
+}
+
+export async function generateSyllabusSubtopicCloLoSlo(
+  syllabusData: SyllabusExtractedData,
+  options?: {
+    tqfClos?: TqfCloItem[];
+    tqfWeeklyPlan?: TqfWeeklyPlanItem[];
+    tqfAssessmentPlan?: TqfAssessmentItem[];
+    weekIndex?: number;
+    onStage?: (stage: string) => void;
+  }
+): Promise<SyllabusExtractedData> {
+  const ai = getAiClient();
+  const normalized = normalizeSyllabusData(syllabusData);
+  const schedule = normalized.weeklySchedule;
+
+  if (!Array.isArray(schedule) || schedule.length === 0) {
+    const error = new Error(
+      'ไม่พบรายการสัปดาห์ในตาราง "3. แผนการเรียนและหัวข้อรายสัปดาห์" สำหรับวิเคราะห์รายหัวข้อย่อย'
+    ) as Error & { statusCode?: number };
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const canonicalClos: Array<{ code: string; description: string; full: string }> = [];
+  if (options?.tqfClos && options.tqfClos.length > 0) {
+    options.tqfClos.forEach((c, idx) => {
+      const code = (c.code || `CLO${idx + 1}`).trim();
+      const description = (c.description || '').trim();
+      const full = description ? `${code}: ${description}` : code;
+      if (full) canonicalClos.push({ code, description, full });
+    });
+  } else if (normalized.learningOutcomes.length > 0) {
+    normalized.learningOutcomes.forEach((lo, idx) => {
+      const code = (lo.code || `CLO${idx + 1}`).trim();
+      const description = (lo.description || '').trim();
+      const full = description ? `${code}: ${description}` : code;
+      if (full) canonicalClos.push({ code, description, full });
+    });
+  }
+
+  const cloListFormatted =
+    canonicalClos.length > 0
+      ? canonicalClos.map((c, idx) => `  ${idx + 1}. ${c.full}`).join('\n')
+      : '  (ยังไม่ได้ระบุ CLO จาก มคอ. ในระบบ — ให้ระบุข้อสมมติฐานไว้ในหัวข้อ 1 และออกแบบ LO/SLO อ้างอิงจากคำอธิบายรายวิชา)';
+
+  const courseName = [
+    normalized.courseInfo.courseCode,
+    normalized.courseInfo.courseTitleTh,
+    normalized.courseInfo.courseTitleEn ? `(${normalized.courseInfo.courseTitleEn})` : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .trim() || 'รายวิชาระดับอุดมศึกษา';
+
+  const targetIndices: number[] =
+    typeof options?.weekIndex === 'number' &&
+    options.weekIndex >= 0 &&
+    options.weekIndex < schedule.length
+      ? [options.weekIndex]
+      : schedule.map((_, idx) => idx);
+
+  const gradingHint =
+    normalized.gradingAndEvaluation.components.length > 0
+      ? normalized.gradingAndEvaluation.components
+          .map((c) => `${c.item} (${c.percentageText || '-'})`)
+          .join(', ')
+      : options?.tqfAssessmentPlan && options.tqfAssessmentPlan.length > 0
+        ? options.tqfAssessmentPlan
+            .map((a) => `${a.assessmentMethod} (${a.percentageText || '-'})`)
+            .join(', ')
+        : 'ไม่ระบุ';
+
+  const systemInstruction = `คุณเป็นผู้เชี่ยวชาญด้านการออกแบบผลลัพธ์การเรียนรู้และการวัดประเมินผลในระดับอุดมศึกษา ตอบเป็น JSON ที่ถูกต้องตาม schema เท่านั้น โดยยึด CLO จากเอกสาร มคอ. ของรายวิชาเป็นหลัก ห้ามสร้าง แก้ไข หรือตีความ CLO ใหม่เอง เว้นแต่จะแยกข้อเสนอแนะไว้ในหัวข้อ "ข้อเสนอแนะเพิ่มเติม" อย่างชัดเจน`;
+
+  const BATCH_SIZE = 4;
+  const batches: number[][] = [];
+  for (let i = 0; i < targetIndices.length; i += BATCH_SIZE) {
+    batches.push(targetIndices.slice(i, i + BATCH_SIZE));
+  }
+
+  let updatedWeeks = 0;
+
+  try {
+    for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+      const batchIndices = batches[bIdx];
+      const firstWeekLabel = schedule[batchIndices[0]]?.week || `สัปดาห์ที่ ${batchIndices[0] + 1}`;
+      const lastWeekLabel =
+        schedule[batchIndices[batchIndices.length - 1]]?.week ||
+        `สัปดาห์ที่ ${batchIndices[batchIndices.length - 1] + 1}`;
+
+      options?.onStage?.(
+        batches.length > 1
+          ? `กำลังวิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · การประเมิน) ${firstWeekLabel}–${lastWeekLabel} (ชุดที่ ${bIdx + 1}/${batches.length})...`
+          : `กำลังวิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · การประเมิน) ${firstWeekLabel}...`
+      );
+
+      const batchWeeksText = batchIndices
+        .map((idx) => {
+          const w = schedule[idx];
+          const existingSubs =
+            w.subtopicEntries && w.subtopicEntries.length > 0
+              ? w.subtopicEntries.map((s) => s.subtopic).filter(Boolean)
+              : (w.subtopics || []).filter(Boolean);
+          const tqfMatch = options?.tqfWeeklyPlan?.[idx];
+          const hoursText = tqfMatch?.hours ? `${tqfMatch.hours} ชั่วโมง/สัปดาห์` : 'ตามตารางรายสัปดาห์';
+          return [
+            `weekIndex=${idx} | ${w.week} (${w.dateRange || '-'}) | ระยะเวลาเรียน: ${hoursText}`,
+            `  หัวข้อหลัก: ${w.topics || '(ไม่ระบุหัวข้อ)'}`,
+            `  หัวข้อย่อยประจำสัปดาห์ที่มีอยู่ (${existingSubs.length} ข้อ): ${
+              existingSubs.length > 0 ? existingSubs.join(' | ') : '(ยังไม่ได้แตกหัวข้อย่อย — ให้แตกหัวข้อย่อยที่เหมาะสม 2–3 หัวข้อย่อย หรือ 1 หัวข้อหากเป็นสัปดาห์สอบ)'
+            }`,
+            `  กิจกรรม/งานเดิม: ${w.activitiesOrAssignments || '-'}`,
+            `  เอกสารอ่านประกอบ: ${w.readings || '-'}`,
+          ].join('\n');
+        })
+        .join('\n\n');
+
+      const prompt = `คุณเป็นผู้เชี่ยวชาญด้านการออกแบบผลลัพธ์การเรียนรู้และการวัดประเมินผลในระดับอุดมศึกษา
+
+ช่วยวิเคราะห์และออกแบบ LO, SLO และวิธีประเมินผล โดยยึด CLO ที่ผู้ใช้ให้มาเป็นหลัก CLO เหล่านี้คัดลอกมาจากเอกสาร มคอ. ของรายวิชา ห้ามสร้าง แก้ไข หรือตีความ CLO ใหม่เอง เว้นแต่จะแยกข้อเสนอแนะไว้ในหัวข้อ “ข้อเสนอแนะเพิ่มเติม” อย่างชัดเจน
+
+ข้อมูลรายวิชาและหัวข้อ:
+- ชื่อรายวิชา: ${courseName}
+- คณะ/สาขาวิชา: ${normalized.courseInfo.facultyOrDepartment || 'ระดับอุดมศึกษา'}
+- หน่วยกิต: ${normalized.courseInfo.credits || 'ไม่ระบุ'}
+- คำอธิบายรายวิชา: ${normalized.courseDescription || 'ไม่ระบุ'}
+- เกณฑ์การประเมินภาพรวมรายวิชา: ${gradingHint}
+- CLO จากเอกสาร มคอ. (คงข้อความเดิมทุกตัวอักษร ห้ามแก้ไข):
+${cloListFormatted}
+- ข้อกำหนดหรือแนวทางของสถาบันเกี่ยวกับ LO/SLO: ไม่ได้ระบุเฉพาะเจาะจง ให้ใช้ความหมายทั่วไป (LO = ผลลัพธ์ของหัวข้อ/หน่วยการเรียน, SLO = ผลลัพธ์ย่อยที่เฉพาะเจาะจงกว่า) และแจ้งข้อสมมติฐานอย่างชัดเจน
+
+หลักการในการออกแบบ (ปฏิบัติตามครบทั้ง 10 ข้อ):
+1. ใช้ CLO ตามที่ผู้ใช้ให้มาเป็นผลลัพธ์ระดับรายวิชา ห้ามเปลี่ยนถ้อยคำในส่วนการวิเคราะห์ความเชื่อมโยง
+2. ออกแบบ LO ให้เป็นผลลัพธ์ของหัวข้อหรือหน่วยการเรียนรู้ โดยต้องเชื่อมโยงกับ CLO ที่เกี่ยวข้องจริง
+3. ออกแบบ SLO ให้เป็นผลลัพธ์ย่อยที่เฉพาะเจาะจง สังเกตได้ และประเมินได้ โดยแต่ละข้อควรสนับสนุน LO อย่างชัดเจน
+4. เลือกคำกริยาที่วัดผลได้ เช่น อธิบาย ระบุ จำแนก เปรียบเทียบ วิเคราะห์ คำนวณ จัดทำ หรือปฏิบัติ หลีกเลี่ยงคำกว้าง ๆ เช่น รู้ เข้าใจ หรือมีความรู้ หากไม่มีพฤติกรรมที่ใช้ตรวจสอบได้
+5. เสนอวิธีประเมินที่สอดคล้องกับสิ่งที่ SLO ต้องการวัด เช่น แบบทดสอบ ใบงาน การวิเคราะห์กรณีศึกษา การนำเสนอ การสังเกตการปฏิบัติ หรือชิ้นงาน
+6. ระบุหลักฐานหรือเกณฑ์เบื้องต้นที่ใช้พิจารณาว่าผู้เรียนบรรลุ SLO หรือไม่
+7. หากหัวข้อที่ให้มาไม่ครอบคลุม CLO บางข้อ ให้ระบุว่า “ไม่เชื่อมโยงโดยตรงในหัวข้อนี้” ห้ามฝืนสร้าง LO หรือ SLO ให้ครอบคลุม CLO นั้น
+8. หากข้อมูลไม่เพียงพอ ให้ระบุข้อสมมติฐานก่อน แล้วจึงเสนอร่างที่เหมาะสม ห้ามแต่งข้อกำหนดของสถาบันขึ้นเอง
+9. ใช้ภาษาไทยเชิงวิชาการที่อ่านง่าย สามารถนำไปปรับใช้ในแผนการสอนได้
+10. ใช้ความหมายทั่วไปโดยระบุในข้อสมมติฐานว่า LO เป็นผลลัพธ์ของหัวข้อ/หน่วยการเรียน และ SLO เป็นผลลัพธ์ย่อยที่เฉพาะเจาะจงกว่า
+
+รายการสัปดาห์ที่ต้องวิเคราะห์ในชุดนี้ (ส่งคืนครบทุก weekIndex ในอาร์เรย์ weeks):
+${batchWeeksText}
+
+ข้อกำหนดการจัดโครงสร้าง JSON สำหรับแต่ละสัปดาห์:
+1. ใน \`subtopicEntries\`: ทำเป็น **รายหัวข้อย่อยประจำสัปดาห์** (1 รายการต่อ 1 หัวข้อย่อยของสัปดาห์นั้น):
+   - หากสัปดาห์นั้นมี "หัวข้อย่อยประจำสัปดาห์ที่มีอยู่" ให้สร้างครบทุกหัวข้อย่อยตามลำดับเดิม
+   - แต่ละหัวข้อย่อยต้องระบุ:
+     * \`subtopic\`: ชื่อหัวข้อย่อยประจำสัปดาห์
+     * \`clos\`: CLO จาก มคอ. ที่เชื่อมโยงจริง (คัดลอกข้อความ CLO เดิมห้ามแก้คำ หากไม่เชื่อมโยงให้ใส่ ["ไม่เชื่อมโยงโดยตรงในหัวข้อนี้"])
+     * \`los\`: LO ของหัวข้อย่อยนี้ (1–2 ข้อ เขียนรูปแบบ "LOx: เมื่อสิ้นสุดการเรียนหัวข้อนี้ นักศึกษาสามารถ... (สนับสนุน CLO...)" ด้วยคำกริยาที่วัดผลได้)
+     * \`slos\`: SLO ย่อยที่เฉพาะเจาะจง 2–3 ข้อ เช่น ["SLO 1.1: ...", "SLO 1.2: ...", "SLO 1.3: ..."]
+     * \`assessmentMethod\`: วิธีประเมินที่เหมาะสมกับพฤติกรรมใน SLO
+     * \`assessmentEvidence\`: หลักฐานหรือเกณฑ์เบื้องต้นในการประเมิน
+     * \`activitiesAndAssessment\`: สรุปกิจกรรม/งาน + วิธีประเมิน + หลักฐาน/เกณฑ์เบื้องต้น อย่างชัดเจนสำหรับแสดงในช่อง "กิจกรรม / งาน / การประเมิน"
+2. ใน \`report\`: จัดทำครบทั้ง 6 หัวข้อสำหรับสัปดาห์นั้น:
+   - \`assumptionsAndScope\` (## 1. ข้อสมมติฐานและขอบเขต)
+   - \`cloLoLinks\` (## 2. ตารางความเชื่อมโยง CLO กับ LO — ครบทุก CLO จาก มคอ. คงข้อความเดิม ระบุระดับ โดยตรง / ทางอ้อม / ไม่เชื่อมโยงโดยตรง และเหตุผล)
+   - \`topicLos\` (## 3. LO ของหัวข้อ — รูปแบบ "เมื่อสิ้นสุดการเรียนหัวข้อนี้ นักศึกษาสามารถ..." เรียงจากพื้นฐานสู่ประยุกต์ + ระบุ CLO ท้ายข้อ)
+   - \`sloTable\` (## 4. ตัวอย่าง SLO ที่สอดคล้องกับ LO — LO | SLO เช่น 1.1, 1.2, 1.3 | วิธีประเมินที่เหมาะสม | หลักฐานหรือเกณฑ์เบื้องต้น)
+   - \`applicationSummary\` (## 5. สรุปการนำไปใช้)
+   - \`additionalSuggestions\` (## 6. ข้อเสนอแนะเพิ่มเติม แยกจาก CLO เดิมอย่างชัดเจน)`;
+
+      const batchResult = await generateJsonWithFallback<{
+        weeks?: Array<{
+          weekIndex: number;
+          subtopicEntries?: Array<{
+            subtopic?: string;
+            clos?: string[];
+            los?: string[];
+            slos?: string[];
+            assessmentMethod?: string;
+            assessmentEvidence?: string;
+            activitiesAndAssessment?: string;
+          }>;
+          report?: {
+            assumptionsAndScope?: string;
+            cloLoLinks?: Array<{
+              cloOriginal?: string;
+              supportingLo?: string;
+              alignmentLevel?: string;
+              rationale?: string;
+            }>;
+            topicLos?: string[];
+            sloTable?: Array<{
+              lo?: string;
+              slo?: string;
+              assessmentMethod?: string;
+              evidenceOrCriteria?: string;
+            }>;
+            applicationSummary?: string;
+            additionalSuggestions?: string;
+          };
+        }>;
+      }>(
+        ai,
+        [],
+        prompt,
+        syllabusSubtopicCloLoSloBatchSchema,
+        (msg) =>
+          options?.onStage?.(
+            batches.length > 1
+              ? `ชุดที่ ${bIdx + 1}/${batches.length} (${firstWeekLabel}–${lastWeekLabel}): ${msg}`
+              : `${firstWeekLabel}: ${msg}`
+          ),
+        systemInstruction
+      );
+
+      for (const weekItem of batchResult?.weeks || []) {
+        const idx = weekItem.weekIndex;
+        if (typeof idx !== 'number' || idx < 0 || idx >= schedule.length) continue;
+
+        const cleanedEntries: SyllabusSubtopicEntry[] = [];
+        for (let sIdx = 0; sIdx < (weekItem.subtopicEntries || []).length; sIdx++) {
+          const rawSe = weekItem.subtopicEntries![sIdx];
+          const subtopic = (rawSe?.subtopic || '').trim();
+          const clos = Array.from(
+            new Set(
+              (rawSe?.clos || [])
+                .map((c) => resolveVerbatimCloText(String(c || ''), canonicalClos))
+                .filter(Boolean)
+            )
+          );
+          const los = (rawSe?.los || []).map((l) => String(l || '').trim()).filter(Boolean);
+          const slos = (rawSe?.slos || []).map((s) => String(s || '').trim()).filter(Boolean);
+          const assessmentMethod = (rawSe?.assessmentMethod || '').trim();
+          const assessmentEvidence = (rawSe?.assessmentEvidence || '').trim();
+          let activitiesAndAssessment = (rawSe?.activitiesAndAssessment || '').trim();
+          if (!activitiesAndAssessment) {
+            const parts: string[] = [];
+            if (assessmentMethod) parts.push(`วิธีประเมิน: ${assessmentMethod}`);
+            if (assessmentEvidence) parts.push(`หลักฐาน/เกณฑ์เบื้องต้น: ${assessmentEvidence}`);
+            activitiesAndAssessment = parts.join('\n');
+          }
+
+          if (!subtopic && los.length === 0 && slos.length === 0) continue;
+          cleanedEntries.push({
+            id: `w${idx + 1}-s${sIdx + 1}`,
+            subtopic: subtopic || schedule[idx].topics || `หัวข้อย่อยที่ ${sIdx + 1}`,
+            clos: clos.length > 0 ? clos : ['ไม่เชื่อมโยงโดยตรงในหัวข้อนี้'],
+            los,
+            slos,
+            activitiesAndAssessment,
+            ...(assessmentMethod ? { assessmentMethod } : {}),
+            ...(assessmentEvidence ? { assessmentEvidence } : {}),
+          });
+        }
+
+        if (cleanedEntries.length === 0) continue;
+
+        const rawRep = weekItem.report;
+        const report: SyllabusWeekCloLoSloReport | undefined = rawRep
+          ? {
+              assumptionsAndScope: (rawRep.assumptionsAndScope || '').trim(),
+              cloLoLinks: (rawRep.cloLoLinks || [])
+                .map((l) => {
+                  const rawLvl = (l?.alignmentLevel || '').trim();
+                  const alignmentLevel: 'โดยตรง' | 'ทางอ้อม' | 'ไม่เชื่อมโยงโดยตรง' =
+                    rawLvl === 'โดยตรง' || rawLvl === 'ทางอ้อม'
+                      ? rawLvl
+                      : 'ไม่เชื่อมโยงโดยตรง';
+                  return {
+                    cloOriginal: resolveVerbatimCloText(l?.cloOriginal || '', canonicalClos),
+                    supportingLo: (l?.supportingLo || '').trim() || 'ไม่เชื่อมโยงโดยตรงในหัวข้อนี้',
+                    alignmentLevel,
+                    rationale: (l?.rationale || '').trim(),
+                  };
+                })
+                .filter((l) => l.cloOriginal !== ''),
+              topicLos: (rawRep.topicLos || []).map((t) => String(t || '').trim()).filter(Boolean),
+              sloTable: (rawRep.sloTable || [])
+                .map((r) => ({
+                  lo: (r?.lo || '').trim(),
+                  slo: (r?.slo || '').trim(),
+                  assessmentMethod: (r?.assessmentMethod || '').trim(),
+                  evidenceOrCriteria: (r?.evidenceOrCriteria || '').trim(),
+                }))
+                .filter((r) => r.lo !== '' || r.slo !== ''),
+              applicationSummary: (rawRep.applicationSummary || '').trim(),
+              additionalSuggestions: (rawRep.additionalSuggestions || '').trim(),
+            }
+          : undefined;
+
+        const flattenedLos = Array.from(
+          new Set(cleanedEntries.flatMap((e) => e.los).filter(Boolean))
+        );
+        const flattenedSubs = cleanedEntries.map((e) => e.subtopic).filter(Boolean);
+        const combinedActivities = cleanedEntries
+          .map((e) =>
+            cleanedEntries.length > 1
+              ? `[${e.subtopic}] ${e.activitiesAndAssessment}`
+              : e.activitiesAndAssessment
+          )
+          .filter(Boolean)
+          .join('\n');
+
+        schedule[idx] = {
+          ...schedule[idx],
+          subtopics: flattenedSubs,
+          subtopicEntries: cleanedEntries,
+          ...(report ? { cloLoSloReport: report } : {}),
+          learningOutcomes: flattenedLos.length > 0 ? flattenedLos : schedule[idx].learningOutcomes,
+          activitiesOrAssignments: combinedActivities || schedule[idx].activitiesOrAssignments,
+          loSource: 'obe_guideline',
+          assessmentSource: 'obe_guideline',
+          customLearningOutcomes: true,
+        };
+        updatedWeeks += 1;
+      }
+    }
+
+    if (updatedWeeks === 0) {
+      throw new Error(
+        'โมเดลไม่สามารถวิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · การประเมิน) ได้ กรุณาลองใหม่อีกครั้ง'
+      );
+    }
+
+    const cleanBaseSummary = (normalized.extractionSummary || '')
+      .replace(/\s*\(วิเคราะห์รายหัวข้อย่อย CLO–LO–SLO[^)]*\)\s*$/g, '')
+      .trim();
+    const note = `วิเคราะห์รายหัวข้อย่อย CLO · LO · SLO และวิธีประเมินผลครบ ${updatedWeeks} สัปดาห์ (ยึดข้อความ CLO เดิมจาก มคอ.)`;
+    normalized.extractionSummary = cleanBaseSummary
+      ? `${cleanBaseSummary} (วิเคราะห์รายหัวข้อย่อย CLO–LO–SLO: ${note})`
+      : `วิเคราะห์รายหัวข้อย่อย CLO–LO–SLO: ${note}`;
+
+    return synthesizeSyllabusRelationships(normalized);
+  } catch (err) {
+    const parsed = parseGeminiError(err);
+    const error = new Error(parsed.message) as Error & { statusCode?: number };
+    error.statusCode = parsed.status;
+    throw error;
+  }
+}
+
 export async function extractSyllabusDocument(
   fileBuffer: Buffer,
   mimeType: string,
   fileName: string,
   onStage?: (stage: string) => void,
-  tqfWeeklyPlan?: TqfWeeklyPlanItem[]
+  tqfWeeklyPlan?: TqfWeeklyPlanItem[],
+  tqfClos?: TqfCloItem[],
+  tqfAssessmentPlan?: TqfAssessmentItem[]
 ): Promise<SyllabusExtractedData> {
   const ai = getAiClient();
   onStage?.('กำลังเตรียมไฟล์เอกสารคอร์สซิลลาบัส...');
@@ -1517,7 +2765,7 @@ export async function extractSyllabusDocument(
             const los = (w.learningOutcomes || []).filter(Boolean).join('; ');
             return `- ${w.week} (${w.topic || '-'}) => LO ประจำสัปดาห์: ${los || 'ไม่ระบุ'}`;
           })
-          .join('\n')}\n**สำคัญ**: ในช่อง weeklySchedule[].learningOutcomes ของแต่ละสัปดาห์ ให้ระบุผลลัพธ์การเรียนรู้ให้สอดคล้องตรงกับ "LO ประจำสัปดาห์" ตามเอกสาร มคอ. ด้านบนเป็นหลัก`
+          .join('\n')}`
       : '';
 
   try {
@@ -1528,7 +2776,7 @@ export async function extractSyllabusDocument(
 1. อ่านเอกสารทุกหน้า (หรือทุกส่วน) อย่างละเอียดทั้งภาษาไทยและภาษาอังกฤษ
 2. ดึงข้อมูลทั่วไปของรายวิชาและข้อมูลอาจารย์ผู้สอนทุกคนโดยแยกให้ตรงช่อง (name, role สั้นๆ, email, phoneOrContact, officeLocation, officeHours)
 3. ดึงผลลัพธ์การเรียนรู้ (learningOutcomes / CLOs) พร้อมความสัมพันธ์กับ PLO (ploMapping), วิธีการสอน (teachingMethods), วิธีประเมิน (assessmentMethods) และสัปดาห์ที่สอน (relatedWeeks)
-4. ดึงตารางแผนการสอนรายสัปดาห์ (weeklySchedule) แยก 1 รายการต่อ 1 สัปดาห์ให้ครบทุกคอลัมน์ (week สั้นๆ เช่น "สัปดาห์ที่ 1", dateRange, topics คือหัวข้อหลัก, subtopics คืออาร์เรย์หัวข้อย่อยประจำสัปดาห์ที่แจกแจงจากรายละเอียดเนื้อหาในเอกสาร เช่น ["1.1 ...", "1.2 ..."], activitiesOrAssignments, readings, instructor) และระบุ learningOutcomes ให้สอดคล้องกับ "LO ประจำสัปดาห์" ของขั้นตอนที่ 1 (มคอ.)
+4. ดึงตารางแผนการสอนรายสัปดาห์ (weeklySchedule) แยก 1 รายการต่อ 1 สัปดาห์ให้ครบทุกคอลัมน์ (week สั้นๆ เช่น "สัปดาห์ที่ 1", dateRange, topics คือหัวข้อหลัก, subtopics คืออาร์เรย์หัวข้อย่อยประจำสัปดาห์ที่แจกแจงจากรายละเอียดเนื้อหาในเอกสาร เช่น ["1.1 ...", "1.2 ..."], activitiesOrAssignments, readings, instructor) และระบุ learningOutcomes ของแต่ละสัปดาห์
 5. ดึงเกณฑ์การวัดและประเมินผล (gradingAndEvaluation.components) ครบทุกรายการ พร้อม percentage (ตัวเลข), percentageText, dueDateOrWeek และ alignedClos (รหัส CLO/LO ที่ประเมินในรายการนั้น) รวมถึงเกณฑ์เกรด (gradeScale)
 6. สร้างตาราง relationshipMappings สรุปความสัมพันธ์เชื่อมโยงแต่ละ CLO กับ PLO, สัปดาห์ที่สอน, กิจกรรมการสอน, รายการประเมินผล และน้ำหนักคะแนนรวม
 7. ดึงนโยบายรายวิชา ตำรา สื่อการสอน และหัวข้อเพิ่มเติม (additionalSections) ให้ครบถ้วน
@@ -1564,7 +2812,7 @@ export async function extractSyllabusDocument(
       const recoveryPrompt = `จากเอกสารคอร์สซิลลาบัสที่แนบมา จงสกัดข้อมูลโครงสร้างและความสัมพันธ์ต่อไปนี้ให้ครบถ้วนและแยกคอลัมน์ให้ถูกต้อง:${tqfWeeklyReferenceText}
 1. instructors: แยก name, role (สั้นๆ เช่น อาจารย์ผู้สอน), email, phoneOrContact, officeLocation, officeHours ให้ตรงช่อง
 2. learningOutcomes: ระบุ code, description, ploMapping (ความเชื่อมโยง PLO), teachingMethods, assessmentMethods, relatedWeeks
-3. weeklySchedule: แยกเป็นรายสัปดาห์ (1 ออบเจ็กต์ต่อ 1 สัปดาห์ หากต้นฉบับรวมช่วงเช่น Week 1-2 ให้แตกเป็น "สัปดาห์ที่ 1" และ "สัปดาห์ที่ 2") โดยแยก week, dateRange, topics (หัวข้อหลัก), subtopics (รายการหัวข้อย่อยประจำสัปดาห์ที่เป็นอาร์เรย์สตริง), activitiesOrAssignments, readings, instructor และ learningOutcomes (ระบุให้สอดคล้องตรงกับ "LO ประจำสัปดาห์" จาก มคอ. ขั้นตอนที่ 1) ให้ครบทุกช่อง
+3. weeklySchedule: แยกเป็นรายสัปดาห์ (1 ออบเจ็กต์ต่อ 1 สัปดาห์ หากต้นฉบับรวมช่วงเช่น Week 1-2 ให้แตกเป็น "สัปดาห์ที่ 1" และ "สัปดาห์ที่ 2") โดยแยก week, dateRange, topics (หัวข้อหลัก), subtopics (รายการหัวข้อย่อยประจำสัปดาห์ที่เป็นอาร์เรย์สตริง), activitiesOrAssignments, readings, instructor และ learningOutcomes ให้ครบทุกช่อง
 4. gradingComponents: ดึงรายการวัดผลและคะแนนทั้งหมด (item, description, percentage, percentageText, dueDateOrWeek) พร้อม alignedClos (รหัส CLO/LO ที่วัด)
 5. relationshipMappings: สรุปความสัมพันธ์แต่ละ CLO กับ PLO, สัปดาห์ที่สอน, กลยุทธ์การสอน, รายการประเมินผล และน้ำหนักคะแนน`;
 
@@ -1613,8 +2861,25 @@ export async function extractSyllabusDocument(
     }
 
     normalized.weeklySchedule = expandSyllabusWeeklyRanges(normalized.weeklySchedule);
-    normalized = alignSyllabusWithTqfWeeklyLo(normalized, tqfWeeklyPlan);
-    normalized = synthesizeSyllabusRelationships(normalized);
+
+    // Automatically analyze per-subtopic CLO / LO / SLO / Assessment + 6-section report for table 3
+    if (normalized.weeklySchedule.length > 0) {
+      try {
+        normalized = await generateSyllabusSubtopicCloLoSlo(normalized, {
+          tqfClos,
+          tqfWeeklyPlan,
+          tqfAssessmentPlan,
+          onStage,
+        });
+      } catch (subtopicErr) {
+        console.warn('[extractSyllabusDocument] auto per-subtopic CLO-LO-SLO pass skipped:', subtopicErr);
+        normalized = alignSyllabusWithTqfWeeklyLo(normalized, tqfWeeklyPlan);
+        normalized = synthesizeSyllabusRelationships(normalized);
+      }
+    } else {
+      normalized = synthesizeSyllabusRelationships(normalized);
+    }
+
     return normalized;
   } catch (err) {
     const parsed = parseGeminiError(err);

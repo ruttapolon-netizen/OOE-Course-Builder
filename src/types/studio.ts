@@ -91,9 +91,24 @@ export interface Stage3MappingRow {
   alignmentNote: string;
 }
 
+export interface Stage3CloLoSloKsecRow {
+  id: string;
+  clo: string;
+  lo: string;
+  slo: string;
+  ksecK: boolean;
+  ksecS: boolean;
+  ksecE: boolean;
+  ksecC: boolean;
+  ksecNote?: string;
+  relatedWeek?: string;
+  assessmentMethod?: string;
+}
+
 export interface Stage3MappingData {
   courseSummary: string;
   ksecAnalysis?: Stage3KsecAnalysisRow[];
+  cloLoSloKsecMatrix?: Stage3CloLoSloKsecRow[];
   clos: Stage3CloEntry[];
   los: Stage3LoEntry[];
   slos: Stage3SloEntry[];
@@ -101,6 +116,143 @@ export interface Stage3MappingData {
   ksecGapAnalysis?: Stage3KsecGapAnalysis;
   summaryNote: string;
   generatedAt: string;
+}
+
+export function parseKsecFlagsFromText(rawText: string): {
+  ksecK: boolean;
+  ksecS: boolean;
+  ksecE: boolean;
+  ksecC: boolean;
+} {
+  const text = String(rawText || '');
+  const ksecK = /(?:^|[\s,;/|(\[-])K(?:$|[\s,;/|)\]-–—:])|Knowledge|ด้านความรู้|ความรู้/i.test(text);
+  const ksecS = /(?:^|[\s,;/|(\[-])S(?:$|[\s,;/|)\]-–—:])|Skills?|ด้านทักษะ|ทักษะ/i.test(text);
+  const ksecE = /(?:^|[\s,;/|(\[-])E(?:$|[\s,;/|)\]-–—:])|Ethics?|ด้านจริยธรรม|จริยธรรม|คุณธรรม/i.test(text);
+  const ksecC =
+    /(?:^|[\s,;/|(\[-])C(?:$|[\s,;/|)\]-–—:])|Character|ด้านลักษณะบุคคล|ลักษณะบุคคล|คุณลักษณะ/i.test(text);
+  if (!ksecK && !ksecS && !ksecE && !ksecC) {
+    return { ksecK: true, ksecS: false, ksecE: false, ksecC: false };
+  }
+  return { ksecK, ksecS, ksecE, ksecC };
+}
+
+export function formatKsecSummaryLabel(row: {
+  ksecK: boolean;
+  ksecS: boolean;
+  ksecE: boolean;
+  ksecC: boolean;
+  ksecNote?: string;
+}): string {
+  const parts: string[] = [];
+  if (row.ksecK) parts.push('K (ความรู้)');
+  if (row.ksecS) parts.push('S (ทักษะ)');
+  if (row.ksecE) parts.push('E (จริยธรรม)');
+  if (row.ksecC) parts.push('C (ลักษณะบุคคล)');
+  const base = parts.join(', ') || '-';
+  return row.ksecNote && row.ksecNote.trim() ? `${base} — ${row.ksecNote.trim()}` : base;
+}
+
+export function deriveCloLoSloKsecMatrix(data: Stage3MappingData): Stage3CloLoSloKsecRow[] {
+  const clos = data.clos || [];
+  const los = data.los || [];
+  const slos = data.slos || [];
+  const mappings = data.mappings || [];
+
+  const formatCloText = (c: Stage3CloEntry) =>
+    c.description ? `${c.code}: ${c.description}` : c.code;
+  const formatLoText = (l: Stage3LoEntry) =>
+    l.description ? `${l.code}: ${l.description}` : l.code;
+  const formatSloText = (s: Stage3SloEntry) => {
+    const draftPrefix = s.isAiDraft && !s.description.includes('[ร่างโดย AI]') ? '[ร่างโดย AI] ' : '';
+    return s.description ? `${s.code}: ${draftPrefix}${s.description}` : s.code;
+  };
+
+  const rows: Stage3CloLoSloKsecRow[] = [];
+
+  if (slos.length > 0) {
+    slos.forEach((slo, idx) => {
+      const relatedLoTokens = (slo.relatedLoCodes || '')
+        .split(/[,;/\s]+/)
+        .map((t) => t.trim().toUpperCase())
+        .filter(Boolean);
+
+      const matchedLo =
+        los.find((l) => relatedLoTokens.includes(l.code.trim().toUpperCase())) ||
+        los.find((l) => (slo.relatedLoCodes || '').toUpperCase().includes(l.code.trim().toUpperCase())) ||
+        los[idx % Math.max(los.length, 1)];
+
+      const relatedCloTokens = (matchedLo?.relatedCloCodes || '')
+        .split(/[,;/\s]+/)
+        .map((t) => t.trim().toUpperCase())
+        .filter(Boolean);
+
+      const matchedClo =
+        clos.find((c) => relatedCloTokens.includes(c.code.trim().toUpperCase())) ||
+        clos.find((c) =>
+          (matchedLo?.relatedCloCodes || '').toUpperCase().includes(c.code.trim().toUpperCase())
+        ) ||
+        clos[idx % Math.max(clos.length, 1)];
+
+      const weekMap = mappings.find((m) => m.weekNumber === slo.weekNumber);
+
+      const combinedKsecText = [
+        slo.ksecCategory,
+        matchedLo?.ksecCategory,
+        matchedLo?.domain,
+        matchedClo?.ksecDomain,
+        ...(weekMap?.ksecDomains || []),
+      ]
+        .filter(Boolean)
+        .join(' | ');
+
+      const flags = parseKsecFlagsFromText(combinedKsecText);
+
+      rows.push({
+        id: `rel-derived-${idx + 1}`,
+        clo: matchedClo ? formatCloText(matchedClo) : slo.relatedLoCodes || 'CLO1',
+        lo: matchedLo ? formatLoText(matchedLo) : slo.relatedLoCodes || 'LO1',
+        slo: formatSloText(slo),
+        ksecK: flags.ksecK,
+        ksecS: flags.ksecS,
+        ksecE: flags.ksecE,
+        ksecC: flags.ksecC,
+        ksecNote: slo.bloomLevel ? `Bloom: ${slo.bloomLevel}` : '',
+        relatedWeek: weekMap
+          ? `${weekMap.weekLabel}${weekMap.topic ? ` (${weekMap.topic})` : ''}`
+          : `สัปดาห์ที่ ${slo.weekNumber || idx + 1}`,
+        assessmentMethod:
+          weekMap && weekMap.assessmentMethods.length > 0
+            ? weekMap.assessmentMethods.join(', ')
+            : matchedClo?.assessmentWeeks || '',
+      });
+    });
+  } else if (mappings.length > 0) {
+    mappings.forEach((m, idx) => {
+      const flags = parseKsecFlagsFromText((m.ksecDomains || []).join(' | '));
+      rows.push({
+        id: `rel-map-${idx + 1}`,
+        clo: m.cloItems.join('\n') || '-',
+        lo: m.loItems.join('\n') || '-',
+        slo: m.sloItems.join('\n') || '-',
+        ksecK: flags.ksecK,
+        ksecS: flags.ksecS,
+        ksecE: flags.ksecE,
+        ksecC: flags.ksecC,
+        ksecNote: '',
+        relatedWeek: `${m.weekLabel}${m.topic ? ` (${m.topic})` : ''}`,
+        assessmentMethod: m.assessmentMethods.join(', ') || '-',
+      });
+    });
+  }
+
+  return rows;
+}
+
+export function getEffectiveCloLoSloKsecMatrix(data: Stage3MappingData): Stage3CloLoSloKsecRow[] {
+  if (Array.isArray(data.cloLoSloKsecMatrix) && data.cloLoSloKsecMatrix.length > 0) {
+    return data.cloLoSloKsecMatrix;
+  }
+  return deriveCloLoSloKsecMatrix(data);
 }
 
 /* ============================================================

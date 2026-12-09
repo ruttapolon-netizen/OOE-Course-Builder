@@ -16,13 +16,17 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import type {
-  Stage3CloEntry,
-  Stage3KsecAnalysisRow,
-  Stage3LoEntry,
-  Stage3MappingData,
-  Stage3MappingRow,
-  Stage3SloEntry,
+import {
+  deriveCloLoSloKsecMatrix,
+  formatKsecSummaryLabel,
+  getEffectiveCloLoSloKsecMatrix,
+  type Stage3CloEntry,
+  type Stage3CloLoSloKsecRow,
+  type Stage3KsecAnalysisRow,
+  type Stage3LoEntry,
+  type Stage3MappingData,
+  type Stage3MappingRow,
+  type Stage3SloEntry,
 } from '../types/studio';
 
 interface Stage3MappingViewProps {
@@ -35,9 +39,10 @@ interface Stage3MappingViewProps {
   onChange: (updated: Stage3MappingData) => void;
 }
 
-type Stage3SubTab = 'ksec' | 'mapping' | 'clo' | 'lo' | 'slo';
+type Stage3SubTab = 'relation' | 'ksec' | 'mapping' | 'clo' | 'lo' | 'slo';
 
 type DeletedUndoState =
+  | { kind: 'relation'; index: number; item: Stage3CloLoSloKsecRow; label: string }
   | { kind: 'ksec'; index: number; item: Stage3KsecAnalysisRow; label: string }
   | { kind: 'mapping'; index: number; item: Stage3MappingRow; label: string }
   | { kind: 'clo'; index: number; item: Stage3CloEntry; label: string }
@@ -67,13 +72,19 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
   onGenerate,
   onChange,
 }) => {
-  const [activeTab, setActiveTab] = useState<Stage3SubTab>('ksec');
+  const [activeTab, setActiveTab] = useState<Stage3SubTab>('relation');
   const [lastDeleted, setLastDeleted] = useState<DeletedUndoState | null>(null);
 
   // Course summary inline editor
   const [editingSummary, setEditingSummary] = useState(false);
   const [draftSummary, setDraftSummary] = useState('');
   const [draftMissingNotice, setDraftMissingNotice] = useState('');
+
+  // CLO-LO-SLO-KSEC Relationship Matrix inline add/edit
+  const [editingRelIdx, setEditingRelIdx] = useState<number | null>(null);
+  const [draftRel, setDraftRel] = useState<Stage3CloLoSloKsecRow | null>(null);
+  const [isAddingRel, setIsAddingRel] = useState(false);
+  const [newRelDraft, setNewRelDraft] = useState<Stage3CloLoSloKsecRow | null>(null);
 
   // KSEC Analysis inline add/edit
   const [editingKsecIdx, setEditingKsecIdx] = useState<number | null>(null);
@@ -148,6 +159,7 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
   } | null>(null);
 
   const ksecRows = data?.ksecAnalysis || [];
+  const relationRows = data ? getEffectiveCloLoSloKsecMatrix(data) : [];
 
   const handleCreateManualStage3 = () => {
     const ts = Date.now();
@@ -161,6 +173,21 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
         sloItems: [],
         relatedWeeks: '',
       })),
+      cloLoSloKsecMatrix: [
+        {
+          id: `rel-${ts}-1`,
+          clo: 'CLO1: ผลลัพธ์การเรียนรู้ระดับรายวิชาข้อที่ 1',
+          lo: 'LO1.1: ผลลัพธ์การเรียนรู้ระดับหน่วยการเรียน',
+          slo: 'SLO1.1: ผลลัพธ์การเรียนรู้เฉพาะรายสัปดาห์',
+          ksecK: true,
+          ksecS: true,
+          ksecE: false,
+          ksecC: false,
+          ksecNote: 'K, S',
+          relatedWeek: 'สัปดาห์ที่ 1',
+          assessmentMethod: 'การอภิปรายและแบบฝึกหัดในชั้นเรียน',
+        },
+      ],
       clos: [
         {
           id: `clo-${ts}-1`,
@@ -223,7 +250,11 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
   // --- Undo Delete ---
   const handleUndoDelete = () => {
     if (!data || !lastDeleted) return;
-    if (lastDeleted.kind === 'ksec') {
+    if (lastDeleted.kind === 'relation') {
+      const next = [...relationRows];
+      next.splice(Math.min(lastDeleted.index, next.length), 0, lastDeleted.item);
+      onChange({ ...data, cloLoSloKsecMatrix: next });
+    } else if (lastDeleted.kind === 'ksec') {
       const next = [...(data.ksecAnalysis || [])];
       next.splice(Math.min(lastDeleted.index, next.length), 0, lastDeleted.item);
       onChange({ ...data, ksecAnalysis: next });
@@ -248,6 +279,114 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
   };
 
   // --- Bulk Update Helpers (used when isManualEditing is active) ---
+  const updateRelationRowDirect = (index: number, patch: Partial<Stage3CloLoSloKsecRow>) => {
+    if (!data) return;
+    const next = [...relationRows];
+    next[index] = { ...next[index], ...patch };
+    onChange({ ...data, cloLoSloKsecMatrix: next });
+  };
+
+  const handleSyncRelationFromTables = () => {
+    if (!data) return;
+    setEditingRelIdx(null);
+    setDraftRel(null);
+    onChange({
+      ...data,
+      cloLoSloKsecMatrix: deriveCloLoSloKsecMatrix(data),
+    });
+  };
+
+  const openAddRelationRow = () => {
+    if (!data) return;
+    setEditingRelIdx(null);
+    setDraftRel(null);
+    const defaultClo = data.clos[0]
+      ? `${data.clos[0].code}${data.clos[0].description ? `: ${data.clos[0].description}` : ''}`
+      : 'CLO1';
+    const defaultLo = data.los[0]
+      ? `${data.los[0].code}${data.los[0].description ? `: ${data.los[0].description}` : ''}`
+      : 'LO1.1';
+    setNewRelDraft({
+      id: `rel-${Date.now()}`,
+      clo: defaultClo,
+      lo: defaultLo,
+      slo: `SLO${relationRows.length + 1}: `,
+      ksecK: true,
+      ksecS: true,
+      ksecE: false,
+      ksecC: false,
+      ksecNote: '',
+      relatedWeek: `สัปดาห์ที่ ${Math.min(relationRows.length + 1, 15)}`,
+      assessmentMethod: '',
+    });
+    setIsAddingRel(true);
+  };
+
+  const saveNewRelationRow = () => {
+    if (!data || !newRelDraft) return;
+    const row: Stage3CloLoSloKsecRow = {
+      ...newRelDraft,
+      id: `rel-${Date.now()}`,
+      clo: newRelDraft.clo.trim() || 'CLO1',
+      lo: newRelDraft.lo.trim() || 'LO1.1',
+      slo: newRelDraft.slo.trim() || 'SLO1.1',
+      ksecNote: (newRelDraft.ksecNote || '').trim(),
+      relatedWeek: (newRelDraft.relatedWeek || '').trim(),
+      assessmentMethod: (newRelDraft.assessmentMethod || '').trim(),
+    };
+    onChange({ ...data, cloLoSloKsecMatrix: [...relationRows, row] });
+    setIsAddingRel(false);
+    setNewRelDraft(null);
+  };
+
+  const startEditRelationRow = (idx: number) => {
+    const row = relationRows[idx];
+    if (!row) return;
+    setIsAddingRel(false);
+    setNewRelDraft(null);
+    setEditingRelIdx(idx);
+    setDraftRel({ ...row });
+  };
+
+  const saveEditRelationRow = () => {
+    if (!data || editingRelIdx === null || !draftRel) return;
+    const next = [...relationRows];
+    next[editingRelIdx] = {
+      ...draftRel,
+      clo: draftRel.clo.trim() || next[editingRelIdx].clo,
+      lo: draftRel.lo.trim() || next[editingRelIdx].lo,
+      slo: draftRel.slo.trim() || next[editingRelIdx].slo,
+      ksecNote: (draftRel.ksecNote || '').trim(),
+      relatedWeek: (draftRel.relatedWeek || '').trim(),
+      assessmentMethod: (draftRel.assessmentMethod || '').trim(),
+    };
+    onChange({ ...data, cloLoSloKsecMatrix: next });
+    setEditingRelIdx(null);
+    setDraftRel(null);
+  };
+
+  const removeRelationRow = (idx: number) => {
+    if (!data) return;
+    const target = relationRows[idx];
+    if (!target) return;
+    if (editingRelIdx === idx) {
+      setEditingRelIdx(null);
+      setDraftRel(null);
+    } else if (editingRelIdx !== null && editingRelIdx > idx) {
+      setEditingRelIdx(editingRelIdx - 1);
+    }
+    setLastDeleted({
+      kind: 'relation',
+      index: idx,
+      item: target,
+      label: target.slo.slice(0, 40) || target.clo.slice(0, 40) || 'แถวตารางความสัมพันธ์ CLO–LO–SLO–KSEC',
+    });
+    onChange({
+      ...data,
+      cloLoSloKsecMatrix: relationRows.filter((_, i) => i !== idx),
+    });
+  };
+
   const updateKsecRowDirect = (index: number, patch: Partial<Stage3KsecAnalysisRow>) => {
     if (!data) return;
     const next = [...(data.ksecAnalysis || [])];
@@ -1001,10 +1140,14 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
           {/* Sub-Tabs aligned with Output Format */}
           <div className="px-6 pt-3 border-b border-slate-200 flex flex-wrap gap-1 bg-white">
             {[
-              { id: 'ksec' as const, label: `2. ตารางวิเคราะห์ KSEC (${ksecRows.length})` },
+              {
+                id: 'relation' as const,
+                label: `2. ตารางความสัมพันธ์ CLO – LO – SLO – KSEC (${relationRows.length})`,
+              },
+              { id: 'ksec' as const, label: `3. ตารางวิเคราะห์ KSEC (${ksecRows.length})` },
               {
                 id: 'mapping' as const,
-                label: `3. ตาราง Mapping รายสัปดาห์ (${data.mappings.length} สัปดาห์)`,
+                label: `4. ตาราง Mapping รายสัปดาห์ (${data.mappings.length} สัปดาห์)`,
               },
               { id: 'clo' as const, label: `ตาราง CLO (${data.clos.length})` },
               { id: 'lo' as const, label: `ตาราง LO (${data.los.length})` },
@@ -1024,6 +1167,517 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
               </button>
             ))}
           </div>
+
+          {/* ================= TAB 0: CLO - LO - SLO - KSEC RELATIONSHIP MATRIX ================= */}
+          {activeTab === 'relation' && (
+            <div className="p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    ตารางความสัมพันธ์ CLO – LO – SLO – KSEC
+                  </h3>
+                  <p className="text-xs text-slate-600">
+                    แสดงความเชื่อมโยงเชิงโครงสร้างจากผลลัพธ์การเรียนรู้รายวิชา (CLO) สู่ผลลัพธ์ระดับหน่วย (LO) สู่ผลลัพธ์เฉพาะ (SLO) และมิติ KSEC ทั้ง 4 ด้าน (K ความรู้ · S ทักษะ · E จริยธรรม · C ลักษณะบุคคล)
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleSyncRelationFromTables}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg cursor-pointer"
+                    title="สร้างหรืออัปเดตตารางความสัมพันธ์จากข้อมูลตาราง CLO, LO, SLO และ Mapping ปัจจุบัน"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-blue-700" />
+                    <span>ซิงค์จากตาราง CLO / LO / SLO</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openAddRelationRow}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-800 hover:bg-blue-900 rounded-lg cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>เพิ่มแถวความสัมพันธ์</span>
+                  </button>
+                </div>
+              </div>
+
+              {isAddingRel && newRelDraft && (
+                <div className="border border-blue-300 bg-blue-50/35 rounded-xl p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-semibold text-slate-900">
+                      เพิ่มแถวใหม่ในตารางความสัมพันธ์ CLO – LO – SLO – KSEC
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAddingRel(false);
+                        setNewRelDraft(null);
+                      }}
+                      className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                    <div className="md:col-span-4 space-y-1">
+                      <label className="block text-[11px] font-medium text-slate-600">
+                        CLO (ผลลัพธ์การเรียนรู้รายวิชา)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={newRelDraft.clo}
+                        onChange={(e) => setNewRelDraft({ ...newRelDraft, clo: e.target.value })}
+                        placeholder="เช่น CLO1: อธิบายหลักการและแนวคิด..."
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                      />
+                    </div>
+                    <div className="md:col-span-4 space-y-1">
+                      <label className="block text-[11px] font-medium text-slate-600">
+                        LO (ผลลัพธ์การเรียนรู้ระดับหน่วย)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={newRelDraft.lo}
+                        onChange={(e) => setNewRelDraft({ ...newRelDraft, lo: e.target.value })}
+                        placeholder="เช่น LO1.1: อธิบายองค์ประกอบและทฤษฎี..."
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                      />
+                    </div>
+                    <div className="md:col-span-4 space-y-1">
+                      <label className="block text-[11px] font-medium text-slate-600">
+                        SLO (ผลลัพธ์การเรียนรู้เฉพาะ)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={newRelDraft.slo}
+                        onChange={(e) => setNewRelDraft({ ...newRelDraft, slo: e.target.value })}
+                        placeholder="เช่น SLO1.1: อธิบายแนวคิดพื้นฐาน..."
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                      />
+                    </div>
+                    <div className="md:col-span-5 space-y-1">
+                      <label className="block text-[11px] font-medium text-slate-600">
+                        ความสอดคล้องกรอบ KSEC (เลือกได้หลายด้าน)
+                      </label>
+                      <div className="flex flex-wrap items-center gap-3 pt-1">
+                        {(
+                          [
+                            { key: 'ksecK', label: 'K (ความรู้)' },
+                            { key: 'ksecS', label: 'S (ทักษะ)' },
+                            { key: 'ksecE', label: 'E (จริยธรรม)' },
+                            { key: 'ksecC', label: 'C (ลักษณะบุคคล)' },
+                          ] as const
+                        ).map((dim) => (
+                          <label
+                            key={dim.key}
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md px-2.5 py-1 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={newRelDraft[dim.key]}
+                              onChange={(e) =>
+                                setNewRelDraft({ ...newRelDraft, [dim.key]: e.target.checked })
+                              }
+                            />
+                            <span>{dim.label}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="md:col-span-2 space-y-1">
+                      <label className="block text-[11px] font-medium text-slate-600">
+                        หมายเหตุ KSEC / Bloom
+                      </label>
+                      <input
+                        value={newRelDraft.ksecNote || ''}
+                        onChange={(e) => setNewRelDraft({ ...newRelDraft, ksecNote: e.target.value })}
+                        placeholder="เช่น Apply"
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                      />
+                    </div>
+                    <div className="md:col-span-2 space-y-1">
+                      <label className="block text-[11px] font-medium text-slate-600">สัปดาห์ที่สอน</label>
+                      <input
+                        value={newRelDraft.relatedWeek || ''}
+                        onChange={(e) => setNewRelDraft({ ...newRelDraft, relatedWeek: e.target.value })}
+                        placeholder="สัปดาห์ที่ 1"
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                      />
+                    </div>
+                    <div className="md:col-span-3 space-y-1">
+                      <label className="block text-[11px] font-medium text-slate-600">การวัดและประเมินผล</label>
+                      <input
+                        value={newRelDraft.assessmentMethod || ''}
+                        onChange={(e) =>
+                          setNewRelDraft({ ...newRelDraft, assessmentMethod: e.target.value })
+                        }
+                        placeholder="เช่น กรณีศึกษา / แบบทดสอบ"
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAddingRel(false);
+                        setNewRelDraft(null);
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                    >
+                      ยกเลิก
+                    </button>
+                    <button
+                      type="button"
+                      onClick={saveNewRelationRow}
+                      className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-800 rounded-md hover:bg-blue-900 cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>บันทึก</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {relationRows.length === 0 ? (
+                <div className="border border-dashed border-slate-300 rounded-lg p-8 text-center space-y-2">
+                  <p className="text-sm font-medium text-slate-800">
+                    ยังไม่มีรายการในตารางความสัมพันธ์ CLO – LO – SLO – KSEC
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    กดปุ่ม &ldquo;ซิงค์จากตาราง CLO / LO / SLO&rdquo; หรือ &ldquo;เพิ่มแถวความสัมพันธ์&rdquo; ด้านบน
+                  </p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 font-semibold text-slate-700">
+                        <th className="py-3 px-3.5 w-52">CLO (ผลลัพธ์รายวิชา)</th>
+                        <th className="py-3 px-3.5 w-52">LO (ผลลัพธ์ระดับหน่วย)</th>
+                        <th className="py-3 px-3.5 min-w-56">SLO (ผลลัพธ์การเรียนรู้เฉพาะ)</th>
+                        <th className="py-3 px-2 w-12 text-center" title="K – Knowledge (ด้านความรู้)">
+                          K
+                        </th>
+                        <th className="py-3 px-2 w-12 text-center" title="S – Skills (ด้านทักษะ)">
+                          S
+                        </th>
+                        <th className="py-3 px-2 w-12 text-center" title="E – Ethics (ด้านจริยธรรม)">
+                          E
+                        </th>
+                        <th className="py-3 px-2 w-12 text-center" title="C – Character (ด้านลักษณะบุคคล)">
+                          C
+                        </th>
+                        <th className="py-3 px-3.5 w-44">สรุปมิติ KSEC</th>
+                        <th className="py-3 px-3.5 w-44">สัปดาห์ / การประเมินผล</th>
+                        <th className="py-3 px-3 w-28 text-right whitespace-nowrap">จัดการ</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {relationRows.map((row, idx) => {
+                        if (!isManualEditing && editingRelIdx === idx && draftRel) {
+                          return (
+                            <tr key={row.id || idx} className="bg-blue-50/35 align-top">
+                              <td className="p-2.5">
+                                <textarea
+                                  rows={3}
+                                  value={draftRel.clo}
+                                  onChange={(e) => setDraftRel({ ...draftRel, clo: e.target.value })}
+                                  className="w-full border border-slate-300 bg-white rounded px-2 py-1 text-xs"
+                                />
+                              </td>
+                              <td className="p-2.5">
+                                <textarea
+                                  rows={3}
+                                  value={draftRel.lo}
+                                  onChange={(e) => setDraftRel({ ...draftRel, lo: e.target.value })}
+                                  className="w-full border border-slate-300 bg-white rounded px-2 py-1 text-xs"
+                                />
+                              </td>
+                              <td className="p-2.5">
+                                <textarea
+                                  rows={3}
+                                  value={draftRel.slo}
+                                  onChange={(e) => setDraftRel({ ...draftRel, slo: e.target.value })}
+                                  className="w-full border border-slate-300 bg-white rounded px-2 py-1 text-xs"
+                                />
+                              </td>
+                              <td className="p-2.5 text-center align-middle">
+                                <input
+                                  type="checkbox"
+                                  checked={draftRel.ksecK}
+                                  onChange={(e) => setDraftRel({ ...draftRel, ksecK: e.target.checked })}
+                                  className="cursor-pointer"
+                                />
+                              </td>
+                              <td className="p-2.5 text-center align-middle">
+                                <input
+                                  type="checkbox"
+                                  checked={draftRel.ksecS}
+                                  onChange={(e) => setDraftRel({ ...draftRel, ksecS: e.target.checked })}
+                                  className="cursor-pointer"
+                                />
+                              </td>
+                              <td className="p-2.5 text-center align-middle">
+                                <input
+                                  type="checkbox"
+                                  checked={draftRel.ksecE}
+                                  onChange={(e) => setDraftRel({ ...draftRel, ksecE: e.target.checked })}
+                                  className="cursor-pointer"
+                                />
+                              </td>
+                              <td className="p-2.5 text-center align-middle">
+                                <input
+                                  type="checkbox"
+                                  checked={draftRel.ksecC}
+                                  onChange={(e) => setDraftRel({ ...draftRel, ksecC: e.target.checked })}
+                                  className="cursor-pointer"
+                                />
+                              </td>
+                              <td className="p-2.5">
+                                <input
+                                  value={draftRel.ksecNote || ''}
+                                  onChange={(e) => setDraftRel({ ...draftRel, ksecNote: e.target.value })}
+                                  placeholder="หมายเหตุ KSEC / Bloom"
+                                  className="w-full border border-slate-300 bg-white rounded px-2 py-1 text-xs"
+                                />
+                              </td>
+                              <td className="p-2.5 space-y-1.5">
+                                <input
+                                  value={draftRel.relatedWeek || ''}
+                                  onChange={(e) =>
+                                    setDraftRel({ ...draftRel, relatedWeek: e.target.value })
+                                  }
+                                  placeholder="สัปดาห์ที่สอน"
+                                  className="w-full border border-slate-300 bg-white rounded px-2 py-1 text-xs"
+                                />
+                                <input
+                                  value={draftRel.assessmentMethod || ''}
+                                  onChange={(e) =>
+                                    setDraftRel({ ...draftRel, assessmentMethod: e.target.value })
+                                  }
+                                  placeholder="การประเมินผล"
+                                  className="w-full border border-slate-300 bg-white rounded px-2 py-1 text-xs"
+                                />
+                              </td>
+                              <td className="p-2.5 text-right">
+                                <div className="flex flex-col gap-1 items-end">
+                                  <button
+                                    type="button"
+                                    onClick={saveEditRelationRow}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-blue-800 rounded-md hover:bg-blue-900 whitespace-nowrap cursor-pointer"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    <span>บันทึก</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingRelIdx(null);
+                                      setDraftRel(null);
+                                    }}
+                                    className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                                  >
+                                    ยกเลิก
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        }
+
+                        return (
+                          <tr key={row.id || idx} className="align-top hover:bg-slate-50/50">
+                            <td className="py-3 px-3.5 font-semibold text-blue-900 leading-relaxed whitespace-pre-line">
+                              {isManualEditing ? (
+                                <textarea
+                                  rows={2}
+                                  value={row.clo}
+                                  onChange={(e) => updateRelationRowDirect(idx, { clo: e.target.value })}
+                                  className="w-full border border-slate-300 rounded px-2 py-1 text-xs font-normal"
+                                />
+                              ) : (
+                                row.clo || '-'
+                              )}
+                            </td>
+                            <td className="py-3 px-3.5 text-slate-800 leading-relaxed whitespace-pre-line">
+                              {isManualEditing ? (
+                                <textarea
+                                  rows={2}
+                                  value={row.lo}
+                                  onChange={(e) => updateRelationRowDirect(idx, { lo: e.target.value })}
+                                  className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                                />
+                              ) : (
+                                row.lo || '-'
+                              )}
+                            </td>
+                            <td className="py-3 px-3.5 text-slate-800 leading-relaxed whitespace-pre-line">
+                              {isManualEditing ? (
+                                <textarea
+                                  rows={2}
+                                  value={row.slo}
+                                  onChange={(e) => updateRelationRowDirect(idx, { slo: e.target.value })}
+                                  className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                                />
+                              ) : (
+                                row.slo || '-'
+                              )}
+                            </td>
+                            <td className="py-3 px-2 text-center">
+                              {isManualEditing ? (
+                                <input
+                                  type="checkbox"
+                                  checked={row.ksecK}
+                                  onChange={(e) =>
+                                    updateRelationRowDirect(idx, { ksecK: e.target.checked })
+                                  }
+                                  className="cursor-pointer"
+                                />
+                              ) : row.ksecK ? (
+                                <span className="inline-flex items-center justify-center w-5 h-5 rounded bg-blue-100 text-blue-800 font-bold">
+                                  ✓
+                                </span>
+                              ) : (
+                                <span className="text-slate-300">-</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-2 text-center">
+                              {isManualEditing ? (
+                                <input
+                                  type="checkbox"
+                                  checked={row.ksecS}
+                                  onChange={(e) =>
+                                    updateRelationRowDirect(idx, { ksecS: e.target.checked })
+                                  }
+                                  className="cursor-pointer"
+                                />
+                              ) : row.ksecS ? (
+                                <span className="inline-flex items-center justify-center w-5 h-5 rounded bg-teal-100 text-teal-800 font-bold">
+                                  ✓
+                                </span>
+                              ) : (
+                                <span className="text-slate-300">-</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-2 text-center">
+                              {isManualEditing ? (
+                                <input
+                                  type="checkbox"
+                                  checked={row.ksecE}
+                                  onChange={(e) =>
+                                    updateRelationRowDirect(idx, { ksecE: e.target.checked })
+                                  }
+                                  className="cursor-pointer"
+                                />
+                              ) : row.ksecE ? (
+                                <span className="inline-flex items-center justify-center w-5 h-5 rounded bg-amber-100 text-amber-800 font-bold">
+                                  ✓
+                                </span>
+                              ) : (
+                                <span className="text-slate-300">-</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-2 text-center">
+                              {isManualEditing ? (
+                                <input
+                                  type="checkbox"
+                                  checked={row.ksecC}
+                                  onChange={(e) =>
+                                    updateRelationRowDirect(idx, { ksecC: e.target.checked })
+                                  }
+                                  className="cursor-pointer"
+                                />
+                              ) : row.ksecC ? (
+                                <span className="inline-flex items-center justify-center w-5 h-5 rounded bg-purple-100 text-purple-800 font-bold">
+                                  ✓
+                                </span>
+                              ) : (
+                                <span className="text-slate-300">-</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-3.5 text-teal-900 font-medium leading-relaxed">
+                              {isManualEditing ? (
+                                <input
+                                  value={row.ksecNote || ''}
+                                  onChange={(e) =>
+                                    updateRelationRowDirect(idx, { ksecNote: e.target.value })
+                                  }
+                                  placeholder="หมายเหตุ KSEC"
+                                  className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                                />
+                              ) : (
+                                formatKsecSummaryLabel(row)
+                              )}
+                            </td>
+                            <td className="py-3 px-3.5 text-slate-700 leading-relaxed">
+                              {isManualEditing ? (
+                                <div className="space-y-1">
+                                  <input
+                                    value={row.relatedWeek || ''}
+                                    onChange={(e) =>
+                                      updateRelationRowDirect(idx, { relatedWeek: e.target.value })
+                                    }
+                                    placeholder="สัปดาห์"
+                                    className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                                  />
+                                  <input
+                                    value={row.assessmentMethod || ''}
+                                    onChange={(e) =>
+                                      updateRelationRowDirect(idx, { assessmentMethod: e.target.value })
+                                    }
+                                    placeholder="การประเมิน"
+                                    className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                                  />
+                                </div>
+                              ) : (
+                                <div className="space-y-0.5">
+                                  {row.relatedWeek && (
+                                    <div className="font-medium text-slate-800">{row.relatedWeek}</div>
+                                  )}
+                                  {row.assessmentMethod && (
+                                    <div className="text-[11px] text-slate-600">
+                                      การประเมิน: {row.assessmentMethod}
+                                    </div>
+                                  )}
+                                  {!row.relatedWeek && !row.assessmentMethod && (
+                                    <span className="text-slate-400">-</span>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                {!isManualEditing && (
+                                  <button
+                                    type="button"
+                                    onClick={() => startEditRelationRow(idx)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                    <span>แก้ไข</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => removeRelationRow(idx)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-red-700 bg-white border border-slate-200 rounded-md hover:bg-red-50 hover:border-red-200 cursor-pointer"
+                                  aria-label="ลบแถวความสัมพันธ์ CLO-LO-SLO-KSEC"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>ลบ</span>
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* ================= TAB 1: KSEC ANALYSIS ================= */}
           {activeTab === 'ksec' && (

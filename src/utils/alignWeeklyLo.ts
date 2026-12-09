@@ -44,7 +44,10 @@ export function findMatchingTqfWeeklyLos(
   rowIndex: number,
   tqfWeeklyPlan?: TqfWeeklyPlanItem[]
 ): { los: string[]; matchedFromTqf: boolean; matchedWeeks: string[] } {
-  if (row.customLearningOutcomes) {
+  if (
+    row.customLearningOutcomes ||
+    (row.loSource === 'obe_guideline' && Array.isArray(row.learningOutcomes) && row.learningOutcomes.length > 0)
+  ) {
     return { los: row.learningOutcomes || [], matchedFromTqf: false, matchedWeeks: [] };
   }
   if (!tqfWeeklyPlan || tqfWeeklyPlan.length === 0) {

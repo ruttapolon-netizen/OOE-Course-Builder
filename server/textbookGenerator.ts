@@ -12,10 +12,7 @@ import type {
   WeeklyObeAnalysisRow,
 } from '../src/types/document.ts';
 import { normalizeThaiAcademicMarkdown } from '../src/utils/thaiTypography.ts';
-import { getGeminiClient } from './geminiClient.ts';
-
-const PRIMARY_MODEL = 'gemini-4-hydrogen';
-const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+import { generateWithResilientFallback, getGeminiClient } from './geminiClient.ts';
 
 function getAiClient(): GoogleGenAI {
   return getGeminiClient();
@@ -226,38 +223,23 @@ async function runGeminiCall(
     onStage?: (msg: string) => void;
   }
 ): Promise<GeminiRunResult> {
-  const attempts: Array<{ model: string; level: ThinkingLevel; enableSearch: boolean }> = [
-    { model: PRIMARY_MODEL, level: ThinkingLevel.LOW, enableSearch: Boolean(options.useGoogleSearch && !options.asJson) },
-    { model: PRIMARY_MODEL, level: ThinkingLevel.LOW, enableSearch: false },
-    { model: FALLBACK_MODEL, level: ThinkingLevel.MEDIUM, enableSearch: false },
-  ];
-
-  let lastError: unknown;
-  for (let i = 0; i < attempts.length; i++) {
-    const { model, level, enableSearch } = attempts[i];
-    options.onStage?.(
-      i === 2
-        ? `${options.stageLabel} (สลับใช้โมเดลสำรอง)`
-        : enableSearch
-          ? `${options.stageLabel} (สืบค้นข้อมูลจริงร่วมกับ Google Search)`
-          : options.stageLabel
-    );
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          systemInstruction: options.systemInstruction ?? ROLE_SYSTEM_INSTRUCTION,
-          thinkingConfig: { thinkingLevel: level },
-          ...(enableSearch ? { tools: [{ googleSearch: {} }] } : {}),
-          ...(options.asJson
-            ? {
-                responseMimeType: 'application/json',
-                responseSchema: options.responseSchema,
-              }
-            : {}),
-        },
-      });
+  return generateWithResilientFallback<GeminiRunResult>({
+    ai,
+    contents: prompt,
+    baseConfig: {
+      systemInstruction: options.systemInstruction ?? ROLE_SYSTEM_INSTRUCTION,
+      ...(options.asJson
+        ? {
+            responseMimeType: 'application/json',
+            responseSchema: options.responseSchema,
+          }
+        : {}),
+    },
+    useGoogleSearch: Boolean(options.useGoogleSearch && !options.asJson),
+    stageLabel: options.stageLabel,
+    onStage: options.onStage,
+    logTag: 'textbookGenerator',
+    parseResponse: (response) => {
       const text = (response.text ?? '').trim();
       if (!text) {
         throw new Error('โมเดลไม่ได้ส่งคืนเนื้อหา');
@@ -280,26 +262,8 @@ async function runGeminiCall(
       }
 
       return { text, groundingSources };
-    } catch (err) {
-      lastError = err;
-      const raw = err instanceof Error ? err.message : String(err);
-      const isTransient =
-        enableSearch ||
-        raw.includes('503') ||
-        raw.includes('UNAVAILABLE') ||
-        raw.includes('429') ||
-        raw.includes('RESOURCE_EXHAUSTED') ||
-        raw.includes('ECONNRESET') ||
-        raw.includes('ETIMEDOUT') ||
-        raw.includes('fetch failed') ||
-        raw.includes('ไม่ได้ส่งคืนเนื้อหา');
-      if (!isTransient || i === attempts.length - 1) {
-        throw err;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 900));
-    }
-  }
-  throw lastError;
+    },
+  });
 }
 
 function resolveMatchedTqfWeek(tqf: TqfExtractedData, syllabusWeekLabel: string, index: number) {

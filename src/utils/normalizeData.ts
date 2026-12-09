@@ -125,7 +125,8 @@ export function normalizeTqfData(rawInput: unknown): TqfExtractedData {
             learningOutcomes: asStrArr(w?.learningOutcomes),
             ...(w?.learningOutcomeSource === 'document' ||
             w?.learningOutcomeSource === 'document_recheck' ||
-            w?.learningOutcomeSource === 'bloom_generated'
+            w?.learningOutcomeSource === 'bloom_generated' ||
+            w?.learningOutcomeSource === 'clo_reanalyzed'
               ? { learningOutcomeSource: w.learningOutcomeSource }
               : {}),
             ...(asStr(w?.bloomTaxonomyLevel).trim()
@@ -235,17 +236,153 @@ export function normalizeSyllabusData(rawInput: unknown): SyllabusExtractedData 
         }))
       : [],
     weeklySchedule: Array.isArray(raw.weeklySchedule)
-      ? raw.weeklySchedule.map((w, idx) => ({
-          week: asStr(w?.week) || `สัปดาห์ที่ ${idx + 1}`,
-          dateRange: asStr(w?.dateRange),
-          topics: asStr(w?.topics),
-          subtopics: asStrArr(w?.subtopics),
-          activitiesOrAssignments: asStr(w?.activitiesOrAssignments),
-          readings: asStr(w?.readings),
-          instructor: asStr(w?.instructor),
-          learningOutcomes: asStrArr(w?.learningOutcomes),
-          ...(w?.customLearningOutcomes === true ? { customLearningOutcomes: true } : {}),
-        }))
+      ? raw.weeklySchedule.map((w, idx) => {
+          const validLoDetails = Array.isArray(w?.loDetails)
+            ? w.loDetails
+                .map((d) => {
+                  const text = asStr(d?.text);
+                  const rawDomain = asStr(d?.domain);
+                  const domain: 'Cognitive' | 'Affective' | 'Psychomotor' =
+                    rawDomain === 'Affective' || rawDomain === 'Psychomotor' ? rawDomain : 'Cognitive';
+                  const alignedClos = asStrArr(d?.alignedClos);
+                  return {
+                    text,
+                    domain,
+                    bloomLevel: asStr(d?.bloomLevel),
+                    actionVerb: asStr(d?.actionVerb),
+                    ...(alignedClos.length > 0 ? { alignedClos } : {}),
+                  };
+                })
+                .filter((d) => d.text !== '')
+            : [];
+          const loSource =
+            w?.loSource === 'obe_guideline' ||
+            w?.loSource === 'tqf_aligned' ||
+            w?.loSource === 'document' ||
+            w?.loSource === 'manual'
+              ? w.loSource
+              : undefined;
+          const rawAd =
+            w?.assessmentDetails && typeof w.assessmentDetails === 'object'
+              ? w.assessmentDetails
+              : null;
+          const assessmentText = rawAd ? asStr(rawAd.assessmentText) : '';
+          const rawAssessmentType = rawAd ? asStr(rawAd.assessmentType) : '';
+          const assessmentType: 'Formative' | 'Summative' | 'Formative & Summative' =
+            rawAssessmentType === 'Summative' || rawAssessmentType === 'Formative & Summative'
+              ? rawAssessmentType
+              : 'Formative';
+          const assessmentDetails =
+            rawAd && assessmentText
+              ? {
+                  assessmentType,
+                  methodCategory: asStr(rawAd.methodCategory),
+                  scoringTool: asStr(rawAd.scoringTool),
+                  ...(asStr(rawAd.activitiesText) ? { activitiesText: asStr(rawAd.activitiesText) } : {}),
+                  assessmentText,
+                }
+              : undefined;
+          const assessmentSource =
+            w?.assessmentSource === 'obe_guideline' ||
+            w?.assessmentSource === 'document' ||
+            w?.assessmentSource === 'manual'
+              ? w.assessmentSource
+              : undefined;
+          const validSubtopicEntries = Array.isArray(w?.subtopicEntries)
+            ? w.subtopicEntries
+                .map((se, seIdx) => {
+                  const subtopic = asStr(se?.subtopic);
+                  const clos = asStrArr(se?.clos);
+                  const los = asStrArr(se?.los);
+                  const slos = asStrArr(se?.slos);
+                  const activitiesAndAssessment = asStr(se?.activitiesAndAssessment);
+                  const assessmentMethod = asStr(se?.assessmentMethod);
+                  const assessmentEvidence = asStr(se?.assessmentEvidence);
+                  return {
+                    id: asStr(se?.id) || `w${idx + 1}-s${seIdx + 1}`,
+                    subtopic,
+                    clos,
+                    los,
+                    slos,
+                    activitiesAndAssessment,
+                    ...(assessmentMethod ? { assessmentMethod } : {}),
+                    ...(assessmentEvidence ? { assessmentEvidence } : {}),
+                  };
+                })
+                .filter(
+                  (se) =>
+                    se.subtopic !== '' ||
+                    se.clos.length > 0 ||
+                    se.los.length > 0 ||
+                    se.slos.length > 0 ||
+                    se.activitiesAndAssessment !== ''
+                )
+            : [];
+          const rawReport =
+            w?.cloLoSloReport && typeof w.cloLoSloReport === 'object'
+              ? w.cloLoSloReport
+              : null;
+          const cloLoSloReport = rawReport
+            ? {
+                assumptionsAndScope: asStr(rawReport.assumptionsAndScope),
+                cloLoLinks: Array.isArray(rawReport.cloLoLinks)
+                  ? rawReport.cloLoLinks
+                      .map((link) => {
+                        const rawLvl = asStr(link?.alignmentLevel);
+                        const alignmentLevel: 'โดยตรง' | 'ทางอ้อม' | 'ไม่เชื่อมโยงโดยตรง' =
+                          rawLvl === 'โดยตรง' || rawLvl === 'ทางอ้อม'
+                            ? rawLvl
+                            : 'ไม่เชื่อมโยงโดยตรง';
+                        return {
+                          cloOriginal: asStr(link?.cloOriginal),
+                          supportingLo: asStr(link?.supportingLo),
+                          alignmentLevel,
+                          rationale: asStr(link?.rationale),
+                        };
+                      })
+                      .filter((link) => link.cloOriginal !== '' || link.supportingLo !== '')
+                  : [],
+                topicLos: asStrArr(rawReport.topicLos),
+                sloTable: Array.isArray(rawReport.sloTable)
+                  ? rawReport.sloTable
+                      .map((row) => ({
+                        lo: asStr(row?.lo),
+                        slo: asStr(row?.slo),
+                        assessmentMethod: asStr(row?.assessmentMethod),
+                        evidenceOrCriteria: asStr(row?.evidenceOrCriteria),
+                      }))
+                      .filter((row) => row.lo !== '' || row.slo !== '')
+                  : [],
+                applicationSummary: asStr(rawReport.applicationSummary),
+                additionalSuggestions: asStr(rawReport.additionalSuggestions),
+              }
+            : undefined;
+          const hasReportContent =
+            cloLoSloReport &&
+            (cloLoSloReport.assumptionsAndScope !== '' ||
+              cloLoSloReport.cloLoLinks.length > 0 ||
+              cloLoSloReport.topicLos.length > 0 ||
+              cloLoSloReport.sloTable.length > 0 ||
+              cloLoSloReport.applicationSummary !== '' ||
+              cloLoSloReport.additionalSuggestions !== '');
+          return {
+            week: asStr(w?.week) || `สัปดาห์ที่ ${idx + 1}`,
+            dateRange: asStr(w?.dateRange),
+            topics: asStr(w?.topics),
+            subtopics: asStrArr(w?.subtopics),
+            ...(validSubtopicEntries.length > 0 ? { subtopicEntries: validSubtopicEntries } : {}),
+            ...(hasReportContent ? { cloLoSloReport } : {}),
+            activitiesOrAssignments: asStr(w?.activitiesOrAssignments),
+            readings: asStr(w?.readings),
+            instructor: asStr(w?.instructor),
+            learningOutcomes: asStrArr(w?.learningOutcomes),
+            ...(validLoDetails.length > 0 ? { loDetails: validLoDetails } : {}),
+            ...(loSource ? { loSource } : {}),
+            ...(assessmentDetails ? { assessmentDetails } : {}),
+            ...(assessmentSource ? { assessmentSource } : {}),
+            ...(w?.customLearningOutcomes === true ? { customLearningOutcomes: true } : {}),
+          };
+        })
       : [],
     gradingAndEvaluation: {
       components: Array.isArray(ge.components)

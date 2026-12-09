@@ -1,6 +1,8 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   buildScaledOutlineSections,
+  deriveCloLoSloKsecMatrix,
+  parseKsecFlagsFromText,
   SLIDE_OUTLINE_TEMPLATES,
   SLIDE_THEME_PRESETS,
   STAGE6_BODY_FONT_SIZE_PT,
@@ -30,10 +32,7 @@ import {
 import { normalizeThaiAcademicMarkdown, normalizeThaiDigits } from '../src/utils/thaiTypography.ts';
 import { searchCc0Images } from './cc0Images.ts';
 import { extractTextFromDocx } from './extractors.ts';
-import { getGeminiClient } from './geminiClient.ts';
-
-const PRIMARY_MODEL = 'gemini-4-hydrogen';
-const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+import { generateWithResilientFallback, getGeminiClient } from './geminiClient.ts';
 
 function getAiClient(): GoogleGenAI {
   return getGeminiClient();
@@ -84,54 +83,22 @@ async function generateStructuredJson<T>(params: {
   stageLabel: string;
 }): Promise<T> {
   const ai = getAiClient();
-  const attempts: Array<{ model: string; level: ThinkingLevel; label: string; delayMs: number }> = [
-    { model: PRIMARY_MODEL, level: ThinkingLevel.LOW, label: params.stageLabel, delayMs: 1200 },
-    {
-      model: PRIMARY_MODEL,
-      level: ThinkingLevel.LOW,
-      label: `${params.stageLabel} (ลองเชื่อมต่ออีกครั้ง)...`,
-      delayMs: 2000,
+  return generateWithResilientFallback<T>({
+    ai,
+    contents: params.prompt,
+    baseConfig: {
+      systemInstruction: params.systemInstruction,
+      responseMimeType: 'application/json',
+      ...(params.responseSchema ? { responseSchema: params.responseSchema } : {}),
     },
-    {
-      model: FALLBACK_MODEL,
-      level: ThinkingLevel.MEDIUM,
-      label: `${params.stageLabel} (สลับใช้โมเดลสำรอง)...`,
-      delayMs: 2000,
-    },
-    {
-      model: FALLBACK_MODEL,
-      level: ThinkingLevel.LOW,
-      label: `${params.stageLabel} (ลองโมเดลสำรองอีกครั้ง)...`,
-      delayMs: 0,
-    },
-  ];
-
-  let lastErr: unknown;
-  for (let i = 0; i < attempts.length; i++) {
-    const { model, level, label, delayMs } = attempts[i];
-    params.onStage?.(label);
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: params.prompt,
-        config: {
-          systemInstruction: params.systemInstruction,
-          thinkingConfig: { thinkingLevel: level },
-          responseMimeType: 'application/json',
-          ...(params.responseSchema ? { responseSchema: params.responseSchema } : {}),
-        },
-      });
+    stageLabel: params.stageLabel,
+    onStage: params.onStage,
+    logTag: 'studioGenerator',
+    parseResponse: (response) => {
       const parsed = parseJsonStrict<T>(response.text);
       return sanitizeDeepArabic(parsed);
-    } catch (err) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[studioGenerator] attempt ${i + 1} (${model}) failed:`, msg.slice(0, 240));
-      if (i === attempts.length - 1) throw err;
-      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
-    }
-  }
-  throw lastErr;
+    },
+  });
 }
 
 const THAI_ACADEMIC_RULES = `
@@ -246,6 +213,7 @@ export async function generateStage3CloLoSloMapping(
     required: [
       'courseSummary',
       'ksecAnalysis',
+      'cloLoSloKsecMatrix',
       'clos',
       'los',
       'slos',
@@ -278,6 +246,45 @@ export async function generateStage3CloLoSloMapping(
             relatedWeeks: {
               type: Type.STRING,
               description: 'สัปดาห์ในแผนการสอนที่เกี่ยวข้อง เช่น "สัปดาห์ที่ 1, 2, 3–6" หรือ "ยังไม่ปรากฏชัดเจนในแผนการสอน"',
+            },
+          },
+        },
+      },
+      cloLoSloKsecMatrix: {
+        type: Type.ARRAY,
+        description:
+          'ตารางความสัมพันธ์ CLO – LO – SLO – KSEC แสดงการแตกย่อยและความเชื่อมโยงจาก CLO สู่ LO สู่ SLO และระบุมิติ KSEC (K ความรู้, S ทักษะ, E จริยธรรม, C ลักษณะบุคคล) พร้อมสัปดาห์ที่สอนและการวัดประเมินผล',
+        items: {
+          type: Type.OBJECT,
+          required: ['clo', 'lo', 'slo', 'ksecK', 'ksecS', 'ksecE', 'ksecC', 'ksecNote', 'relatedWeek', 'assessmentMethod'],
+          properties: {
+            clo: {
+              type: Type.STRING,
+              description: 'รหัสและคำอธิบาย CLO เช่น "CLO1: อธิบายหลักการและแนวคิด..."',
+            },
+            lo: {
+              type: Type.STRING,
+              description: 'รหัสและคำอธิบาย LO ที่แตกย่อยจาก CLO เช่น "LO1.1: อธิบายองค์ประกอบและทฤษฎี..."',
+            },
+            slo: {
+              type: Type.STRING,
+              description: 'รหัสและคำอธิบาย SLO ที่แตกย่อยจาก LO เช่น "SLO1.1: อธิบายแนวคิดพื้นฐาน..."',
+            },
+            ksecK: { type: Type.BOOLEAN, description: 'สอดคล้องกับด้าน K – Knowledge (ความรู้) หรือไม่' },
+            ksecS: { type: Type.BOOLEAN, description: 'สอดคล้องกับด้าน S – Skills (ทักษะ) หรือไม่' },
+            ksecE: { type: Type.BOOLEAN, description: 'สอดคล้องกับด้าน E – Ethics (จริยธรรม) หรือไม่' },
+            ksecC: { type: Type.BOOLEAN, description: 'สอดคล้องกับด้าน C – Character (ลักษณะบุคคล) หรือไม่' },
+            ksecNote: {
+              type: Type.STRING,
+              description: 'สรุปมิติ KSEC หรือระดับ Bloom เช่น "K, S (Apply)"',
+            },
+            relatedWeek: {
+              type: Type.STRING,
+              description: 'สัปดาห์ที่สอนหรือหัวข้อที่เกี่ยวข้อง เช่น "สัปดาห์ที่ 1–2"',
+            },
+            assessmentMethod: {
+              type: Type.STRING,
+              description: 'วิธีการวัดและประเมินผลของ SLO/LO ข้อนี้',
             },
           },
         },
@@ -433,8 +440,9 @@ export async function generateStage3CloLoSloMapping(
   const prompt = `ดำเนินการวิเคราะห์เอกสาร มคอ.3 และ Course Schedule ที่แนบด้านล่างตามบทบาท Senior EdTech Solution Architect และกรอบมาตรฐานผลลัพธ์การเรียนรู้ 4 ด้าน (KSEC) พ.ศ. 2565 ของกระทรวง อว. โดยส่งคืนข้อมูลครบทั้ง 4 ส่วนตามลำดับ:
 
 1. **courseSummary (ข้อมูลสรุปรายวิชา)**: สกัดเฉพาะรหัสวิชา ชื่อวิชา หน่วยกิต และภาพรวมเนื้อหารายสัปดาห์ที่มีอยู่จริงในเอกสารต้นฉบับ (ห้ามแต่งเติมรหัสวิชา ชื่อวิชา หรือข้อเท็จจริงที่ไม่มีในเอกสาร)
-2. **ksecAnalysis + clos + los + slos (ตารางวิเคราะห์ CLO, LO และ SLO ตามกรอบ KSEC)**:
+2. **ksecAnalysis + cloLoSloKsecMatrix + clos + los + slos (ตารางวิเคราะห์ CLO, LO และ SLO ตามกรอบ KSEC และตารางความสัมพันธ์ CLO – LO – SLO – KSEC)**:
    - ksecAnalysis: จัดทำตารางครบทั้ง 4 แถวหลัก ได้แก่ K – Knowledge (ด้านความรู้), S – Skills (ด้านทักษะ), E – Ethics (ด้านจริยธรรม), และ C – Character (ด้านลักษณะบุคคล) เชื่อมโยง CLO | LO | SLO | แผนการสอนรายสัปดาห์
+   - cloLoSloKsecMatrix: จัดทำ "ตารางความสัมพันธ์ CLO – LO – SLO – KSEC" โดยเรียงตามลำดับ CLO -> LO -> SLO พร้อมระบุค่าความสอดคล้องรายมิติ K (ความรู้), S (ทักษะ), E (จริยธรรม), C (ลักษณะบุคคล) เป็น true/false, ระบุ ksecNote, สัปดาห์ที่สอน (relatedWeek) และวิธีการประเมินผล (assessmentMethod) ให้ครบทุกความสัมพันธ์
    - clos: สกัด CLO หลักทุกข้อจากเอกสาร พร้อมระบุ ksecDomain, PLO Mapping, น้ำหนักคะแนน และสัปดาห์ประเมิน
    - los: จัดหมวดหมู่ LO ย่อยตามกรอบ KSEC (K/S/E/C) พร้อมระบุ CLO ที่เชื่อมโยง
    - slos: สกัด SLO (Student/Specific Learning Outcomes) รายสัปดาห์ครบทุกสัปดาห์ในแผนการสอน (สัปดาห์ละ 2–3 ข้อ พร้อมระดับ Bloom's Taxonomy และคำกริยาที่วัดผลได้) — **หากเอกสารต้นฉบับไม่มี SLO รายสัปดาห์ ให้ร่างขึ้นจากหัวข้อรายสัปดาห์ โดยใส่ "[ร่างโดย AI]" ไว้ในข้อความและตั้งค่า isAiDraft = true**
@@ -451,11 +459,11 @@ ${context}`;
     systemInstruction: STAGE3_KSEC_SYSTEM_PROMPT,
     responseSchema: schema,
     onStage,
-    stageLabel: 'กำลังวิเคราะห์ CLO, LO, SLO ตามกรอบ KSEC (พ.ศ. 2565) และสร้างตาราง Mapping รายสัปดาห์...',
+    stageLabel: 'กำลังวิเคราะห์ตารางความสัมพันธ์ CLO – LO – SLO – KSEC และสร้างตาราง Mapping รายสัปดาห์...',
   });
 
   const ts = Date.now();
-  return {
+  const baseResult: Stage3MappingData = {
     courseSummary: raw.courseSummary || '',
     ksecAnalysis: (raw.ksecAnalysis || []).map((k, i) => ({
       id: `ksec-${ts}-${i + 1}`,
@@ -496,6 +504,30 @@ ${context}`;
     summaryNote: raw.summaryNote || '',
     generatedAt: new Date().toISOString(),
   };
+
+  const rawMatrix = Array.isArray(raw.cloLoSloKsecMatrix) ? raw.cloLoSloKsecMatrix : [];
+  baseResult.cloLoSloKsecMatrix =
+    rawMatrix.length > 0
+      ? rawMatrix.map((row, idx) => {
+          const parsedFlags = parseKsecFlagsFromText(row.ksecNote || '');
+          const hasAnyBoolean = Boolean(row.ksecK || row.ksecS || row.ksecE || row.ksecC);
+          return {
+            id: `rel-${ts}-${idx + 1}`,
+            clo: row.clo || '',
+            lo: row.lo || '',
+            slo: row.slo || '',
+            ksecK: hasAnyBoolean ? Boolean(row.ksecK) : parsedFlags.ksecK,
+            ksecS: hasAnyBoolean ? Boolean(row.ksecS) : parsedFlags.ksecS,
+            ksecE: hasAnyBoolean ? Boolean(row.ksecE) : parsedFlags.ksecE,
+            ksecC: hasAnyBoolean ? Boolean(row.ksecC) : parsedFlags.ksecC,
+            ksecNote: row.ksecNote || '',
+            relatedWeek: row.relatedWeek || '',
+            assessmentMethod: row.assessmentMethod || '',
+          };
+        })
+      : deriveCloLoSloKsecMatrix(baseResult);
+
+  return baseResult;
 }
 
 /* ============================================================
@@ -687,29 +719,20 @@ export async function parseStage6CustomDocumentWeeks(params: {
 
 ข้อกำหนด: ใช้เลขอารบิก (0-9) เสมอ หากเอกสารมีไม่ครบ 15 สัปดาห์ ให้ดึงตามจริงทั้งหมดที่มีในเอกสาร`;
 
-  const attempts = [PRIMARY_MODEL, FALLBACK_MODEL];
-  let lastError: unknown;
-
-  for (let i = 0; i < attempts.length; i++) {
-    const model = attempts[i];
-    onStage?.(
-      i === 0
-        ? 'กำลังใช้ Gemini วิเคราะห์โครงสร้างรายวิชาและดึงหัวข้อสัปดาห์ที่ 1–15...'
-        : 'กำลังวิเคราะห์เอกสารด้วยโมเดลสำรอง...'
-    );
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: {
-          parts: [...contentParts, { text: prompt }],
-        },
-        config: {
-          systemInstruction: `คุณคือผู้เชี่ยวชาญด้านหลักสูตรอุดมศึกษาและการวิเคราะห์ มคอ.3 / Course Syllabus ${THAI_ACADEMIC_RULES}`,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: schema,
-        },
-      });
+  return generateWithResilientFallback<Stage6ParsedDocumentResult>({
+    ai,
+    contents: {
+      parts: [...contentParts, { text: prompt }],
+    },
+    baseConfig: {
+      systemInstruction: `คุณคือผู้เชี่ยวชาญด้านหลักสูตรอุดมศึกษาและการวิเคราะห์ มคอ.3 / Course Syllabus ${THAI_ACADEMIC_RULES}`,
+      responseMimeType: 'application/json',
+      responseSchema: schema,
+    },
+    stageLabel: 'กำลังใช้ Gemini วิเคราะห์โครงสร้างรายวิชาและดึงหัวข้อสัปดาห์ที่ 1–15...',
+    onStage,
+    logTag: 'studioGenerator:stage6Doc',
+    parseResponse: (response) => {
       const parsed = sanitizeDeepArabic(parseJsonStrict<Stage6ParsedDocumentResult>(response.text));
       const weeks = (Array.isArray(parsed.weeks) ? parsed.weeks : [])
         .map((w, idx) => ({
@@ -727,14 +750,8 @@ export async function parseStage6CustomDocumentWeeks(params: {
         extractedSummary: (parsed.extractedSummary || '').trim(),
         weeks,
       };
-    } catch (err) {
-      lastError = err;
-    }
-  }
-
-  throw lastError instanceof Error
-    ? lastError
-    : new Error('ไม่สามารถวิเคราะห์เอกสาร มคอ.3 / Syllabus ได้');
+    },
+  });
 }
 
 const VALID_LAYOUTS: SlideLayoutType[] = [

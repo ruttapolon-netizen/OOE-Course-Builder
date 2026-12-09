@@ -17,7 +17,7 @@ export interface TqfWeeklyPlanItem {
   week: string;
   topic: string;
   learningOutcomes: string[];
-  learningOutcomeSource?: 'document' | 'document_recheck' | 'bloom_generated';
+  learningOutcomeSource?: 'document' | 'document_recheck' | 'bloom_generated' | 'clo_reanalyzed';
   bloomTaxonomyLevel?: string;
   hours: string;
   activitiesAndMedia: string;
@@ -113,15 +113,67 @@ export interface SyllabusOutcomeItem {
   relatedWeeks?: string[];
 }
 
+export interface SyllabusWeeklyLoDetail {
+  text: string;
+  domain: 'Cognitive' | 'Affective' | 'Psychomotor';
+  bloomLevel: string;
+  actionVerb: string;
+  alignedClos?: string[];
+}
+
+export interface SyllabusWeeklyAssessmentDetail {
+  assessmentType: 'Formative' | 'Summative' | 'Formative & Summative';
+  methodCategory: string;
+  scoringTool: string;
+  activitiesText?: string;
+  assessmentText: string;
+}
+
+export interface SyllabusSubtopicEntry {
+  id?: string;
+  subtopic: string;
+  clos: string[];
+  los: string[];
+  slos: string[];
+  activitiesAndAssessment: string;
+  assessmentMethod?: string;
+  assessmentEvidence?: string;
+}
+
+export interface SyllabusWeekCloLoSloReport {
+  assumptionsAndScope: string;
+  cloLoLinks: Array<{
+    cloOriginal: string;
+    supportingLo: string;
+    alignmentLevel: 'โดยตรง' | 'ทางอ้อม' | 'ไม่เชื่อมโยงโดยตรง';
+    rationale: string;
+  }>;
+  topicLos: string[];
+  sloTable: Array<{
+    lo: string;
+    slo: string;
+    assessmentMethod: string;
+    evidenceOrCriteria: string;
+  }>;
+  applicationSummary: string;
+  additionalSuggestions: string;
+}
+
 export interface SyllabusScheduleItem {
   week: string;
   dateRange: string;
   topics: string;
   subtopics?: string[];
+  subtopicEntries?: SyllabusSubtopicEntry[];
+  cloLoSloReport?: SyllabusWeekCloLoSloReport;
   activitiesOrAssignments: string;
   readings: string;
   instructor: string;
   learningOutcomes?: string[];
+  loDetails?: SyllabusWeeklyLoDetail[];
+  loSource?: 'obe_guideline' | 'tqf_aligned' | 'document' | 'manual';
+  assessmentDetails?: SyllabusWeeklyAssessmentDetail;
+  assessmentSource?: 'obe_guideline' | 'document' | 'manual';
   customLearningOutcomes?: boolean;
 }
 

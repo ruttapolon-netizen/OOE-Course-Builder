@@ -52,21 +52,60 @@ export function syllabusWeeklyToCsv(data: SyllabusExtractedData): string {
     'ช่วงวันที่',
     'หัวข้อการสอน',
     'หัวข้อย่อยประจำสัปดาห์',
-    'LO / CLO ที่สอดคล้อง',
-    'กิจกรรม/งานที่มอบหมาย',
+    'CLO',
+    'LO',
+    'SLO',
+    'กิจกรรม / งาน / การประเมิน',
     'เอกสารอ่านประกอบ',
     'ผู้สอน',
   ];
-  const rows = data.weeklySchedule.map((row) => [
-    escapeCsvCell(row.week),
-    escapeCsvCell(row.dateRange),
-    escapeCsvCell(row.topics),
-    escapeCsvCell((row.subtopics || []).join(' | ')),
-    escapeCsvCell((row.learningOutcomes || []).join(' | ')),
-    escapeCsvCell(row.activitiesOrAssignments),
-    escapeCsvCell(row.readings),
-    escapeCsvCell(row.instructor),
-  ]);
+  const rows: string[][] = [];
+  for (const row of data.weeklySchedule) {
+    if (row.subtopicEntries && row.subtopicEntries.length > 0) {
+      for (const se of row.subtopicEntries) {
+        rows.push([
+          escapeCsvCell(row.week),
+          escapeCsvCell(row.dateRange),
+          escapeCsvCell(row.topics),
+          escapeCsvCell(se.subtopic),
+          escapeCsvCell((se.clos || []).join(' | ')),
+          escapeCsvCell((se.los || []).join(' | ')),
+          escapeCsvCell((se.slos || []).join(' | ')),
+          escapeCsvCell(se.activitiesAndAssessment || row.activitiesOrAssignments),
+          escapeCsvCell(row.readings),
+          escapeCsvCell(row.instructor),
+        ]);
+      }
+    } else if (row.subtopics && row.subtopics.length > 0) {
+      row.subtopics.forEach((sub, idx) => {
+        rows.push([
+          escapeCsvCell(row.week),
+          escapeCsvCell(row.dateRange),
+          escapeCsvCell(row.topics),
+          escapeCsvCell(sub),
+          escapeCsvCell(''),
+          escapeCsvCell(idx === 0 ? (row.learningOutcomes || []).join(' | ') : ''),
+          escapeCsvCell(''),
+          escapeCsvCell(idx === 0 ? row.activitiesOrAssignments : ''),
+          escapeCsvCell(row.readings),
+          escapeCsvCell(row.instructor),
+        ]);
+      });
+    } else {
+      rows.push([
+        escapeCsvCell(row.week),
+        escapeCsvCell(row.dateRange),
+        escapeCsvCell(row.topics),
+        escapeCsvCell(''),
+        escapeCsvCell(''),
+        escapeCsvCell((row.learningOutcomes || []).join(' | ')),
+        escapeCsvCell(''),
+        escapeCsvCell(row.activitiesOrAssignments),
+        escapeCsvCell(row.readings),
+        escapeCsvCell(row.instructor),
+      ]);
+    }
+  }
   return '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows.map((r) => r.join(','))].join('\n');
 }
 
@@ -153,10 +192,20 @@ export function syllabusToMarkdown(data: SyllabusExtractedData): string {
   lines.push(data.courseDescription || '-');
   lines.push('');
   if (data.weeklySchedule.length > 0) {
-    lines.push('## แผนการเรียนและหัวข้อย่อยประจำสัปดาห์');
+    lines.push('## แผนการเรียนและหัวข้อย่อยประจำสัปดาห์ (CLO / LO / SLO / การประเมิน)');
     data.weeklySchedule.forEach((w) => {
-      const subs = w.subtopics && w.subtopics.length > 0 ? ` | หัวข้อย่อย: ${w.subtopics.join('; ')}` : '';
-      lines.push(`- **${w.week}**: ${w.topics}${subs}`);
+      if (w.subtopicEntries && w.subtopicEntries.length > 0) {
+        lines.push(`### ${w.week}: ${w.topics}`);
+        w.subtopicEntries.forEach((se) => {
+          lines.push(
+            `- **หัวข้อย่อย:** ${se.subtopic || '-'} | **CLO:** ${(se.clos || []).join('; ') || '-'} | **LO:** ${(se.los || []).join('; ') || '-'} | **SLO:** ${(se.slos || []).join('; ') || '-'} | **กิจกรรม/การประเมิน:** ${se.activitiesAndAssessment || '-'}`
+          );
+        });
+      } else {
+        const subs = w.subtopics && w.subtopics.length > 0 ? ` | หัวข้อย่อย: ${w.subtopics.join('; ')}` : '';
+        const los = w.learningOutcomes && w.learningOutcomes.length > 0 ? ` | LO: ${w.learningOutcomes.join('; ')}` : '';
+        lines.push(`- **${w.week}**: ${w.topics}${subs}${los}`);
+      }
     });
     lines.push('');
   }

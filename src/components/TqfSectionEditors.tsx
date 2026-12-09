@@ -341,14 +341,19 @@ export const Section2Editor: React.FC<SectionEditorProps> = ({ data, onSave, onC
         </div>
 
         <div className="space-y-2 pt-2 border-t border-blue-200/70">
-          <div className="flex items-center justify-between">
-            <label className="text-xs font-semibold text-slate-800">
-              ผลลัพธ์การเรียนรู้ที่คาดหวังของรายวิชา (CLOs)
-            </label>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <label className="block text-xs font-semibold text-slate-800">
+                ผลลัพธ์การเรียนรู้ที่คาดหวังของรายวิชา (CLOs)
+              </label>
+              <p className="text-[11px] text-blue-800 mt-0.5">
+                เมื่อเพิ่ม แก้ไข หรือลบ CLOs แล้วกด &ldquo;บันทึกการแก้ไข&rdquo; ระบบจะวิเคราะห์ข้อมูลในหมวดที่ 5.1 แผนการสอนรายสัปดาห์และผลลัพธ์การเรียนรู้ (LO) ใหม่อีกครั้งโดยอัตโนมัติ
+              </p>
+            </div>
             <button
               type="button"
               onClick={addClo}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-800 bg-white border border-blue-200 rounded-md hover:bg-blue-50 cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-800 bg-white border border-blue-200 rounded-md hover:bg-blue-50 cursor-pointer shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>เพิ่ม CLO</span>

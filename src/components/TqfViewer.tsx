@@ -20,7 +20,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import type { TqfExtractedData, TqfWeeklyPlanItem } from '../types/document';
+import type { TqfCloItem, TqfExtractedData, TqfWeeklyPlanItem } from '../types/document';
 import { downloadTextFile, tqfToMarkdown, tqfWeeklyToCsv } from '../utils/exportHelpers';
 import {
   type EditableTqfSection,
@@ -43,6 +43,24 @@ interface TqfViewerProps {
   isEnsuringWeeklyLo?: boolean;
   ensureWeeklyLoMessage?: string;
   ensureWeeklyLoError?: string | null;
+  onReanalyzeWeeklyFromClos?: (updatedData?: TqfExtractedData) => Promise<void>;
+  isReanalyzingWeeklyFromClos?: boolean;
+  reanalyzeWeeklyMessage?: string;
+  reanalyzeWeeklyError?: string | null;
+  reanalyzeWeeklyNotice?: string | null;
+}
+
+function normalizeClosSignature(clos: TqfCloItem[] | undefined): string {
+  return JSON.stringify(
+    (clos || [])
+      .map((c) => ({
+        code: (c.code || '').trim(),
+        description: (c.description || '').trim(),
+        ploMapping: (c.ploMapping || '').trim(),
+        domainOrLevel: (c.domainOrLevel || '').trim(),
+      }))
+      .filter((c) => c.code !== '' || c.description !== '')
+  );
 }
 
 const FieldRow: React.FC<{ label: string; value: string | string[] | undefined }> = ({ label, value }) => {
@@ -67,6 +85,11 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
   isEnsuringWeeklyLo = false,
   ensureWeeklyLoMessage,
   ensureWeeklyLoError,
+  onReanalyzeWeeklyFromClos,
+  isReanalyzingWeeklyFromClos = false,
+  reanalyzeWeeklyMessage,
+  reanalyzeWeeklyError,
+  reanalyzeWeeklyNotice,
 }) => {
   const [viewMode, setViewMode] = useState<'structured' | 'json'>('structured');
   const [searchQuery, setSearchQuery] = useState('');
@@ -81,12 +104,120 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
   const [newWeekLoInput, setNewWeekLoInput] = useState('');
   const [lastDeleted, setLastDeleted] = useState<{ index: number; item: TqfWeeklyPlanItem } | null>(null);
 
+  // Direct inline CLO add/edit state in Section 2
+  const [editingCloIndex, setEditingCloIndex] = useState<number | null>(null);
+  const [draftClo, setDraftClo] = useState<TqfCloItem | null>(null);
+  const [isAddingClo, setIsAddingClo] = useState(false);
+  const [newCloDraft, setNewCloDraft] = useState<TqfCloItem | null>(null);
+
   // Inline editing for all 7 มคอ.3 sections
   const [editingSection, setEditingSection] = useState<EditableTqfSection | null>(null);
 
+  const commitClosUpdate = (nextClos: TqfCloItem[], baseData: TqfExtractedData = data) => {
+    const cleanedClos = nextClos
+      .map((c) => ({
+        code: (c.code || '').trim(),
+        description: (c.description || '').trim(),
+        ploMapping: (c.ploMapping || '').trim(),
+        domainOrLevel: (c.domainOrLevel || '').trim(),
+      }))
+      .filter((c) => c.code !== '' || c.description !== '');
+
+    const updated: TqfExtractedData = {
+      ...baseData,
+      aimsAndObjectives: {
+        ...baseData.aimsAndObjectives,
+        clos: cleanedClos,
+      },
+    };
+
+    const closChanged =
+      normalizeClosSignature(baseData.aimsAndObjectives.clos) !==
+      normalizeClosSignature(cleanedClos);
+
+    onUpdateData(updated);
+
+    if (
+      closChanged &&
+      onReanalyzeWeeklyFromClos &&
+      updated.teachingAndAssessmentPlan.weeklyPlan.length > 0
+    ) {
+      void onReanalyzeWeeklyFromClos(updated);
+    }
+  };
+
   const handleSaveSection = (updated: TqfExtractedData) => {
+    const closChanged =
+      editingSection === 'sec2' &&
+      normalizeClosSignature(data.aimsAndObjectives.clos) !==
+        normalizeClosSignature(updated.aimsAndObjectives.clos);
+
     onUpdateData(updated);
     setEditingSection(null);
+
+    if (
+      closChanged &&
+      onReanalyzeWeeklyFromClos &&
+      updated.teachingAndAssessmentPlan.weeklyPlan.length > 0
+    ) {
+      void onReanalyzeWeeklyFromClos(updated);
+    }
+  };
+
+  const openAddCloForm = () => {
+    setEditingCloIndex(null);
+    setDraftClo(null);
+    setNewCloDraft({
+      code: `CLO ${data.aimsAndObjectives.clos.length + 1}`,
+      description: '',
+      ploMapping: '',
+      domainOrLevel: '',
+    });
+    setIsAddingClo(true);
+  };
+
+  const cancelAddCloForm = () => {
+    setIsAddingClo(false);
+    setNewCloDraft(null);
+  };
+
+  const saveNewClo = () => {
+    if (!newCloDraft) return;
+    if (!newCloDraft.code.trim() && !newCloDraft.description.trim()) return;
+    commitClosUpdate([...data.aimsAndObjectives.clos, newCloDraft]);
+    cancelAddCloForm();
+  };
+
+  const startEditClo = (idx: number) => {
+    const target = data.aimsAndObjectives.clos[idx];
+    if (!target) return;
+    cancelAddCloForm();
+    setEditingCloIndex(idx);
+    setDraftClo({ ...target });
+  };
+
+  const cancelEditClo = () => {
+    setEditingCloIndex(null);
+    setDraftClo(null);
+  };
+
+  const saveEditClo = () => {
+    if (editingCloIndex === null || !draftClo) return;
+    const nextClos = data.aimsAndObjectives.clos.map((c, idx) =>
+      idx === editingCloIndex ? { ...draftClo } : c
+    );
+    commitClosUpdate(nextClos);
+    cancelEditClo();
+  };
+
+  const handleDeleteClo = (idx: number) => {
+    const nextClos = data.aimsAndObjectives.clos.filter((_, i) => i !== idx);
+    if (editingCloIndex === idx) {
+      cancelEditClo();
+    } else if (editingCloIndex !== null && editingCloIndex > idx) {
+      setEditingCloIndex(editingCloIndex - 1);
+    }
+    commitClosUpdate(nextClos);
   };
 
   const sectionCompleteness = useMemo(() => {
@@ -213,6 +344,7 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
     let missingCount = 0;
     let bloomCount = 0;
     let recheckCount = 0;
+    let cloReanalyzedCount = 0;
     for (const w of weeks) {
       const los = (w.learningOutcomes || []).map((s) => s.trim()).filter(Boolean);
       if (los.length === 0) {
@@ -221,14 +353,17 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
         bloomCount += 1;
       } else if (w.learningOutcomeSource === 'document_recheck') {
         recheckCount += 1;
+      } else if (w.learningOutcomeSource === 'clo_reanalyzed') {
+        cloReanalyzedCount += 1;
       }
     }
-    return { total: weeks.length, missingCount, bloomCount, recheckCount };
+    return { total: weeks.length, missingCount, bloomCount, recheckCount, cloReanalyzedCount };
   }, [data.teachingAndAssessmentPlan.weeklyPlan]);
 
-  const filteredClos = useMemo(() => {
-    if (!query) return data.aimsAndObjectives.clos;
-    return data.aimsAndObjectives.clos.filter((c) => matchesQuery(c));
+  const filteredClosWithIndex = useMemo(() => {
+    return data.aimsAndObjectives.clos
+      .map((item, idx) => ({ item, idx }))
+      .filter(({ item }) => !query || matchesQuery(item));
   }, [data.aimsAndObjectives.clos, query]);
 
   const filteredAssessment = useMemo(() => {
@@ -666,6 +801,23 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onReanalyzeWeeklyFromClos &&
+                  data.teachingAndAssessmentPlan.weeklyPlan.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isReanalyzingWeeklyFromClos || isEnsuringWeeklyLo}
+                      onClick={() => void onReanalyzeWeeklyFromClos(data)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      title="วิเคราะห์หมวดที่ 5.1 แผนการสอนรายสัปดาห์และ LO ใหม่ให้สอดคล้องกับ CLOs ล่าสุด"
+                    >
+                      {isReanalyzingWeeklyFromClos ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>วิเคราะห์หมวดที่ 5.1 ใหม่ตาม CLOs</span>
+                    </button>
+                  )}
                 {data.teachingAndAssessmentPlan.weeklyPlan.length > 0 && (
                   <button
                     type="button"
@@ -687,6 +839,50 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
                 </button>
               </div>
             </div>
+
+            {(isReanalyzingWeeklyFromClos || reanalyzeWeeklyError || reanalyzeWeeklyNotice) && (
+              <div
+                className={`rounded-xl border px-4 py-3 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  reanalyzeWeeklyError
+                    ? 'bg-red-50/70 border-red-200 text-red-800'
+                    : isReanalyzingWeeklyFromClos
+                      ? 'bg-blue-50/75 border-blue-200 text-slate-800'
+                      : 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  {isReanalyzingWeeklyFromClos ? (
+                    <Loader2 className="w-4 h-4 text-blue-700 animate-spin shrink-0 mt-0.5" />
+                  ) : reanalyzeWeeklyError ? (
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  )}
+                  <div className="leading-relaxed">
+                    {isReanalyzingWeeklyFromClos ? (
+                      <span className="font-medium text-slate-900">
+                        {reanalyzeWeeklyMessage ||
+                          'กำลังวิเคราะห์หมวดที่ 5.1 แผนการสอนรายสัปดาห์และผลลัพธ์การเรียนรู้ (LO) ใหม่ตาม CLOs ที่เพิ่ม/แก้ไข...'}
+                      </span>
+                    ) : reanalyzeWeeklyError ? (
+                      <span className="font-medium">{reanalyzeWeeklyError}</span>
+                    ) : (
+                      <span className="font-medium">{reanalyzeWeeklyNotice}</span>
+                    )}
+                  </div>
+                </div>
+                {reanalyzeWeeklyError && onReanalyzeWeeklyFromClos && !isReanalyzingWeeklyFromClos && (
+                  <button
+                    type="button"
+                    onClick={() => void onReanalyzeWeeklyFromClos(data)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-800 hover:bg-blue-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>ลองวิเคราะห์ใหม่อีกครั้ง</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {onEnsureWeeklyLo && (weeklyLoStats.missingCount > 0 || isEnsuringWeeklyLo || ensureWeeklyLoError) && (
               <div
@@ -744,31 +940,44 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
               </div>
             )}
 
-            {(weeklyLoStats.bloomCount > 0 || weeklyLoStats.recheckCount > 0) && !isEnsuringWeeklyLo && (
-              <div className="rounded-lg border border-blue-200 bg-blue-50/55 px-4 py-2.5 flex items-start gap-2.5 text-xs text-slate-700 leading-relaxed">
-                <Sparkles className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
-                <div>
-                  {weeklyLoStats.recheckCount > 0 && (
-                    <span>
-                      ตรวจสอบ มคอ.3 ซ้ำและพบ LO ประจำสัปดาห์เพิ่มเติม{' '}
-                      <strong className="font-semibold text-slate-900 tabular-nums">
-                        {weeklyLoStats.recheckCount} สัปดาห์
-                      </strong>
-                      {weeklyLoStats.bloomCount > 0 ? ' · ' : ''}
-                    </span>
-                  )}
-                  {weeklyLoStats.bloomCount > 0 && (
-                    <span>
-                      ไม่พบ LO ประจำสัปดาห์ในเอกสารต้นฉบับจำนวน{' '}
-                      <strong className="font-semibold text-slate-900 tabular-nums">
-                        {weeklyLoStats.bloomCount} สัปดาห์
-                      </strong>{' '}
-                      ระบบจึงสร้าง CLO ประจำสัปดาห์โดยอาศัยหลักการ Bloom&apos;s Taxonomy ให้เรียบร้อยแล้ว (สามารถกด &ldquo;แก้ไข&rdquo; เพื่อปรับแต่งได้ทุกสัปดาห์)
-                    </span>
-                  )}
+            {(weeklyLoStats.bloomCount > 0 ||
+              weeklyLoStats.recheckCount > 0 ||
+              weeklyLoStats.cloReanalyzedCount > 0) &&
+              !isEnsuringWeeklyLo &&
+              !isReanalyzingWeeklyFromClos && (
+                <div className="rounded-lg border border-blue-200 bg-blue-50/55 px-4 py-2.5 flex items-start gap-2.5 text-xs text-slate-700 leading-relaxed">
+                  <Sparkles className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
+                  <div>
+                    {weeklyLoStats.cloReanalyzedCount > 0 && (
+                      <span>
+                        วิเคราะห์ข้อมูลหมวดที่ 5.1 ใหม่ให้สอดคล้องกับ CLOs ล่าสุดแล้วจำนวน{' '}
+                        <strong className="font-semibold text-slate-900 tabular-nums">
+                          {weeklyLoStats.cloReanalyzedCount} สัปดาห์
+                        </strong>
+                        {weeklyLoStats.recheckCount > 0 || weeklyLoStats.bloomCount > 0 ? ' · ' : ''}
+                      </span>
+                    )}
+                    {weeklyLoStats.recheckCount > 0 && (
+                      <span>
+                        ตรวจสอบ มคอ.3 ซ้ำและพบ LO ประจำสัปดาห์เพิ่มเติม{' '}
+                        <strong className="font-semibold text-slate-900 tabular-nums">
+                          {weeklyLoStats.recheckCount} สัปดาห์
+                        </strong>
+                        {weeklyLoStats.bloomCount > 0 ? ' · ' : ''}
+                      </span>
+                    )}
+                    {weeklyLoStats.bloomCount > 0 && (
+                      <span>
+                        ไม่พบ LO ประจำสัปดาห์ในเอกสารต้นฉบับจำนวน{' '}
+                        <strong className="font-semibold text-slate-900 tabular-nums">
+                          {weeklyLoStats.bloomCount} สัปดาห์
+                        </strong>{' '}
+                        ระบบจึงสร้าง CLO ประจำสัปดาห์โดยอาศัยหลักการ Bloom&apos;s Taxonomy ให้เรียบร้อยแล้ว (สามารถกด &ldquo;แก้ไข&rdquo; เพื่อปรับแต่งได้ทุกสัปดาห์)
+                      </span>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
             {isAddingWeek && newWeekDraft && (
               <div className="border border-blue-300 bg-blue-50/35 rounded-xl p-5 space-y-4">
@@ -1149,6 +1358,12 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
                           <td className="py-3 px-3">
                             {rowLos.length > 0 ? (
                               <div className="space-y-1.5">
+                                {item.learningOutcomeSource === 'clo_reanalyzed' && (
+                                  <div className="text-[11px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200/80 rounded px-2 py-0.5 w-fit">
+                                    วิเคราะห์ใหม่ตาม CLOs
+                                    {item.bloomTaxonomyLevel ? ` (${item.bloomTaxonomyLevel})` : ''}
+                                  </div>
+                                )}
                                 {item.learningOutcomeSource === 'bloom_generated' && (
                                   <div className="text-[11px] font-medium text-blue-800 bg-blue-50 border border-blue-200/80 rounded px-2 py-0.5 w-fit">
                                     สร้าง CLO ประจำสัปดาห์ (Bloom&apos;s Taxonomy
@@ -1335,34 +1550,290 @@ export const TqfViewer: React.FC<TqfViewerProps> = ({
                   )}
                 </div>
 
-                <div className="mt-6">
-                  <h4 className="text-sm font-semibold text-slate-800">
-                    ผลลัพธ์การเรียนรู้ที่คาดหวังของรายวิชา (CLOs)
-                  </h4>
-                  {filteredClos.length === 0 ? (
-                    <p className="mt-2 text-sm text-slate-500">ไม่พบรายการ CLO ในเอกสาร หรือไม่ตรงกับคำค้นหา</p>
+                <div className="mt-6 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-semibold text-slate-800">
+                        ผลลัพธ์การเรียนรู้ที่คาดหวังของรายวิชา (CLOs)
+                      </h4>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        เมื่อเพิ่ม แก้ไข หรือลบ CLOs ระบบจะวิเคราะห์ข้อมูลในหมวดที่ 5.1 แผนการสอนรายสัปดาห์และผลลัพธ์การเรียนรู้ (LO) ใหม่อีกครั้งโดยอัตโนมัติ
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={openAddCloForm}
+                      disabled={isReanalyzingWeeklyFromClos}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-800 hover:bg-blue-900 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>เพิ่ม CLO</span>
+                    </button>
+                  </div>
+
+                  {(isReanalyzingWeeklyFromClos || reanalyzeWeeklyError || reanalyzeWeeklyNotice) && (
+                    <div
+                      className={`rounded-lg border px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                        reanalyzeWeeklyError
+                          ? 'bg-red-50/70 border-red-200 text-red-800'
+                          : isReanalyzingWeeklyFromClos
+                            ? 'bg-blue-50/75 border-blue-200 text-slate-800'
+                            : 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        {isReanalyzingWeeklyFromClos ? (
+                          <Loader2 className="w-3.5 h-3.5 text-blue-700 animate-spin shrink-0" />
+                        ) : reanalyzeWeeklyError ? (
+                          <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                        ) : (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        )}
+                        <span className="font-medium">
+                          {isReanalyzingWeeklyFromClos
+                            ? reanalyzeWeeklyMessage ||
+                              'กำลังวิเคราะห์หมวดที่ 5.1 ใหม่อีกครั้งตาม CLOs ที่เพิ่ม/แก้ไข...'
+                            : reanalyzeWeeklyError
+                              ? reanalyzeWeeklyError
+                              : reanalyzeWeeklyNotice}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {!isReanalyzingWeeklyFromClos && reanalyzeWeeklyError && onReanalyzeWeeklyFromClos && (
+                          <button
+                            type="button"
+                            onClick={() => void onReanalyzeWeeklyFromClos(data)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-blue-800 hover:bg-blue-900 rounded-md cursor-pointer"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>ลองใหม่</span>
+                          </button>
+                        )}
+                        {!isReanalyzingWeeklyFromClos && !reanalyzeWeeklyError && (
+                          <a
+                            href="#tqf-weekly-lo"
+                            className="inline-flex items-center gap-1 font-semibold text-blue-800 hover:underline whitespace-nowrap"
+                          >
+                            <span>ดูผลหมวดที่ 5.1</span>
+                            <ArrowRight className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {isAddingClo && newCloDraft && (
+                    <div className="border border-blue-300 bg-blue-50/35 rounded-xl p-4 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900">
+                          เพิ่มผลลัพธ์การเรียนรู้ที่คาดหวังของรายวิชา (CLO ใหม่)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={cancelAddCloForm}
+                          className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                          aria-label="ปิดฟอร์มเพิ่ม CLO"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                        <div className="md:col-span-2 space-y-1">
+                          <label className="block text-[11px] font-medium text-slate-600">รหัส CLO</label>
+                          <input
+                            type="text"
+                            value={newCloDraft.code}
+                            onChange={(e) => setNewCloDraft({ ...newCloDraft, code: e.target.value })}
+                            placeholder="CLO 1"
+                            className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                          />
+                        </div>
+                        <div className="md:col-span-6 space-y-1">
+                          <label className="block text-[11px] font-medium text-slate-600">
+                            รายละเอียดผลลัพธ์การเรียนรู้
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={newCloDraft.description}
+                            onChange={(e) =>
+                              setNewCloDraft({ ...newCloDraft, description: e.target.value })
+                            }
+                            placeholder="ระบุผลลัพธ์การเรียนรู้ที่คาดหวังของรายวิชา..."
+                            className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
+                          />
+                        </div>
+                        <div className="md:col-span-2 space-y-1">
+                          <label className="block text-[11px] font-medium text-slate-600">ความเชื่อมโยง PLO</label>
+                          <input
+                            type="text"
+                            value={newCloDraft.ploMapping}
+                            onChange={(e) =>
+                              setNewCloDraft({ ...newCloDraft, ploMapping: e.target.value })
+                            }
+                            placeholder="เช่น PLO 1"
+                            className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                          />
+                        </div>
+                        <div className="md:col-span-2 space-y-1">
+                          <label className="block text-[11px] font-medium text-slate-600">ด้าน / ระดับ</label>
+                          <input
+                            type="text"
+                            value={newCloDraft.domainOrLevel}
+                            onChange={(e) =>
+                              setNewCloDraft({ ...newCloDraft, domainOrLevel: e.target.value })
+                            }
+                            placeholder="เช่น Apply"
+                            className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={cancelAddCloForm}
+                          className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                        >
+                          ยกเลิก
+                        </button>
+                        <button
+                          type="button"
+                          onClick={saveNewClo}
+                          disabled={!newCloDraft.code.trim() && !newCloDraft.description.trim()}
+                          className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-800 hover:bg-blue-900 disabled:opacity-50 rounded-md cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>บันทึกและวิเคราะห์หมวด 5.1 ใหม่</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {filteredClosWithIndex.length === 0 ? (
+                    <p className="mt-2 text-sm text-slate-500">
+                      ไม่พบรายการ CLO ในเอกสาร หรือไม่ตรงกับคำค้นหา (กด &ldquo;เพิ่ม CLO&rdquo; เพื่อสร้างรายการใหม่)
+                    </p>
                   ) : (
-                    <div className="mt-3 overflow-x-auto border border-slate-200 rounded-lg">
+                    <div className="mt-2 overflow-x-auto border border-slate-200 rounded-lg">
                       <table className="w-full text-left border-collapse text-sm">
                         <thead>
                           <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-600">
                             <th className="py-2.5 px-3 w-24 whitespace-nowrap">รหัส CLO</th>
                             <th className="py-2.5 px-3">รายละเอียดผลลัพธ์การเรียนรู้</th>
-                            <th className="py-2.5 px-3 w-44">ความเชื่อมโยง PLO</th>
-                            <th className="py-2.5 px-3 w-44">ด้าน / ระดับการเรียนรู้</th>
+                            <th className="py-2.5 px-3 w-36">ความเชื่อมโยง PLO</th>
+                            <th className="py-2.5 px-3 w-40">ด้าน / ระดับการเรียนรู้</th>
+                            <th className="py-2.5 px-3 w-28 text-right whitespace-nowrap">จัดการ</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                          {filteredClos.map((clo, idx) => (
-                            <tr key={idx} className="hover:bg-slate-50/60 align-top">
-                              <td className="py-2.5 px-3 font-mono text-xs font-medium text-blue-800 tabular-nums whitespace-nowrap">
-                                {clo.code || `CLO ${idx + 1}`}
-                              </td>
-                              <td className="py-2.5 px-3 text-slate-900 leading-relaxed">{clo.description}</td>
-                              <td className="py-2.5 px-3 text-slate-600 text-xs leading-relaxed">{clo.ploMapping || '-'}</td>
-                              <td className="py-2.5 px-3 text-slate-600 text-xs leading-relaxed">{clo.domainOrLevel || '-'}</td>
-                            </tr>
-                          ))}
+                          {filteredClosWithIndex.map(({ item: clo, idx }) => {
+                            const isEditingRow = editingCloIndex === idx && draftClo !== null;
+                            if (isEditingRow && draftClo) {
+                              return (
+                                <tr key={idx} className="bg-blue-50/35 align-top">
+                                  <td className="p-2.5">
+                                    <input
+                                      type="text"
+                                      value={draftClo.code}
+                                      onChange={(e) =>
+                                        setDraftClo({ ...draftClo, code: e.target.value })
+                                      }
+                                      className="w-full px-2 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                    />
+                                  </td>
+                                  <td className="p-2.5">
+                                    <textarea
+                                      rows={2}
+                                      value={draftClo.description}
+                                      onChange={(e) =>
+                                        setDraftClo({ ...draftClo, description: e.target.value })
+                                      }
+                                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700 leading-relaxed"
+                                    />
+                                  </td>
+                                  <td className="p-2.5">
+                                    <input
+                                      type="text"
+                                      value={draftClo.ploMapping}
+                                      onChange={(e) =>
+                                        setDraftClo({ ...draftClo, ploMapping: e.target.value })
+                                      }
+                                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                    />
+                                  </td>
+                                  <td className="p-2.5">
+                                    <input
+                                      type="text"
+                                      value={draftClo.domainOrLevel}
+                                      onChange={(e) =>
+                                        setDraftClo({ ...draftClo, domainOrLevel: e.target.value })
+                                      }
+                                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                                    />
+                                  </td>
+                                  <td className="p-2.5 text-right">
+                                    <div className="flex flex-col gap-1 items-end">
+                                      <button
+                                        type="button"
+                                        onClick={saveEditClo}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-blue-800 rounded-md hover:bg-blue-900 whitespace-nowrap cursor-pointer"
+                                      >
+                                        <Check className="w-3 h-3" />
+                                        <span>บันทึก</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={cancelEditClo}
+                                        className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                                      >
+                                        ยกเลิก
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            }
+
+                            return (
+                              <tr key={idx} className="hover:bg-slate-50/60 align-top">
+                                <td className="py-2.5 px-3 font-mono text-xs font-medium text-blue-800 tabular-nums whitespace-nowrap">
+                                  {clo.code || `CLO ${idx + 1}`}
+                                </td>
+                                <td className="py-2.5 px-3 text-slate-900 leading-relaxed">
+                                  {clo.description}
+                                </td>
+                                <td className="py-2.5 px-3 text-slate-600 text-xs leading-relaxed">
+                                  {clo.ploMapping || '-'}
+                                </td>
+                                <td className="py-2.5 px-3 text-slate-600 text-xs leading-relaxed">
+                                  {clo.domainOrLevel || '-'}
+                                </td>
+                                <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => startEditClo(idx)}
+                                      disabled={isReanalyzingWeeklyFromClos}
+                                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+                                      title="แก้ไข CLO นี้และวิเคราะห์หมวด 5.1 ใหม่"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                      <span>แก้ไข</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteClo(idx)}
+                                      disabled={isReanalyzingWeeklyFromClos}
+                                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-red-700 bg-white border border-slate-200 rounded-md hover:bg-red-50 hover:border-red-200 disabled:opacity-50 transition-colors cursor-pointer"
+                                      title="ลบ CLO นี้และวิเคราะห์หมวด 5.1 ใหม่"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      <span>ลบ</span>
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
