@@ -1,13 +1,17 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  BookOpen,
   Check,
   CheckCircle2,
+  FileDown,
+  FileText,
   Info,
   ListOrdered,
   Loader2,
   Pencil,
   Plus,
+  Printer,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -17,9 +21,15 @@ import {
   X,
 } from 'lucide-react';
 import {
+  createBus22667TemplateStage3Data,
   deriveCloLoSloKsecMatrix,
+  deriveStage3TemplateView,
   formatKsecSummaryLabel,
+  formatShortKsecCode,
   getEffectiveCloLoSloKsecMatrix,
+  getSessionLoItems,
+  syncStage3DataFromTemplate,
+  synthesizeStage3TemplateFromCourseData,
   type Stage3CloEntry,
   type Stage3CloLoSloKsecRow,
   type Stage3KsecAnalysisRow,
@@ -27,10 +37,19 @@ import {
   type Stage3MappingData,
   type Stage3MappingRow,
   type Stage3SloEntry,
+  type Stage3TemplateLoItem,
+  type Stage3TemplateSessionRow,
+  type Stage3TemplateSloItem,
+  type SyllabusExtractedData,
+  type TqfExtractedData,
 } from '../types/studio';
+import { buildStage3Export, downloadWordFile } from '../utils/exportUtils';
 
 interface Stage3MappingViewProps {
   data: Stage3MappingData | null;
+  tqfData?: TqfExtractedData | null;
+  syllabusData?: SyllabusExtractedData | null;
+  courseLabel?: string;
   isGenerating: boolean;
   stageMessage: string;
   error: string | null;
@@ -39,9 +58,11 @@ interface Stage3MappingViewProps {
   onChange: (updated: Stage3MappingData) => void;
 }
 
-type Stage3SubTab = 'relation' | 'ksec' | 'mapping' | 'clo' | 'lo' | 'slo';
+type Stage3SubTab = 'template' | 'relation' | 'ksec' | 'mapping' | 'clo' | 'lo' | 'slo';
 
 type DeletedUndoState =
+  | { kind: 'templateSession'; index: number; item: Stage3TemplateSessionRow; label: string }
+  | { kind: 'templateClo'; index: number; item: { code: string; description: string }; label: string }
   | { kind: 'relation'; index: number; item: Stage3CloLoSloKsecRow; label: string }
   | { kind: 'ksec'; index: number; item: Stage3KsecAnalysisRow; label: string }
   | { kind: 'mapping'; index: number; item: Stage3MappingRow; label: string }
@@ -63,8 +84,25 @@ const KSEC_PRESETS = [
   'C – Character (ด้านลักษณะบุคคล)',
 ];
 
+const SHORT_KSEC_OPTIONS = [
+  'K',
+  'K, S',
+  'K, E',
+  'K, C',
+  'K, S, E',
+  'K, S, C',
+  'K, E, C',
+  'K, S, E, C',
+  'S',
+  'E',
+  'C',
+];
+
 export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
   data,
+  tqfData,
+  syllabusData,
+  courseLabel,
   isGenerating,
   stageMessage,
   error,
@@ -72,8 +110,26 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
   onGenerate,
   onChange,
 }) => {
-  const [activeTab, setActiveTab] = useState<Stage3SubTab>('relation');
+  const [activeTab, setActiveTab] = useState<Stage3SubTab>('template');
   const [lastDeleted, setLastDeleted] = useState<DeletedUndoState | null>(null);
+
+  // Template Document Header Editor
+  const [editingTplHeader, setEditingTplHeader] = useState(false);
+  const [draftTplCourseTitle, setDraftTplCourseTitle] = useState('');
+  const [draftTplTeachingCountLabel, setDraftTplTeachingCountLabel] = useState('');
+  const [draftTplSubtitleNote, setDraftTplSubtitleNote] = useState('');
+
+  // Template Section 1 (CLO Summary) Editor
+  const [editingTplCloIdx, setEditingTplCloIdx] = useState<number | null>(null);
+  const [draftTplClo, setDraftTplClo] = useState<{ code: string; description: string } | null>(null);
+  const [isAddingTplClo, setIsAddingTplClo] = useState(false);
+  const [newTplCloDraft, setNewTplCloDraft] = useState<{ code: string; description: string } | null>(null);
+
+  // Template Section 2 (Session Plan Table) Editor
+  const [editingSessionIdx, setEditingSessionIdx] = useState<number | null>(null);
+  const [draftSession, setDraftSession] = useState<Stage3TemplateSessionRow | null>(null);
+  const [isAddingSession, setIsAddingSession] = useState(false);
+  const [newSessionDraft, setNewSessionDraft] = useState<Stage3TemplateSessionRow | null>(null);
 
   // Course summary inline editor
   const [editingSummary, setEditingSummary] = useState(false);
@@ -160,97 +216,370 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
 
   const ksecRows = data?.ksecAnalysis || [];
   const relationRows = data ? getEffectiveCloLoSloKsecMatrix(data) : [];
+  const templateView = data ? deriveStage3TemplateView(data, courseLabel) : null;
+
+  // Automatically initialize Stage 3 document with all 15 weeks when entering Stage 3 if not yet populated
+  useEffect(() => {
+    if (!isGenerating && !data) {
+      const initialTemplate = synthesizeStage3TemplateFromCourseData(
+        tqfData,
+        syllabusData,
+        null
+      );
+      onChange(initialTemplate);
+    }
+  }, [data, isGenerating, tqfData, syllabusData, onChange]);
+
+  const handleLoadBus22667Template = () => {
+    const preset = createBus22667TemplateStage3Data();
+    onChange(preset);
+    setActiveTab('template');
+  };
+
+  const handleBuildTemplateFromCourse = () => {
+    const synthesized = synthesizeStage3TemplateFromCourseData(tqfData, syllabusData, data);
+    onChange(synthesized);
+    setActiveTab('template');
+  };
 
   const handleCreateManualStage3 = () => {
-    const ts = Date.now();
-    onChange({
-      courseSummary: 'สรุปรายวิชา (สร้างและแก้ไขด้วยตนเอง)',
-      ksecAnalysis: KSEC_PRESETS.map((cat, idx) => ({
-        id: `ksec-${ts}-${idx + 1}`,
-        ksecCategory: cat,
-        cloItems: [],
-        loItems: [],
-        sloItems: [],
-        relatedWeeks: '',
-      })),
-      cloLoSloKsecMatrix: [
-        {
-          id: `rel-${ts}-1`,
-          clo: 'CLO1: ผลลัพธ์การเรียนรู้ระดับรายวิชาข้อที่ 1',
-          lo: 'LO1.1: ผลลัพธ์การเรียนรู้ระดับหน่วยการเรียน',
-          slo: 'SLO1.1: ผลลัพธ์การเรียนรู้เฉพาะรายสัปดาห์',
-          ksecK: true,
-          ksecS: true,
-          ksecE: false,
-          ksecC: false,
-          ksecNote: 'K, S',
-          relatedWeek: 'สัปดาห์ที่ 1',
-          assessmentMethod: 'การอภิปรายและแบบฝึกหัดในชั้นเรียน',
-        },
-      ],
-      clos: [
-        {
-          id: `clo-${ts}-1`,
-          code: 'CLO1',
-          ksecDomain: 'K – Knowledge',
-          description: '',
-          ploMapping: '',
-          weightPercentage: '',
-          assessmentWeeks: '',
-        },
-      ],
-      los: [
-        {
-          id: `lo-${ts}-1`,
-          code: 'LO1',
-          domain: 'K – Knowledge (ด้านความรู้)',
-          ksecCategory: 'K',
-          description: '',
-          relatedCloCodes: 'CLO1',
-        },
-      ],
-      slos: [
-        {
-          id: `slo-${ts}-1`,
-          code: 'SLO1.1',
-          weekNumber: 1,
-          ksecCategory: 'K – Knowledge',
-          bloomLevel: 'เข้าใจ (Understand)',
-          description: '',
-          measurableVerb: 'อธิบาย',
-          relatedLoCodes: 'LO1',
-          isAiDraft: false,
-        },
-      ],
-      mappings: [
-        {
-          id: `map-${ts}-1`,
-          weekNumber: 1,
-          weekLabel: 'สัปดาห์ที่ 1',
-          topic: '',
-          ksecDomains: ['K – ด้านความรู้'],
-          cloItems: ['CLO1'],
-          loItems: ['LO1'],
-          sloItems: ['SLO1.1'],
-          assessmentMethods: [],
-          alignmentNote: '',
-        },
-      ],
-      ksecGapAnalysis: {
-        ethicsCoverageStatus: '',
-        characterCoverageStatus: '',
-        missingDataNotice: '',
-        recommendations: [],
-      },
-      summaryNote: '',
-      generatedAt: new Date().toISOString(),
+    const synthesized = synthesizeStage3TemplateFromCourseData(tqfData, syllabusData, data);
+    onChange(synthesized);
+    setActiveTab('template');
+  };
+
+  const handleDownloadTemplateWord = () => {
+    if (!data) return;
+    const label = templateView?.courseTitle || courseLabel || 'BUS22667 กฎหมายธุรกิจและภาษีอากร';
+    const exported = buildStage3Export(data, label);
+    const safeCourse = label.replace(/[\\/:*?"<>|]+/g, '_').trim();
+    downloadWordFile(exported.html, `${safeCourse}_ตาราง_CLO-LO-SLO-KSEC.doc`);
+  };
+
+  // --- Template Document Editing Helpers ---
+  const commitTemplateUpdate = (
+    nextCloList: Array<{ code: string; description: string }>,
+    nextSessions: Stage3TemplateSessionRow[],
+    headerOpts?: { courseTitle?: string; teachingCountLabel?: string; subtitleNote?: string }
+  ) => {
+    if (!data || !templateView) return;
+    const totalSlos = nextSessions.reduce((sum, s) => sum + (s.sloItems?.length || 0), 0);
+    const autoTeachingLabel = `${nextSessions.length} ครั้ง | ${totalSlos} ผลลัพธ์ย่อย • แผนการจัดการเรียนรู้รายสัปดาห์ (3 วิทยาเขต)`;
+    const synced = syncStage3DataFromTemplate(data, nextCloList, nextSessions, {
+      courseTitle: headerOpts?.courseTitle ?? templateView.courseTitle,
+      teachingCountLabel: headerOpts?.teachingCountLabel ?? autoTeachingLabel,
+      subtitleNote: headerOpts?.subtitleNote ?? templateView.subtitleNote,
     });
+    onChange(synced);
+  };
+
+  const openEditTplHeader = () => {
+    if (!templateView) return;
+    setDraftTplCourseTitle(templateView.courseTitle);
+    setDraftTplTeachingCountLabel(templateView.teachingCountLabel);
+    setDraftTplSubtitleNote(templateView.subtitleNote);
+    setEditingTplHeader(true);
+  };
+
+  const saveEditTplHeader = () => {
+    if (!templateView) return;
+    commitTemplateUpdate(templateView.cloList, templateView.sessionRows, {
+      courseTitle: draftTplCourseTitle.trim() || templateView.courseTitle,
+      teachingCountLabel: draftTplTeachingCountLabel.trim() || templateView.teachingCountLabel,
+      subtitleNote: draftTplSubtitleNote.trim() || templateView.subtitleNote,
+    });
+    setEditingTplHeader(false);
+  };
+
+  // Template CLO CRUD
+  const openAddTplClo = () => {
+    if (!templateView) return;
+    setEditingTplCloIdx(null);
+    setDraftTplClo(null);
+    setNewTplCloDraft({
+      code: `CLO${templateView.cloList.length + 1}`,
+      description: '',
+    });
+    setIsAddingTplClo(true);
+  };
+
+  const saveNewTplClo = () => {
+    if (!templateView || !newTplCloDraft) return;
+    const nextClos = [
+      ...templateView.cloList,
+      {
+        code: newTplCloDraft.code.trim() || `CLO${templateView.cloList.length + 1}`,
+        description: newTplCloDraft.description.trim(),
+      },
+    ];
+    commitTemplateUpdate(nextClos, templateView.sessionRows);
+    setIsAddingTplClo(false);
+    setNewTplCloDraft(null);
+  };
+
+  const startEditTplClo = (idx: number) => {
+    if (!templateView) return;
+    const target = templateView.cloList[idx];
+    if (!target) return;
+    setIsAddingTplClo(false);
+    setNewTplCloDraft(null);
+    setEditingTplCloIdx(idx);
+    setDraftTplClo({ ...target });
+  };
+
+  const saveEditTplClo = () => {
+    if (!templateView || editingTplCloIdx === null || !draftTplClo) return;
+    const nextClos = [...templateView.cloList];
+    const oldCode = nextClos[editingTplCloIdx].code.trim().toUpperCase();
+    const newCode = draftTplClo.code.trim() || nextClos[editingTplCloIdx].code;
+    nextClos[editingTplCloIdx] = {
+      code: newCode,
+      description: draftTplClo.description.trim(),
+    };
+
+    // Update session cloCodes if code changed
+    const nextSessions = templateView.sessionRows.map((s) => {
+      if (oldCode !== newCode.toUpperCase()) {
+        const updatedCodes = s.cloCodes
+          .split(/[,;/\s]+/)
+          .map((t) => (t.trim().toUpperCase() === oldCode ? newCode : t.trim()))
+          .filter(Boolean)
+          .join(', ');
+        return { ...s, cloCodes: updatedCodes || newCode };
+      }
+      return s;
+    });
+
+    commitTemplateUpdate(nextClos, nextSessions);
+    setEditingTplCloIdx(null);
+    setDraftTplClo(null);
+  };
+
+  const removeTplClo = (idx: number) => {
+    if (!templateView) return;
+    const target = templateView.cloList[idx];
+    if (!target) return;
+    setLastDeleted({
+      kind: 'templateClo',
+      index: idx,
+      item: target,
+      label: `${target.code}: ${target.description.slice(0, 40)}`,
+    });
+    const nextClos = templateView.cloList.filter((_, i) => i !== idx);
+    commitTemplateUpdate(nextClos, templateView.sessionRows);
+  };
+
+  // Template Session Row CRUD
+  const openAddSession = () => {
+    if (!templateView) return;
+    setEditingSessionIdx(null);
+    setDraftSession(null);
+    const nextWeek = templateView.sessionRows.length + 1;
+    const defaultClo = templateView.cloList[0]?.code || 'CLO1';
+    setNewSessionDraft({
+      id: `session-${Date.now()}`,
+      weekNumber: nextWeek,
+      contentGroup: '',
+      commonCampusTopics: '',
+      cloCodes: defaultClo,
+      loCode: `LO${nextWeek}`,
+      loDescription: '',
+      loItems: [
+        {
+          id: `lo-${nextWeek}-1-${Date.now()}`,
+          code: `LO${nextWeek}`,
+          description: '',
+        },
+      ],
+      sloItems: [
+        {
+          id: `slo-${nextWeek}-1-${Date.now()}`,
+          code: `SLO${nextWeek}.1`,
+          description: '',
+          ksec: 'K',
+        },
+        {
+          id: `slo-${nextWeek}-2-${Date.now()}`,
+          code: `SLO${nextWeek}.2`,
+          description: '',
+          ksec: 'K, S',
+        },
+        {
+          id: `slo-${nextWeek}-3-${Date.now()}`,
+          code: `SLO${nextWeek}.3`,
+          description: '',
+          ksec: 'K, E',
+        },
+      ],
+    });
+    setIsAddingSession(true);
+  };
+
+  const saveNewSession = () => {
+    if (!templateView || !newSessionDraft) return;
+    const weekNum = Number(newSessionDraft.weekNumber) || templateView.sessionRows.length + 1;
+    const rawLoItems = getSessionLoItems({ ...newSessionDraft, weekNumber: weekNum });
+    const cleanedLos: Stage3TemplateLoItem[] =
+      rawLoItems.length > 0
+        ? rawLoItems.map((lo, idx) => ({
+            id: lo.id || `lo-${weekNum}-${idx + 1}-${Date.now()}`,
+            code:
+              lo.code.trim() ||
+              (rawLoItems.length > 1 ? `LO${weekNum}.${idx + 1}` : `LO${weekNum}`),
+            description: lo.description.trim(),
+          }))
+        : [
+            {
+              id: `lo-${weekNum}-1`,
+              code: `LO${weekNum}`,
+              description: newSessionDraft.loDescription.trim(),
+            },
+          ];
+
+    const cleanedSlos: Stage3TemplateSloItem[] =
+      newSessionDraft.sloItems.length > 0
+        ? newSessionDraft.sloItems.map((slo, idx) => ({
+            id: slo.id || `slo-${weekNum}-${idx + 1}-${Date.now()}`,
+            code: slo.code.trim() || `SLO${weekNum}.${idx + 1}`,
+            description: slo.description.trim(),
+            ksec: formatShortKsecCode(slo.ksec || 'K'),
+          }))
+        : [
+            {
+              id: `slo-${weekNum}-1`,
+              code: `SLO${weekNum}.1`,
+              description: newSessionDraft.commonCampusTopics.trim(),
+              ksec: 'K',
+            },
+          ];
+
+    const sessionRow: Stage3TemplateSessionRow = {
+      ...newSessionDraft,
+      weekNumber: weekNum,
+      contentGroup: newSessionDraft.contentGroup.trim() || `หัวข้อครั้งที่ ${weekNum}`,
+      commonCampusTopics: newSessionDraft.commonCampusTopics.trim(),
+      cloCodes: newSessionDraft.cloCodes.trim() || 'CLO1',
+      loCode: cleanedLos[0].code,
+      loDescription:
+        cleanedLos.length === 1
+          ? cleanedLos[0].description
+          : cleanedLos
+              .map((l) => (l.description ? `${l.code}: ${l.description}` : l.code))
+              .join(' | '),
+      loItems: cleanedLos,
+      sloItems: cleanedSlos,
+    };
+
+    commitTemplateUpdate(templateView.cloList, [...templateView.sessionRows, sessionRow]);
+    setIsAddingSession(false);
+    setNewSessionDraft(null);
+  };
+
+  const startEditSession = (idx: number) => {
+    if (!templateView) return;
+    const target = templateView.sessionRows[idx];
+    if (!target) return;
+    setIsAddingSession(false);
+    setNewSessionDraft(null);
+    setEditingSessionIdx(idx);
+    const loItems = getSessionLoItems(target);
+    setDraftSession({
+      ...target,
+      loItems: loItems.map((lo) => ({ ...lo })),
+      sloItems: target.sloItems.map((slo) => ({ ...slo })),
+    });
+  };
+
+  const saveEditSession = () => {
+    if (!templateView || editingSessionIdx === null || !draftSession) return;
+    const weekNum = Number(draftSession.weekNumber) || editingSessionIdx + 1;
+    const rawLoItems = getSessionLoItems({ ...draftSession, weekNumber: weekNum });
+    const cleanedLos: Stage3TemplateLoItem[] =
+      rawLoItems.length > 0
+        ? rawLoItems.map((lo, idx) => ({
+            id: lo.id || `lo-${weekNum}-${idx + 1}-${Date.now()}`,
+            code:
+              lo.code.trim() ||
+              (rawLoItems.length > 1 ? `LO${weekNum}.${idx + 1}` : `LO${weekNum}`),
+            description: lo.description.trim(),
+          }))
+        : [
+            {
+              id: `lo-${weekNum}-1`,
+              code: `LO${weekNum}`,
+              description: draftSession.loDescription.trim(),
+            },
+          ];
+
+    const nextSessions = [...templateView.sessionRows];
+    nextSessions[editingSessionIdx] = {
+      ...draftSession,
+      weekNumber: weekNum,
+      contentGroup: draftSession.contentGroup.trim(),
+      commonCampusTopics: draftSession.commonCampusTopics.trim(),
+      cloCodes: draftSession.cloCodes.trim() || 'CLO1',
+      loCode: cleanedLos[0].code,
+      loDescription:
+        cleanedLos.length === 1
+          ? cleanedLos[0].description
+          : cleanedLos
+              .map((l) => (l.description ? `${l.code}: ${l.description}` : l.code))
+              .join(' | '),
+      loItems: cleanedLos,
+      sloItems:
+        draftSession.sloItems.length > 0
+          ? draftSession.sloItems.map((slo, sIdx) => ({
+              ...slo,
+              code: slo.code.trim() || `SLO${weekNum}.${sIdx + 1}`,
+              description: slo.description.trim(),
+              ksec: formatShortKsecCode(slo.ksec || 'K'),
+            }))
+          : [
+              {
+                id: `slo-${weekNum}-1`,
+                code: `SLO${weekNum}.1`,
+                description: draftSession.commonCampusTopics.trim(),
+                ksec: 'K',
+              },
+            ],
+    };
+    commitTemplateUpdate(templateView.cloList, nextSessions);
+    setEditingSessionIdx(null);
+    setDraftSession(null);
+  };
+
+  const removeSession = (idx: number) => {
+    if (!templateView) return;
+    const target = templateView.sessionRows[idx];
+    if (!target) return;
+    if (editingSessionIdx === idx) {
+      setEditingSessionIdx(null);
+      setDraftSession(null);
+    } else if (editingSessionIdx !== null && editingSessionIdx > idx) {
+      setEditingSessionIdx(editingSessionIdx - 1);
+    }
+    setLastDeleted({
+      kind: 'templateSession',
+      index: idx,
+      item: target,
+      label: `ครั้งที่ ${target.weekNumber}: ${target.contentGroup}`,
+    });
+    const nextSessions = templateView.sessionRows.filter((_, i) => i !== idx);
+    commitTemplateUpdate(templateView.cloList, nextSessions);
   };
 
   // --- Undo Delete ---
   const handleUndoDelete = () => {
     if (!data || !lastDeleted) return;
-    if (lastDeleted.kind === 'relation') {
+    if (lastDeleted.kind === 'templateSession' && templateView) {
+      const next = [...templateView.sessionRows];
+      next.splice(Math.min(lastDeleted.index, next.length), 0, lastDeleted.item);
+      commitTemplateUpdate(templateView.cloList, next);
+    } else if (lastDeleted.kind === 'templateClo' && templateView) {
+      const next = [...templateView.cloList];
+      next.splice(Math.min(lastDeleted.index, next.length), 0, lastDeleted.item);
+      commitTemplateUpdate(next, templateView.sessionRows);
+    } else if (lastDeleted.kind === 'relation') {
       const next = [...relationRows];
       next.splice(Math.min(lastDeleted.index, next.length), 0, lastDeleted.item);
       onChange({ ...data, cloLoSloKsecMatrix: next });
@@ -937,28 +1266,43 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
   return (
     <div className="space-y-5">
       {/* Header Action Card */}
-      <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4 no-print">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-xs font-semibold text-blue-800">
             <Table2 className="w-4 h-4 text-teal-600" />
-            <span>กรอบมาตรฐานผลลัพธ์การเรียนรู้ 4 ด้าน (KSEC พ.ศ. 2565) · CLO · LO · SLO · Mapping รายสัปดาห์</span>
+            <span>
+              ตารางความสัมพันธ์ CLO – LO – SLO – KSEC (ตามต้นแบบ BUS22667 กฎหมายธุรกิจและภาษีอากร)
+            </span>
           </div>
           <p className="text-sm text-slate-600">
-            วิเคราะห์และเชื่อมโยง CLO, LO และ SLO เข้ากับกรอบ KSEC พร้อมสามารถเพิ่ม ลบ และแก้ไขข้อมูลได้โดยตรงทุกตาราง
+            สร้างเอกสารตามต้นแบบ: <strong>สรุปผลลัพธ์การเรียนรู้ระดับรายวิชา (CLO)</strong> และ{' '}
+            <strong>ตารางแผนการสอนรายครั้ง (15 ครั้ง | 45 ผลลัพธ์ย่อย · 3 วิทยาเขต)</strong> พร้อมแก้ไข เพิ่ม หรือลบได้ทุกจุด
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {!data && !isGenerating && (
-            <button
-              type="button"
-              onClick={handleCreateManualStage3}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>สร้างตารางด้วยตนเอง</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={handleLoadBus22667Template}
+            disabled={isGenerating}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-300 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+            title="โหลดเอกสารต้นแบบ BUS22667 กฎหมายธุรกิจและภาษีอากร (15 ครั้ง | 45 SLO ครบทุกข้อตามไฟล์ PDF ต้นแบบ)"
+          >
+            <BookOpen className="w-3.5 h-3.5 text-teal-700" />
+            <span>โหลดต้นแบบ BUS22667 กฎหมายธุรกิจและภาษีอากร</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleBuildTemplateFromCourse}
+            disabled={isGenerating}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+            title="สร้างเอกสารตารางความสัมพันธ์ CLO – LO – SLO – KSEC ตามต้นแบบทันทีจากข้อมูล มคอ.3 และ Course Schedule"
+          >
+            <FileText className="w-3.5 h-3.5 text-blue-700" />
+            <span>สร้างเอกสารตามต้นแบบจากรายวิชานี้</span>
+          </button>
+
           <button
             type="button"
             onClick={onGenerate}
@@ -968,17 +1312,17 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
             {isGenerating ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                <span>กำลังวิเคราะห์กรอบ KSEC...</span>
+                <span>กำลังสร้างเอกสารตามต้นแบบ...</span>
               </>
             ) : data ? (
               <>
                 <RefreshCw className="w-4 h-4" />
-                <span>วิเคราะห์และสร้างตาราง KSEC ใหม่ด้วย AI</span>
+                <span>วิเคราะห์และสร้างใหม่ด้วย AI</span>
               </>
             ) : (
               <>
                 <Sparkles className="w-4 h-4" />
-                <span>สร้างตาราง KSEC · CLO / LO / SLO & Mapping</span>
+                <span>สร้างตาราง CLO – LO – SLO – KSEC ด้วย AI</span>
               </>
             )}
           </button>
@@ -986,19 +1330,19 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
       </div>
 
       {error && (
-        <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-start gap-2.5 text-xs text-red-800">
+        <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-start gap-2.5 text-xs text-red-800 no-print">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
           <span>{error}</span>
         </div>
       )}
 
       {isGenerating && (
-        <div className="bg-white border border-slate-200 rounded-xl p-8 space-y-5">
+        <div className="bg-white border border-slate-200 rounded-xl p-8 space-y-5 no-print">
           <div className="flex items-center gap-3 text-sm font-medium text-slate-800">
             <Loader2 className="w-5 h-5 animate-spin text-blue-700 shrink-0" />
             <span>
               {stageMessage ||
-                'กำลังวิเคราะห์ CLO, LO, SLO ตามกรอบ KSEC (พ.ศ. 2565) และสร้างตาราง Mapping รายสัปดาห์...'}
+                'กำลังสร้างเอกสารตารางความสัมพันธ์ CLO – LO – SLO – KSEC และตารางแผนการสอนรายครั้งตามต้นแบบ...'}
             </span>
           </div>
           <div className="space-y-3 animate-pulse">
@@ -1010,109 +1354,42 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
       )}
 
       {!isGenerating && !data && (
-        <div className="bg-white border border-dashed border-slate-300 rounded-xl p-10 text-center space-y-3">
-          <p className="text-sm font-medium text-slate-800">
-            ยังไม่ได้สร้างตารางวิเคราะห์ KSEC และ CLO / LO / SLO Mapping
-          </p>
-          <p className="text-xs text-slate-500 max-w-xl mx-auto leading-relaxed">
-            กดปุ่ม &ldquo;สร้างตาราง KSEC · CLO / LO / SLO & Mapping&rdquo; เพื่อให้ AI วิเคราะห์จาก มคอ.3 และ Course Schedule
-            หรือกด &ldquo;สร้างตารางด้วยตนเอง&rdquo; เพื่อเริ่มเพิ่ม แก้ไข และจัดทำตารางเองได้ทันที
-          </p>
+        <div className="bg-white border border-dashed border-slate-300 rounded-xl p-10 text-center space-y-4">
+          <div className="space-y-1.5">
+            <p className="text-sm font-semibold text-slate-800">
+              พร้อมสร้างเอกสาร &ldquo;ตารางความสัมพันธ์ CLO – LO – SLO – KSEC&rdquo; ตามต้นแบบ
+            </p>
+            <p className="text-xs text-slate-500 max-w-2xl mx-auto leading-relaxed">
+              ประกอบด้วย <strong>สรุปผลลัพธ์การเรียนรู้ระดับรายวิชา (CLO)</strong> แยกตาม CLO → LO → SLO (KSEC) และ{' '}
+              <strong>ตารางแผนการสอนรายครั้ง</strong> (ครั้งที่ 1–15 | 45 ผลลัพธ์ย่อย · กลุ่มเนื้อหา · สิ่งที่ทั้ง 3 วิทยาเขตต้องสอนพร้อมกันในสัปดาห์นี้ · CLO · LO · SLO · KSEC)
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleLoadBus22667Template}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-[#1b365d] hover:bg-[#152a4a] rounded-lg transition-colors cursor-pointer"
+            >
+              <BookOpen className="w-4 h-4" />
+              <span>โหลดเอกสารต้นแบบ BUS22667 กฎหมายธุรกิจและภาษีอากร ทันที</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleBuildTemplateFromCourse}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4 text-blue-700" />
+              <span>สร้างเอกสารตามต้นแบบจากข้อมูล มคอ.3 / Course Schedule</span>
+            </button>
+          </div>
         </div>
       )}
 
       {!isGenerating && data && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          {/* 1. ข้อมูลสรุปรายวิชา */}
-          <div className="px-6 py-4 bg-slate-50/70 border-b border-slate-200 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 tabular-nums">
-              <span className="font-semibold text-slate-900">1. ข้อมูลสรุปรายวิชาและภาพรวม KSEC</span>
-              <div className="flex items-center gap-3">
-                <span>
-                  {ksecRows.length > 0 ? `${ksecRows.length} ด้าน KSEC · ` : ''}
-                  {data.clos.length} CLO · {data.los.length} LO · {data.slos.length} SLO ·{' '}
-                  {data.mappings.length} สัปดาห์ Mapping
-                </span>
-                {!isManualEditing && !editingSummary && (
-                  <button
-                    type="button"
-                    onClick={openEditSummary}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
-                  >
-                    <Pencil className="w-3 h-3" />
-                    <span>แก้ไขสรุปรายวิชา</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {isManualEditing ? (
-              <textarea
-                rows={3}
-                value={data.courseSummary}
-                onChange={(e) => onChange({ ...data, courseSummary: e.target.value })}
-                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
-              />
-            ) : editingSummary ? (
-              <div className="space-y-2.5 bg-white border border-blue-200 rounded-lg p-3.5">
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-slate-600">ข้อมูลสรุปรายวิชา</label>
-                  <textarea
-                    rows={3}
-                    value={draftSummary}
-                    onChange={(e) => setDraftSummary(e.target.value)}
-                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:border-blue-700"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-slate-600">
-                    หมายเหตุข้อมูลต้นฉบับ / ร่างโดย AI (ไม่บังคับ)
-                  </label>
-                  <input
-                    type="text"
-                    value={draftMissingNotice}
-                    onChange={(e) => setDraftMissingNotice(e.target.value)}
-                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-blue-700"
-                  />
-                </div>
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setEditingSummary(false)}
-                    className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
-                  >
-                    ยกเลิก
-                  </button>
-                  <button
-                    type="button"
-                    onClick={saveEditSummary}
-                    className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-800 rounded-md hover:bg-blue-900 cursor-pointer"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>บันทึก</span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
-                {data.courseSummary || <span className="text-slate-400">ยังไม่ได้ระบุข้อมูลสรุปรายวิชา</span>}
-              </p>
-            )}
-
-            {!editingSummary && data.ksecGapAnalysis?.missingDataNotice && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 flex items-start gap-2 text-xs text-amber-900 leading-relaxed">
-                <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                <div>
-                  <span className="font-semibold">หมายเหตุข้อมูลจากเอกสารต้นฉบับ / ร่างโดย AI: </span>
-                  <span>{data.ksecGapAnalysis.missingDataNotice}</span>
-                </div>
-              </div>
-            )}
-          </div>
-
           {/* Undo Bar */}
           {lastDeleted && (
-            <div className="mx-6 mt-4 px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-3 text-xs text-slate-700">
+            <div className="mx-6 mt-4 px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-3 text-xs text-slate-700 no-print">
               <span>
                 ลบรายการ <strong className="font-semibold text-slate-900">{lastDeleted.label}</strong> ออกแล้ว
               </span>
@@ -1138,11 +1415,15 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
           )}
 
           {/* Sub-Tabs aligned with Output Format */}
-          <div className="px-6 pt-3 border-b border-slate-200 flex flex-wrap gap-1 bg-white">
+          <div className="px-6 pt-3 border-b border-slate-200 flex flex-wrap gap-1 bg-slate-50/70 no-print">
             {[
               {
+                id: 'template' as const,
+                label: `1. เอกสารตามต้นแบบ CLO – LO – SLO – KSEC (${templateView?.totalSessions || 15} ครั้ง | ${templateView?.totalSlos || 45} SLO)`,
+              },
+              {
                 id: 'relation' as const,
-                label: `2. ตารางความสัมพันธ์ CLO – LO – SLO – KSEC (${relationRows.length})`,
+                label: `2. ตารางเมทริกซ์ CLO – LO – SLO – KSEC (${relationRows.length})`,
               },
               { id: 'ksec' as const, label: `3. ตารางวิเคราะห์ KSEC (${ksecRows.length})` },
               {
@@ -1159,7 +1440,7 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
                 onClick={() => setActiveTab(tab.id)}
                 className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer tabular-nums ${
                   activeTab === tab.id
-                    ? 'border-blue-800 text-blue-800'
+                    ? 'border-[#1b365d] text-[#1b365d] bg-white rounded-t-lg'
                     : 'border-transparent text-slate-500 hover:text-slate-800'
                 }`}
               >
@@ -1167,6 +1448,1090 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
               </button>
             ))}
           </div>
+
+          {/* ================= TAB: EXACT TEMPLATE DOCUMENT (BUS22667 CLO-LO-SLO-KSEC) ================= */}
+          {activeTab === 'template' && templateView && (
+            <div className="p-6 sm:p-8 space-y-8 bg-white">
+              {/* Top Document Toolbar (No-Print) */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200 no-print">
+                <div className="flex items-center gap-2 text-xs text-slate-600">
+                  <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-[#1b365d]/10 text-[#1b365d] font-semibold">
+                    รูปแบบเอกสารต้นแบบ PDF
+                  </span>
+                  <span>
+                    สามารถคลิก <strong>แก้ไข / เพิ่ม / ลบ</strong> หัวเอกสาร, CLO, และตารางแผนการสอนรายครั้งได้โดยตรง
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={openEditTplHeader}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5 text-slate-600" />
+                    <span>แก้ไขชื่อวิชา / คำอธิบายหัวเอกสาร</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadTemplateWord}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-[#1b365d] hover:bg-[#152a4a] rounded-lg cursor-pointer"
+                  >
+                    <FileDown className="w-3.5 h-3.5" />
+                    <span>ดาวน์โหลดเอกสาร Word (.doc) ตามต้นแบบ</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5 text-slate-600" />
+                    <span>พิมพ์ / บันทึก PDF</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Document Header matching Page 1 of BUS22667 PDF */}
+              <div className="space-y-3">
+                {/* 1. ตารางความสัมพันธ์ CLO – LO – SLO – KSEC */}
+                <div className="border-b-2 border-[#4a7ebb] pb-2.5">
+                  <h2 className="text-2xl sm:text-[26px] font-normal text-slate-700 tracking-tight">
+                    ตารางความสัมพันธ์ CLO – LO – SLO – KSEC
+                  </h2>
+                </div>
+
+                {editingTplHeader ? (
+                  <div className="bg-blue-50/40 border border-blue-200 rounded-xl p-4 space-y-3 no-print">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <div className="space-y-1">
+                        <label className="block text-xs font-medium text-slate-700">
+                          2. ชื่อวิชา (รหัสและชื่อรายวิชา)
+                        </label>
+                        <input
+                          type="text"
+                          value={draftTplCourseTitle}
+                          onChange={(e) => setDraftTplCourseTitle(e.target.value)}
+                          placeholder="เช่น BUS22667 กฎหมายธุรกิจและภาษีอากร"
+                          className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="block text-xs font-medium text-slate-700">
+                          3. จำนวนการสอน
+                        </label>
+                        <input
+                          type="text"
+                          value={draftTplTeachingCountLabel}
+                          onChange={(e) => setDraftTplTeachingCountLabel(e.target.value)}
+                          placeholder="15 ครั้ง | 45 ผลลัพธ์ย่อย • แผนการจัดการเรียนรู้รายสัปดาห์ (3 วิทยาเขต)"
+                          className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="block text-xs font-medium text-slate-700">
+                          คำอธิบายใต้บรรทัดจำนวนการสอน
+                        </label>
+                        <input
+                          type="text"
+                          value={draftTplSubtitleNote}
+                          onChange={(e) => setDraftTplSubtitleNote(e.target.value)}
+                          className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingTplHeader(false)}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                      >
+                        ยกเลิก
+                      </button>
+                      <button
+                        type="button"
+                        onClick={saveEditTplHeader}
+                        className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-medium text-white bg-[#1b365d] rounded-md hover:bg-[#152a4a] cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>บันทึกหัวเอกสาร</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 pt-0.5">
+                    {/* 2. ชื่อวิชา */}
+                    <p className="text-sm italic text-[#5a7a9e] font-medium">
+                      {templateView.courseTitle}
+                    </p>
+                    {/* 3. จำนวนการสอน */}
+                    <p className="text-sm text-slate-800 tabular-nums">
+                      {templateView.teachingCountLabel.includes('•') ? (
+                        <>
+                          {templateView.teachingCountLabel.split('•')[0]}
+                          <span className="text-[#366092] font-medium">
+                            • {templateView.teachingCountLabel.split('•').slice(1).join('•').trim()}
+                          </span>
+                        </>
+                      ) : (
+                        templateView.teachingCountLabel
+                      )}
+                    </p>
+                    <p className="text-sm text-slate-700">{templateView.subtitleNote}</p>
+                  </div>
+                )}
+              </div>
+
+              {/* 4. SECTION 1: สรุปผลลัพธ์การเรียนรู้ระดับรายวิชา (CLO) (Pages 1–2 of PDF) */}
+              <div className="space-y-4 pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-1">
+                    <h3 className="text-lg font-bold text-[#366092]">
+                      สรุปผลลัพธ์การเรียนรู้ระดับรายวิชา (CLO)
+                    </h3>
+                    <p className="text-sm text-slate-700">
+                      รหัส KSEC ในวงเล็บเป็นของ SLO ข้อนั้น หาก LO รองรับหลาย CLO จะแสดงใต้ CLO ที่เกี่ยวข้องทุกข้อ
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={openAddTplClo}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1b365d] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer no-print"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>เพิ่ม CLO</span>
+                  </button>
+                </div>
+
+                {isAddingTplClo && newTplCloDraft && (
+                  <div className="bg-blue-50/40 border border-blue-200 rounded-xl p-4 space-y-3 no-print">
+                    <div className="text-xs font-semibold text-slate-900">เพิ่ม CLO ใหม่</div>
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                      <div className="md:col-span-2 space-y-1">
+                        <label className="block text-[11px] font-medium text-slate-600">รหัส CLO</label>
+                        <input
+                          type="text"
+                          value={newTplCloDraft.code}
+                          onChange={(e) => setNewTplCloDraft({ ...newTplCloDraft, code: e.target.value })}
+                          placeholder="CLO4"
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+                      <div className="md:col-span-10 space-y-1">
+                        <label className="block text-[11px] font-medium text-slate-600">
+                          คำอธิบายผลลัพธ์การเรียนรู้ระดับรายวิชา (CLO)
+                        </label>
+                        <input
+                          type="text"
+                          value={newTplCloDraft.description}
+                          onChange={(e) =>
+                            setNewTplCloDraft({ ...newTplCloDraft, description: e.target.value })
+                          }
+                          placeholder="เช่น วิเคราะห์และประยุกต์ใช้หลักเกณฑ์..."
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsAddingTplClo(false);
+                          setNewTplCloDraft(null);
+                        }}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                      >
+                        ยกเลิก
+                      </button>
+                      <button
+                        type="button"
+                        onClick={saveNewTplClo}
+                        className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-medium text-white bg-[#1b365d] rounded-md hover:bg-[#152a4a] cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>บันทึก CLO</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-5">
+                  {templateView.cloSummaryGroups.map((group, cloIdx) => (
+                    <div key={group.cloCode || cloIdx} className="space-y-2">
+                      {editingTplCloIdx === cloIdx && draftTplClo ? (
+                        <div className="bg-blue-50/40 border border-blue-200 rounded-lg p-3 space-y-2.5 no-print">
+                          <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
+                            <div className="md:col-span-2">
+                              <input
+                                type="text"
+                                value={draftTplClo.code}
+                                onChange={(e) => setDraftTplClo({ ...draftTplClo, code: e.target.value })}
+                                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md font-semibold"
+                              />
+                            </div>
+                            <div className="md:col-span-10">
+                              <input
+                                type="text"
+                                value={draftTplClo.description}
+                                onChange={(e) =>
+                                  setDraftTplClo({ ...draftTplClo, description: e.target.value })
+                                }
+                                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                              />
+                            </div>
+                          </div>
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingTplCloIdx(null);
+                                setDraftTplClo(null);
+                              }}
+                              className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md cursor-pointer"
+                            >
+                              ยกเลิก
+                            </button>
+                            <button
+                              type="button"
+                              onClick={saveEditTplClo}
+                              className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-white bg-[#1b365d] rounded-md cursor-pointer"
+                            >
+                              <Check className="w-3 h-3" />
+                              <span>บันทึก</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-start justify-between gap-2 group">
+                          <div className="text-[15px] text-slate-900 leading-relaxed">
+                            <strong className="font-bold">{group.cloCode}:</strong>{' '}
+                            <span>{group.cloDescription}</span>
+                          </div>
+                          <div className="inline-flex items-center gap-1 shrink-0 opacity-85 group-hover:opacity-100 no-print">
+                            <button
+                              type="button"
+                              onClick={() => startEditTplClo(cloIdx)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-slate-600 bg-white hover:bg-slate-100 border border-slate-200 rounded cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>แก้ไข</span>
+                            </button>
+                            {templateView.cloList.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => removeTplClo(cloIdx)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-red-700 bg-white hover:bg-red-50 border border-slate-200 rounded cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>ลบ</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {group.loItems.length === 0 ? (
+                        <p className="pl-7 text-xs text-slate-400 italic">
+                          (ยังไม่มี LO ที่เชื่อมโยงกับ {group.cloCode} — สามารถระบุรหัส {group.cloCode} ในช่อง CLO ของตารางแผนการสอนรายครั้งด้านล่าง)
+                        </p>
+                      ) : (
+                        <ol className="pl-7 space-y-2 list-none">
+                          {group.loItems.map((lo, loIdx) => (
+                            <li key={`${group.cloCode}-${lo.loCode}-${loIdx}`} className="space-y-1 text-sm text-slate-800">
+                              <div className="leading-relaxed">
+                                <span className="inline-block w-6 text-slate-700 tabular-nums">
+                                  {loIdx + 1}.
+                                </span>
+                                <span>
+                                  {lo.loCode}: {lo.loDescription}
+                                </span>
+                              </div>
+                              <div className="pl-8 text-slate-800 leading-relaxed flex items-start gap-2">
+                                <span className="text-[10px] leading-5 text-slate-900">●</span>
+                                <span>{lo.sloBulletLine}</span>
+                              </div>
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* 5. SECTION 2: ตารางแผนการสอนรายครั้ง (ครบทุก 15 สัปดาห์ · Pages 3–6 of PDF) */}
+              <div className="space-y-3 pt-4 border-t border-slate-200">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <h3 className="text-lg font-bold text-[#366092]">ตารางแผนการสอนรายครั้ง</h3>
+                    <p className="text-xs text-slate-500 no-print">
+                      แสดงครบทุกสัปดาห์ ({templateView.totalSessions} ครั้ง | {templateView.totalSlos} ผลลัพธ์ย่อย) · รองรับ CLO, LO (มีรายข้อได้), SLO (มีรายข้อได้) และ KSEC (มีรายข้อได้)
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 no-print">
+                    {templateView.sessionRows.length < 15 && (
+                      <button
+                        type="button"
+                        onClick={handleBuildTemplateFromCourse}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-300 rounded-lg cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5 text-teal-700" />
+                        <span>สร้างให้ครบ 15 สัปดาห์</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={openAddSession}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#1b365d] hover:bg-[#152a4a] rounded-lg cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>เพิ่มครั้งที่สอน</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Add New Session Form */}
+                {isAddingSession && newSessionDraft && (
+                  <div className="bg-blue-50/40 border border-blue-300 rounded-xl p-4 space-y-3 no-print">
+                    <div className="flex items-center justify-between">
+                      <h4 className="text-xs font-semibold text-slate-900">
+                        เพิ่มแถวครั้งที่สอนใหม่ในตารางแผนการสอนรายครั้ง
+                      </h4>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsAddingSession(false);
+                          setNewSessionDraft(null);
+                        }}
+                        className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                      <div className="md:col-span-2 space-y-1">
+                        <label className="block text-[11px] font-medium text-slate-600">ครั้งที่</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={30}
+                          value={newSessionDraft.weekNumber}
+                          onChange={(e) =>
+                            setNewSessionDraft({
+                              ...newSessionDraft,
+                              weekNumber: Number(e.target.value) || 1,
+                            })
+                          }
+                          className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-center"
+                        />
+                      </div>
+                      <div className="md:col-span-4 space-y-1">
+                        <label className="block text-[11px] font-medium text-slate-600">
+                          กลุ่มเนื้อหา (คำอธิบายรายวิชาหลัก)
+                        </label>
+                        <input
+                          type="text"
+                          value={newSessionDraft.contentGroup}
+                          onChange={(e) =>
+                            setNewSessionDraft({ ...newSessionDraft, contentGroup: e.target.value })
+                          }
+                          placeholder="เช่น ภาษีเงินได้บุคคลธรรมดา"
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+                      <div className="md:col-span-4 space-y-1">
+                        <label className="block text-[11px] font-medium text-slate-600">
+                          สิ่งที่ทั้ง 3 วิทยาเขตต้องสอนพร้อมกันในสัปดาห์นี้
+                        </label>
+                        <input
+                          type="text"
+                          value={newSessionDraft.commonCampusTopics}
+                          onChange={(e) =>
+                            setNewSessionDraft({
+                              ...newSessionDraft,
+                              commonCampusTopics: e.target.value,
+                            })
+                          }
+                          placeholder="เช่น การคำนวณภาษีเงินได้บุคคลธรรมดาและแนวคิดการวางแผนภาษี"
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+                      <div className="md:col-span-2 space-y-1">
+                        <label className="block text-[11px] font-medium text-slate-600">
+                          CLO (ระบุหลายข้อได้)
+                        </label>
+                        <input
+                          type="text"
+                          value={newSessionDraft.cloCodes}
+                          onChange={(e) =>
+                            setNewSessionDraft({ ...newSessionDraft, cloCodes: e.target.value })
+                          }
+                          placeholder="CLO1, CLO2"
+                          className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-center"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Itemized LO List (มีรายข้อก็ได้) */}
+                    <div className="space-y-2 pt-1 border-t border-blue-200/70">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] font-semibold text-slate-700">
+                          รายการผลลัพธ์การเรียนรู้ประจำสัปดาห์ (LO — มีรายข้อก็ได้)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const currentLos = getSessionLoItems(newSessionDraft);
+                            const nextIdx = currentLos.length + 1;
+                            const updatedLos: Stage3TemplateLoItem[] = [
+                              ...currentLos.map((lo, idx) =>
+                                currentLos.length === 1 && lo.code === `LO${newSessionDraft.weekNumber}`
+                                  ? { ...lo, code: `LO${newSessionDraft.weekNumber}.${idx + 1}` }
+                                  : lo
+                              ),
+                              {
+                                id: `lo-${newSessionDraft.weekNumber}-${nextIdx}-${Date.now()}`,
+                                code: `LO${newSessionDraft.weekNumber}.${nextIdx}`,
+                                description: '',
+                              },
+                            ];
+                            setNewSessionDraft({
+                              ...newSessionDraft,
+                              loItems: updatedLos,
+                              loCode: updatedLos[0].code,
+                              loDescription: updatedLos[0].description,
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-800 bg-white border border-blue-200 rounded hover:bg-blue-50 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>เพิ่มข้อ LO (มีรายข้อได้)</span>
+                        </button>
+                      </div>
+
+                      {getSessionLoItems(newSessionDraft).map((loItem, lIdx, loArr) => (
+                        <div key={loItem.id || lIdx} className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+                          <div className="md:col-span-2">
+                            <input
+                              type="text"
+                              value={loItem.code}
+                              onChange={(e) => {
+                                const next = [...loArr];
+                                next[lIdx] = { ...next[lIdx], code: e.target.value };
+                                setNewSessionDraft({
+                                  ...newSessionDraft,
+                                  loItems: next,
+                                  loCode: next[0]?.code || `LO${newSessionDraft.weekNumber}`,
+                                  loDescription: next[0]?.description || '',
+                                });
+                              }}
+                              placeholder={loArr.length > 1 ? `LO${newSessionDraft.weekNumber}.${lIdx + 1}` : `LO${newSessionDraft.weekNumber}`}
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md font-medium"
+                            />
+                          </div>
+                          <div className="md:col-span-9">
+                            <input
+                              type="text"
+                              value={loItem.description}
+                              onChange={(e) => {
+                                const next = [...loArr];
+                                next[lIdx] = { ...next[lIdx], description: e.target.value };
+                                setNewSessionDraft({
+                                  ...newSessionDraft,
+                                  loItems: next,
+                                  loCode: next[0]?.code || `LO${newSessionDraft.weekNumber}`,
+                                  loDescription: next[0]?.description || '',
+                                });
+                              }}
+                              placeholder="คำอธิบาย LO..."
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                            />
+                          </div>
+                          <div className="md:col-span-1 text-right">
+                            {loArr.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = loArr.filter((_, i) => i !== lIdx);
+                                  setNewSessionDraft({
+                                    ...newSessionDraft,
+                                    loItems: next,
+                                    loCode: next[0]?.code || `LO${newSessionDraft.weekNumber}`,
+                                    loDescription: next[0]?.description || '',
+                                  });
+                                }}
+                                className="p-1.5 text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                                title="ลบ LO ข้อนี้"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Itemized SLO & KSEC List (มีรายข้อก็ได้) */}
+                    <div className="space-y-2 pt-1 border-t border-blue-200/70">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] font-semibold text-slate-700">
+                          รายการผลลัพธ์การเรียนรู้ย่อย (SLO — มีรายข้อก็ได้) และ KSEC (มีรายข้อก็ได้) ประจำครั้งที่ {newSessionDraft.weekNumber}
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setNewSessionDraft({
+                              ...newSessionDraft,
+                              sloItems: [
+                                ...newSessionDraft.sloItems,
+                                {
+                                  id: `slo-${Date.now()}-${newSessionDraft.sloItems.length + 1}`,
+                                  code: `SLO${newSessionDraft.weekNumber}.${newSessionDraft.sloItems.length + 1}`,
+                                  description: '',
+                                  ksec: 'K',
+                                },
+                              ],
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-800 bg-white border border-blue-200 rounded hover:bg-blue-50 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>เพิ่มข้อย่อย SLO &amp; KSEC</span>
+                        </button>
+                      </div>
+
+                      {newSessionDraft.sloItems.map((slo, sIdx) => (
+                        <div key={slo.id || sIdx} className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+                          <div className="md:col-span-2">
+                            <input
+                              type="text"
+                              value={slo.code}
+                              onChange={(e) => {
+                                const next = [...newSessionDraft.sloItems];
+                                next[sIdx] = { ...next[sIdx], code: e.target.value };
+                                setNewSessionDraft({ ...newSessionDraft, sloItems: next });
+                              }}
+                              placeholder={`SLO${newSessionDraft.weekNumber}.${sIdx + 1}`}
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                            />
+                          </div>
+                          <div className="md:col-span-7">
+                            <input
+                              type="text"
+                              value={slo.description}
+                              onChange={(e) => {
+                                const next = [...newSessionDraft.sloItems];
+                                next[sIdx] = { ...next[sIdx], description: e.target.value };
+                                setNewSessionDraft({ ...newSessionDraft, sloItems: next });
+                              }}
+                              placeholder="คำอธิบาย SLO..."
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                            />
+                          </div>
+                          <div className="md:col-span-2">
+                            <input
+                              type="text"
+                              list="short-ksec-datalist"
+                              value={slo.ksec}
+                              onChange={(e) => {
+                                const next = [...newSessionDraft.sloItems];
+                                next[sIdx] = { ...next[sIdx], ksec: e.target.value };
+                                setNewSessionDraft({ ...newSessionDraft, sloItems: next });
+                              }}
+                              placeholder="เช่น K, S"
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-center"
+                            />
+                          </div>
+                          <div className="md:col-span-1 text-right">
+                            {newSessionDraft.sloItems.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setNewSessionDraft({
+                                    ...newSessionDraft,
+                                    sloItems: newSessionDraft.sloItems.filter((_, i) => i !== sIdx),
+                                  })
+                                }
+                                className="p-1.5 text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                                title="ลบ SLO ข้อนี้"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="flex justify-end gap-2 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsAddingSession(false);
+                          setNewSessionDraft(null);
+                        }}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                      >
+                        ยกเลิก
+                      </button>
+                      <button
+                        type="button"
+                        onClick={saveNewSession}
+                        className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-medium text-white bg-[#1b365d] rounded-md hover:bg-[#152a4a] cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>บันทึกครั้งที่สอน</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <datalist id="short-ksec-datalist">
+                  {SHORT_KSEC_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt} />
+                  ))}
+                </datalist>
+
+                {/* Exact 7-Column Navy Table matching Pages 3-6 of BUS22667 PDF */}
+                <div className="overflow-x-auto border border-slate-700">
+                  <table className="w-full text-left border-collapse text-xs sm:text-[13px]">
+                    <thead>
+                      <tr className="bg-[#1b365d] text-white font-semibold">
+                        <th className="py-3 px-2.5 border border-slate-700 text-center w-14">ครั้งที่</th>
+                        <th className="py-3 px-3 border border-slate-700 w-44">
+                          <div>กลุ่มเนื้อหา</div>
+                          <div className="font-normal text-[11px] text-slate-200">(คำอธิบายรายวิชาหลัก)</div>
+                        </th>
+                        <th className="py-3 px-3 border border-slate-700 min-w-56">
+                          สิ่งที่ทั้ง 3 วิทยาเขตต้องสอนพร้อมกันในสัปดาห์นี้
+                        </th>
+                        <th className="py-3 px-2.5 border border-slate-700 text-center w-20">CLO</th>
+                        <th className="py-3 px-3 border border-slate-700 w-52">LO</th>
+                        <th className="py-3 px-3 border border-slate-700 min-w-64">SLO</th>
+                        <th className="py-3 px-2.5 border border-slate-700 text-center w-20">KSEC</th>
+                        <th className="py-3 px-2.5 border border-slate-700 text-center w-24 no-print">จัดการ</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {templateView.sessionRows.map((session, sIdx) => {
+                        const isEditingThis = editingSessionIdx === sIdx && draftSession !== null;
+
+                        if (isEditingThis && draftSession) {
+                          const draftLos = getSessionLoItems(draftSession);
+                          return (
+                            <tr key={session.id || sIdx} className="bg-blue-50/40 align-top no-print">
+                              <td colSpan={8} className="p-4 border border-slate-400 space-y-3">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-xs font-bold text-[#1b365d]">
+                                    แก้ไขข้อมูลครั้งที่ {draftSession.weekNumber}
+                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingSessionIdx(null);
+                                        setDraftSession(null);
+                                      }}
+                                      className="px-3 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                                    >
+                                      ยกเลิก
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={saveEditSession}
+                                      className="inline-flex items-center gap-1 px-3.5 py-1 text-xs font-medium text-white bg-[#1b365d] rounded-md hover:bg-[#152a4a] cursor-pointer"
+                                    >
+                                      <Check className="w-3.5 h-3.5" />
+                                      <span>บันทึกการแก้ไข</span>
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                                  <div className="md:col-span-2 space-y-1">
+                                    <label className="block text-[11px] font-medium text-slate-600">ครั้งที่</label>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={30}
+                                      value={draftSession.weekNumber}
+                                      onChange={(e) =>
+                                        setDraftSession({
+                                          ...draftSession,
+                                          weekNumber: Number(e.target.value) || 1,
+                                        })
+                                      }
+                                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-center"
+                                    />
+                                  </div>
+                                  <div className="md:col-span-4 space-y-1">
+                                    <label className="block text-[11px] font-medium text-slate-600">
+                                      กลุ่มเนื้อหา (คำอธิบายรายวิชาหลัก)
+                                    </label>
+                                    <textarea
+                                      rows={2}
+                                      value={draftSession.contentGroup}
+                                      onChange={(e) =>
+                                        setDraftSession({
+                                          ...draftSession,
+                                          contentGroup: e.target.value,
+                                        })
+                                      }
+                                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                                    />
+                                  </div>
+                                  <div className="md:col-span-4 space-y-1">
+                                    <label className="block text-[11px] font-medium text-slate-600">
+                                      สิ่งที่ทั้ง 3 วิทยาเขตต้องสอนพร้อมกันในสัปดาห์นี้
+                                    </label>
+                                    <textarea
+                                      rows={2}
+                                      value={draftSession.commonCampusTopics}
+                                      onChange={(e) =>
+                                        setDraftSession({
+                                          ...draftSession,
+                                          commonCampusTopics: e.target.value,
+                                        })
+                                      }
+                                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                                    />
+                                  </div>
+                                  <div className="md:col-span-2 space-y-1">
+                                    <label className="block text-[11px] font-medium text-slate-600">
+                                      CLO (ระบุหลายข้อได้)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={draftSession.cloCodes}
+                                      onChange={(e) =>
+                                        setDraftSession({
+                                          ...draftSession,
+                                          cloCodes: e.target.value,
+                                        })
+                                      }
+                                      placeholder="CLO1, CLO2"
+                                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-center"
+                                    />
+                                  </div>
+                                </div>
+
+                                {/* Itemized LO Editor */}
+                                <div className="space-y-2 pt-1 border-t border-blue-200/70">
+                                  <div className="flex items-center justify-between">
+                                    <span className="text-[11px] font-semibold text-slate-700">
+                                      ผลลัพธ์การเรียนรู้ประจำสัปดาห์ (LO — มีรายข้อก็ได้ · {draftLos.length} ข้อ)
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const nextIdx = draftLos.length + 1;
+                                        const updatedLos: Stage3TemplateLoItem[] = [
+                                          ...draftLos.map((lo, idx) =>
+                                            draftLos.length === 1 &&
+                                            lo.code === `LO${draftSession.weekNumber}`
+                                              ? {
+                                                  ...lo,
+                                                  code: `LO${draftSession.weekNumber}.${idx + 1}`,
+                                                }
+                                              : lo
+                                          ),
+                                          {
+                                            id: `lo-${draftSession.weekNumber}-${nextIdx}-${Date.now()}`,
+                                            code: `LO${draftSession.weekNumber}.${nextIdx}`,
+                                            description: '',
+                                          },
+                                        ];
+                                        setDraftSession({
+                                          ...draftSession,
+                                          loItems: updatedLos,
+                                          loCode: updatedLos[0].code,
+                                          loDescription: updatedLos[0].description,
+                                        });
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-800 bg-white border border-blue-200 rounded hover:bg-blue-50 cursor-pointer"
+                                    >
+                                      <Plus className="w-3 h-3" />
+                                      <span>เพิ่มข้อ LO (มีรายข้อได้)</span>
+                                    </button>
+                                  </div>
+
+                                  {draftLos.map((loItem, lIdx) => (
+                                    <div
+                                      key={loItem.id || lIdx}
+                                      className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center"
+                                    >
+                                      <div className="md:col-span-2">
+                                        <input
+                                          type="text"
+                                          value={loItem.code}
+                                          onChange={(e) => {
+                                            const next = [...draftLos];
+                                            next[lIdx] = { ...next[lIdx], code: e.target.value };
+                                            setDraftSession({
+                                              ...draftSession,
+                                              loItems: next,
+                                              loCode: next[0]?.code || `LO${draftSession.weekNumber}`,
+                                              loDescription: next[0]?.description || '',
+                                            });
+                                          }}
+                                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md font-medium"
+                                        />
+                                      </div>
+                                      <div className="md:col-span-9">
+                                        <input
+                                          type="text"
+                                          value={loItem.description}
+                                          onChange={(e) => {
+                                            const next = [...draftLos];
+                                            next[lIdx] = {
+                                              ...next[lIdx],
+                                              description: e.target.value,
+                                            };
+                                            setDraftSession({
+                                              ...draftSession,
+                                              loItems: next,
+                                              loCode: next[0]?.code || `LO${draftSession.weekNumber}`,
+                                              loDescription: next[0]?.description || '',
+                                            });
+                                          }}
+                                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                                        />
+                                      </div>
+                                      <div className="md:col-span-1 text-right">
+                                        {draftLos.length > 1 && (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              const next = draftLos.filter((_, i) => i !== lIdx);
+                                              setDraftSession({
+                                                ...draftSession,
+                                                loItems: next,
+                                                loCode: next[0]?.code || `LO${draftSession.weekNumber}`,
+                                                loDescription: next[0]?.description || '',
+                                              });
+                                            }}
+                                            className="p-1.5 text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                                            title="ลบ LO ข้อนี้"
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+
+                                {/* Itemized SLO & KSEC Editor */}
+                                <div className="space-y-2 pt-1 border-t border-blue-200/70">
+                                  <div className="flex items-center justify-between">
+                                    <span className="text-[11px] font-semibold text-slate-700">
+                                      ผลลัพธ์การเรียนรู้ย่อย (SLO — มีรายข้อก็ได้) และรหัส KSEC (มีรายข้อก็ได้ · {draftSession.sloItems.length} ข้อ)
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setDraftSession({
+                                          ...draftSession,
+                                          sloItems: [
+                                            ...draftSession.sloItems,
+                                            {
+                                              id: `slo-${draftSession.weekNumber}-${draftSession.sloItems.length + 1}-${Date.now()}`,
+                                              code: `SLO${draftSession.weekNumber}.${draftSession.sloItems.length + 1}`,
+                                              description: '',
+                                              ksec: 'K',
+                                            },
+                                          ],
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-800 bg-white border border-blue-200 rounded hover:bg-blue-50 cursor-pointer"
+                                    >
+                                      <Plus className="w-3 h-3" />
+                                      <span>เพิ่มข้อย่อย SLO &amp; KSEC</span>
+                                    </button>
+                                  </div>
+
+                                  {draftSession.sloItems.map((slo, sloIdx) => (
+                                    <div
+                                      key={slo.id || sloIdx}
+                                      className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center"
+                                    >
+                                      <div className="md:col-span-2">
+                                        <input
+                                          type="text"
+                                          value={slo.code}
+                                          onChange={(e) => {
+                                            const next = [...draftSession.sloItems];
+                                            next[sloIdx] = { ...next[sloIdx], code: e.target.value };
+                                            setDraftSession({ ...draftSession, sloItems: next });
+                                          }}
+                                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md font-medium"
+                                        />
+                                      </div>
+                                      <div className="md:col-span-7">
+                                        <input
+                                          type="text"
+                                          value={slo.description}
+                                          onChange={(e) => {
+                                            const next = [...draftSession.sloItems];
+                                            next[sloIdx] = {
+                                              ...next[sloIdx],
+                                              description: e.target.value,
+                                            };
+                                            setDraftSession({ ...draftSession, sloItems: next });
+                                          }}
+                                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                                        />
+                                      </div>
+                                      <div className="md:col-span-2">
+                                        <input
+                                          type="text"
+                                          list="short-ksec-datalist"
+                                          value={slo.ksec}
+                                          onChange={(e) => {
+                                            const next = [...draftSession.sloItems];
+                                            next[sloIdx] = { ...next[sloIdx], ksec: e.target.value };
+                                            setDraftSession({ ...draftSession, sloItems: next });
+                                          }}
+                                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-center"
+                                        />
+                                      </div>
+                                      <div className="md:col-span-1 text-right">
+                                        {draftSession.sloItems.length > 1 && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setDraftSession({
+                                                ...draftSession,
+                                                sloItems: draftSession.sloItems.filter(
+                                                  (_, i) => i !== sloIdx
+                                                ),
+                                              })
+                                            }
+                                            className="p-1.5 text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                                            title="ลบ SLO ข้อนี้"
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        }
+
+                        const sessionLoList = getSessionLoItems(session);
+                        const slos =
+                          session.sloItems.length > 0
+                            ? session.sloItems
+                            : [
+                                {
+                                  id: `slo-${session.weekNumber}-1`,
+                                  code: `SLO${session.weekNumber}.1`,
+                                  description: session.commonCampusTopics || session.contentGroup,
+                                  ksec: 'K',
+                                },
+                              ];
+                        const rowSpan = slos.length;
+
+                        return slos.map((slo, sloIdx) => (
+                          <tr
+                            key={`${session.id || sIdx}-${slo.id || sloIdx}`}
+                            className="hover:bg-slate-50/60"
+                          >
+                            {sloIdx === 0 && (
+                              <>
+                                <td
+                                  rowSpan={rowSpan}
+                                  className="py-3 px-2.5 border border-slate-700 text-center align-middle text-slate-900 tabular-nums"
+                                >
+                                  {session.weekNumber}
+                                </td>
+                                <td
+                                  rowSpan={rowSpan}
+                                  className="py-3 px-3 border border-slate-700 align-middle text-slate-900 leading-relaxed"
+                                >
+                                  {session.contentGroup}
+                                </td>
+                                <td
+                                  rowSpan={rowSpan}
+                                  className="py-3 px-3 border border-slate-700 align-middle text-slate-900 leading-relaxed"
+                                >
+                                  {session.commonCampusTopics}
+                                </td>
+                                <td
+                                  rowSpan={rowSpan}
+                                  className="py-3 px-2.5 border border-slate-700 text-center align-middle text-slate-900 whitespace-pre-line"
+                                >
+                                  {session.cloCodes.replace(/,\s*/g, ',\n')}
+                                </td>
+                                <td
+                                  rowSpan={rowSpan}
+                                  className="py-3 px-3 border border-slate-700 align-middle text-slate-900 leading-relaxed"
+                                >
+                                  {sessionLoList.length <= 1 ? (
+                                    <div>
+                                      {sessionLoList[0]?.code || session.loCode}:{' '}
+                                      {sessionLoList[0]?.description || session.loDescription}
+                                    </div>
+                                  ) : (
+                                    <div className="space-y-1.5">
+                                      {sessionLoList.map((loItem, lIdx) => (
+                                        <div key={loItem.id || lIdx}>
+                                          {loItem.code}: {loItem.description}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </td>
+                              </>
+                            )}
+                            <td className="py-2.5 px-3 border border-slate-700 align-middle text-slate-900 leading-relaxed">
+                              {slo.code}: {slo.description}
+                            </td>
+                            <td className="py-2.5 px-2.5 border border-slate-700 text-center align-middle text-slate-900 whitespace-nowrap">
+                              {formatShortKsecCode(slo.ksec)}
+                            </td>
+                            {sloIdx === 0 && (
+                              <td
+                                rowSpan={rowSpan}
+                                className="py-2.5 px-2 border border-slate-700 text-center align-middle no-print"
+                              >
+                                <div className="flex flex-col items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => startEditSession(sIdx)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded cursor-pointer w-full justify-center"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                    <span>แก้ไข</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => removeSession(sIdx)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-red-700 bg-white hover:bg-red-50 border border-slate-200 rounded cursor-pointer w-full justify-center"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    <span>ลบ</span>
+                                  </button>
+                                </div>
+                              </td>
+                            )}
+                          </tr>
+                        ));
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Footer Legend matching Page 6 of BUS22667 PDF */}
+                <p className="text-xs sm:text-sm text-slate-700 pt-1">
+                  K = ความรู้ | S = ทักษะ | E = จริยธรรม | C = ลักษณะบุคคล
+                </p>
+              </div>
+            </div>
+          )}
 
           {/* ================= TAB 0: CLO - LO - SLO - KSEC RELATIONSHIP MATRIX ================= */}
           {activeTab === 'relation' && (

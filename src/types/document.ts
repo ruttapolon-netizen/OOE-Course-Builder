@@ -3,6 +3,7 @@ export interface TqfCloItem {
   description: string;
   ploMapping: string;
   domainOrLevel: string;
+  source?: 'document' | 'ai_generated' | 'manual';
 }
 
 export interface TqfLearningDomain {
@@ -62,6 +63,8 @@ export interface TqfExtractedData {
     courseAims: string[];
     developmentObjectives: string;
     clos: TqfCloItem[];
+    cloSource?: 'document' | 'ai_generated' | 'manual';
+    cloAnalysisNote?: string;
   };
   natureAndOperation: {
     lectureHours: string;

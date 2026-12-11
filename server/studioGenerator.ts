@@ -1,13 +1,19 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
+  buildAllSlidesVersionBClip,
+  buildGoogleSitesBlueprintOutlineSections,
   buildScaledOutlineSections,
+  clampStage6ContentSlideCount,
   deriveCloLoSloKsecMatrix,
   parseKsecFlagsFromText,
   SLIDE_OUTLINE_TEMPLATES,
+  SLIDE_ROLE_LABELS,
   SLIDE_THEME_PRESETS,
   STAGE6_BODY_FONT_SIZE_PT,
   STAGE6_MAX_SLIDES,
   STAGE6_MIN_SLIDES,
+  synthesizeStage3TemplateFromCourseData,
+  synthesizeStage9TemplateFromCourseData,
   type Cc0ImageCandidate,
   type ExamDifficultyLabel,
   type SlideDesignConfig,
@@ -15,6 +21,8 @@ import {
   type SlideOutlineSection,
   type SlideOutlineTemplateId,
   type SlidePhaseType,
+  type SlideRoleType,
+  type SlideSplitDirection,
   type Stage3MappingData,
   type Stage4CourseOutlineData,
   type Stage6ParsedWeekOption,
@@ -444,9 +452,9 @@ export async function generateStage3CloLoSloMapping(
    - ksecAnalysis: จัดทำตารางครบทั้ง 4 แถวหลัก ได้แก่ K – Knowledge (ด้านความรู้), S – Skills (ด้านทักษะ), E – Ethics (ด้านจริยธรรม), และ C – Character (ด้านลักษณะบุคคล) เชื่อมโยง CLO | LO | SLO | แผนการสอนรายสัปดาห์
    - cloLoSloKsecMatrix: จัดทำ "ตารางความสัมพันธ์ CLO – LO – SLO – KSEC" โดยเรียงตามลำดับ CLO -> LO -> SLO พร้อมระบุค่าความสอดคล้องรายมิติ K (ความรู้), S (ทักษะ), E (จริยธรรม), C (ลักษณะบุคคล) เป็น true/false, ระบุ ksecNote, สัปดาห์ที่สอน (relatedWeek) และวิธีการประเมินผล (assessmentMethod) ให้ครบทุกความสัมพันธ์
    - clos: สกัด CLO หลักทุกข้อจากเอกสาร พร้อมระบุ ksecDomain, PLO Mapping, น้ำหนักคะแนน และสัปดาห์ประเมิน
-   - los: จัดหมวดหมู่ LO ย่อยตามกรอบ KSEC (K/S/E/C) พร้อมระบุ CLO ที่เชื่อมโยง
-   - slos: สกัด SLO (Student/Specific Learning Outcomes) รายสัปดาห์ครบทุกสัปดาห์ในแผนการสอน (สัปดาห์ละ 2–3 ข้อ พร้อมระดับ Bloom's Taxonomy และคำกริยาที่วัดผลได้) — **หากเอกสารต้นฉบับไม่มี SLO รายสัปดาห์ ให้ร่างขึ้นจากหัวข้อรายสัปดาห์ โดยใส่ "[ร่างโดย AI]" ไว้ในข้อความและตั้งค่า isAiDraft = true**
-3. **mappings (ตาราง Mapping แผนการสอนรายสัปดาห์)**: แสดงความสัมพันธ์ครบทุกสัปดาห์ในแผนการสอน (สัปดาห์ | หัวข้อ | KSEC | CLO | LO | SLO | วิธีการวัดและประเมินผล) โดยหาก SLO ใดเป็นร่างของ AI ให้คงป้าย "[ร่างโดย AI]" ไว้อย่างชัดเจน
+   - los: จัดหมวดหมู่ LO ย่อยตามกรอบ KSEC (K/S/E/C) พร้อมระบุ CLO ที่เชื่อมโยง (ครบทุก 15 สัปดาห์ เช่น LO1 ถึง LO15 หรือมีรายข้อก็ได้)
+   - slos: สกัดและสร้าง SLO (Student/Specific Learning Outcomes) รายสัปดาห์ให้ครบทุก 15 สัปดาห์ (ครั้งที่ 1 ถึง 15) โดยแต่ละสัปดาห์มีอย่างน้อย 3 ข้อย่อย (เช่น SLO1.1, SLO1.2, SLO1.3 ... ถึง SLO15.3 รวม 45 ผลลัพธ์ย่อย) พร้อมระบุรหัส KSEC ย่อ (เช่น "K", "K, S", "K, E", "K, C", "K, S, E", "K, S, C")
+3. **mappings (ตารางแผนการสอนรายครั้งครบทุก 15 สัปดาห์)**: แสดงความสัมพันธ์ครบทั้ง 15 สัปดาห์ (ครั้งที่ 1 ถึง 15) โดยแต่ละสัปดาห์ระบุ topic (กลุ่มเนื้อหาหลัก), alignmentNote (สิ่งที่ทั้ง 3 วิทยาเขตต้องสอนพร้อมกันในสัปดาห์นี้), cloItems (รหัส CLO เช่น ["CLO1"] หรือ ["CLO2", "CLO3"]), loItems (มีรายข้อได้ เช่น ["LO1: ..."]), sloItems (มีรายข้อได้ เช่น ["SLO1.1: ...", "SLO1.2: ...", "SLO1.3: ..."]) และ ksecDomains
 4. **ksecGapAnalysis + summaryNote (ข้อสังเกตและข้อเสนอแนะในการปรับปรุงหลักสูตร)**:
    - ตรวจสอบคุณภาพ (Gap Analysis) ว่ารายวิชามีความครอบคลุมด้าน **E – Ethics (ด้านจริยธรรม)** และ **C – Character (ด้านลักษณะบุคคล)** เพียงพอหรือไม่
    - แจ้งใน missingDataNotice อย่างชัดเจนว่าข้อมูลส่วนใดขาดหายจากเอกสารต้นฉบับและ AI ได้ร่างขึ้น
@@ -459,7 +467,7 @@ ${context}`;
     systemInstruction: STAGE3_KSEC_SYSTEM_PROMPT,
     responseSchema: schema,
     onStage,
-    stageLabel: 'กำลังวิเคราะห์ตารางความสัมพันธ์ CLO – LO – SLO – KSEC และสร้างตาราง Mapping รายสัปดาห์...',
+    stageLabel: 'กำลังวิเคราะห์ตารางความสัมพันธ์ CLO – LO – SLO – KSEC และสร้างตารางแผนการสอนรายครั้งครบ 15 สัปดาห์...',
   });
 
   const ts = Date.now();
@@ -527,7 +535,7 @@ ${context}`;
         })
       : deriveCloLoSloKsecMatrix(baseResult);
 
-  return baseResult;
+  return synthesizeStage3TemplateFromCourseData(tqf, syllabus, baseResult);
 }
 
 /* ============================================================
@@ -754,15 +762,46 @@ export async function parseStage6CustomDocumentWeeks(params: {
   });
 }
 
+const GOOGLE_SITES_LAYOUTS: SlideLayoutType[] = [
+  'title-hero',
+  'split-left-right',
+  'hero-3cards',
+  'four-col-grid',
+  'timeline-steps',
+  'big-stat',
+  'grid-gallery',
+  'comparison-table',
+  'quote-takeaway',
+  'visual-top-bottom',
+];
+
 const VALID_LAYOUTS: SlideLayoutType[] = [
+  'title-hero',
+  'split-left-right',
+  'hero-3cards',
+  'four-col-grid',
+  'timeline-steps',
+  'big-stat',
+  'grid-gallery',
+  'comparison-table',
+  'quote-takeaway',
+  'visual-top-bottom',
   'title',
   'two-column',
-  'big-stat',
-  'comparison-table',
   'split-screen',
   'card-grid',
   'process-steps',
   'dark-focus',
+];
+
+const VALID_ROLES: SlideRoleType[] = [
+  'cover',
+  'outcomes',
+  'content',
+  'case-study',
+  'review',
+  'questions',
+  'back-cover',
 ];
 
 const VALID_PHASES: SlidePhaseType[] = [
@@ -772,12 +811,20 @@ const VALID_PHASES: SlidePhaseType[] = [
   'Wrap-up & Q&A',
 ];
 
-function normalizeSlideLayout(val: unknown, index: number, fallback?: SlideLayoutType): SlideLayoutType {
+function normalizeSlideLayout(
+  val: unknown,
+  index: number,
+  fallback?: SlideLayoutType,
+  preferGoogleSites = false
+): SlideLayoutType {
   if (typeof val === 'string' && VALID_LAYOUTS.includes(val as SlideLayoutType)) {
     return val as SlideLayoutType;
   }
   if (fallback && VALID_LAYOUTS.includes(fallback)) {
     return fallback;
+  }
+  if (preferGoogleSites) {
+    return GOOGLE_SITES_LAYOUTS[index % GOOGLE_SITES_LAYOUTS.length];
   }
   if (index === 0) return 'title';
   const cycle: SlideLayoutType[] = [
@@ -790,6 +837,20 @@ function normalizeSlideLayout(val: unknown, index: number, fallback?: SlideLayou
     'dark-focus',
   ];
   return cycle[(index - 1) % cycle.length];
+}
+
+function normalizeSlideRole(val: unknown, fallback?: SlideRoleType): SlideRoleType {
+  if (typeof val === 'string' && VALID_ROLES.includes(val as SlideRoleType)) {
+    return val as SlideRoleType;
+  }
+  return fallback || 'content';
+}
+
+function normalizeSplitDirection(val: unknown, index: number): SlideSplitDirection {
+  if (val === 'image-left' || val === 'image-right') {
+    return val;
+  }
+  return index % 2 === 0 ? 'image-left' : 'image-right';
 }
 
 function normalizeSlidePhase(
@@ -814,9 +875,35 @@ function normalizeSlidePhase(
 function normalizeOutlineSectionsForCount(
   rawSections: SlideOutlineSection[] | undefined,
   templateId: SlideOutlineTemplateId,
-  targetCount: number
+  targetCount: number,
+  contentSlideCount?: number
 ): SlideOutlineSection[] {
-  const safeTarget = Math.min(STAGE6_MAX_SLIDES, Math.max(STAGE6_MIN_SLIDES, Math.round(targetCount) || 26));
+  if (templateId === 'google-sites-blueprint') {
+    const safeContentCount = clampStage6ContentSlideCount(
+      contentSlideCount ?? Math.max(1, Math.round(targetCount) - 6)
+    );
+    const defaultBlueprint = buildGoogleSitesBlueprintOutlineSections(safeContentCount);
+    if (!Array.isArray(rawSections) || rawSections.length === 0) {
+      return defaultBlueprint;
+    }
+    // Preserve custom titles/descriptions if the 7 roles exist, while guaranteeing the exact 1+1+N+1+1+1+1 structure
+    return defaultBlueprint.map((defSec) => {
+      const match = rawSections.find(
+        (r) => r.slideRole === defSec.slideRole || r.id === defSec.id
+      );
+      if (!match) return defSec;
+      return {
+        ...defSec,
+        title: (match.title || defSec.title).trim(),
+        description: (match.description || defSec.description).trim(),
+        recommendedLayout: VALID_LAYOUTS.includes(match.recommendedLayout)
+          ? match.recommendedLayout
+          : defSec.recommendedLayout,
+      };
+    });
+  }
+
+  const safeTarget = Math.min(STAGE6_MAX_SLIDES, Math.max(STAGE6_MIN_SLIDES, Math.round(targetCount) || 16));
   if (!Array.isArray(rawSections) || rawSections.length === 0) {
     return buildScaledOutlineSections(templateId, safeTarget);
   }
@@ -826,6 +913,7 @@ function normalizeOutlineSectionsForCount(
       id: (sec.id || `sec-${idx + 1}`).trim(),
       title: (sec.title || `หัวข้อช่วงที่ ${idx + 1}`).trim(),
       phase: VALID_PHASES.includes(sec.phase) ? sec.phase : 'Core Content',
+      slideRole: sec.slideRole && VALID_ROLES.includes(sec.slideRole) ? sec.slideRole : undefined,
       slideCount: Math.max(1, Math.min(STAGE6_MAX_SLIDES, Math.round(Number(sec.slideCount) || 1))),
       recommendedLayout: VALID_LAYOUTS.includes(sec.recommendedLayout)
         ? sec.recommendedLayout
@@ -844,7 +932,7 @@ function normalizeOutlineSectionsForCount(
     const scaled = cleaned.map((s, idx) => ({
       ...s,
       slideCount:
-        idx === 0 && s.recommendedLayout === 'title' && safeTarget >= 8
+        idx === 0 && (s.recommendedLayout === 'title' || s.slideRole === 'cover') && safeTarget >= 8
           ? 1
           : Math.max(1, Math.round((s.slideCount / Math.max(1, sum)) * safeTarget)),
     }));
@@ -904,10 +992,14 @@ export async function generateStage6Outline(params: {
     onStage,
   } = params;
 
-  const slideCount = Math.min(STAGE6_MAX_SLIDES, Math.max(STAGE6_MIN_SLIDES, Math.round(targetSlideCount) || 26));
+  const slideCount = Math.min(STAGE6_MAX_SLIDES, Math.max(STAGE6_MIN_SLIDES, Math.round(targetSlideCount) || 16));
   const template =
-    SLIDE_OUTLINE_TEMPLATES[outlineTemplateId] || SLIDE_OUTLINE_TEMPLATES['academic-obe'];
+    SLIDE_OUTLINE_TEMPLATES[outlineTemplateId] || SLIDE_OUTLINE_TEMPLATES['google-sites-blueprint'];
   const baseSections = buildScaledOutlineSections(outlineTemplateId, slideCount);
+  const contentSlideCount =
+    outlineTemplateId === 'google-sites-blueprint'
+      ? clampStage6ContentSlideCount(slideCount - 6)
+      : undefined;
 
   const weekMap = stage3?.mappings.find((m) => m.weekNumber === weekNumber);
   const weekModule = stage4?.modules.find((m) => m.weekNumber === weekNumber);
@@ -927,6 +1019,7 @@ export async function generateStage6Outline(params: {
           properties: {
             title: { type: Type.STRING },
             phase: { type: Type.STRING },
+            slideRole: { type: Type.STRING },
             slideCount: { type: Type.INTEGER },
             recommendedLayout: { type: Type.STRING },
             description: { type: Type.STRING },
@@ -939,9 +1032,11 @@ export async function generateStage6Outline(params: {
   const baseListText = baseSections
     .map(
       (s, i) =>
-        `${i + 1}. "${s.title}" | phase=${s.phase} | slideCount=${s.slideCount} | layout=${s.recommendedLayout} | แนวทาง: ${s.description}`
+        `${i + 1}. "${s.title}" | role=${s.slideRole || 'content'} | phase=${s.phase} | slideCount=${s.slideCount} | layout=${s.recommendedLayout} | แนวทาง: ${s.description}`
     )
     .join('\n');
+
+  const isBlueprint = outlineTemplateId === 'google-sites-blueprint';
 
   const prompt = `จงปรับแต่งโครงร่างสไลด์ (Slide Outline) สำหรับสัปดาห์ที่ ${weekNumber} จำนวนรวมทั้งหมด **${slideCount} สไลด์พอดี** โดยยึดโครงสร้างของแม่แบบ "${template.name}" (${template.description})
 กลุ่มเป้าหมาย: "${audience || 'นักศึกษาระดับปริญญาตรี'}"
@@ -949,12 +1044,18 @@ export async function generateStage6Outline(params: {
 ${customWeekTitle ? `หัวข้อหลักสัปดาห์ที่ ${weekNumber}: ${customWeekTitle}` : ''}
 ${customSubtopics && customSubtopics.length > 0 ? `หัวข้อย่อย: ${customSubtopics.join(' | ')}` : ''}
 
-โครงสร้างตั้งต้นของแม่แบบ (ให้ปรับชื่อ title และ description ให้เฉพาะเจาะจงกับเนื้อหาวิชาจริงในสัปดาห์ที่ ${weekNumber} และสามารถเพิ่มหรือปรับช่วงได้ตามความเหมาะสมเมื่อสไลด์จำนวนมาก แต่ผลรวม slideCount ของทุก section ต้องเท่ากับ ${slideCount} พอดี):
+โครงสร้างตั้งต้นของแม่แบบ (ให้ปรับชื่อ title และ description ให้เฉพาะเจาะจงกับเนื้อหาวิชาจริงในสัปดาห์ที่ ${weekNumber} โดยผลรวม slideCount ของทุก section ต้องเท่ากับ ${slideCount} พอดี):
 ${baseListText}
 
 กติกา:
+${
+  isBlueprint
+    ? `- ต้องคงโครงสร้าง 7 ส่วนพอดี: (1) ปกหน้า 1 หน้า (slideRole="cover"), (2) เรียนวิชานี้แล้วได้อะไร 1 หน้า (slideRole="outcomes"), (3) เนื้อหาหลัก ${contentSlideCount} หน้า ตั้งแต่สไลด์ที่ 3 ถึง ${2 + (contentSlideCount || 10)} (slideRole="content"), (4) สไลด์กรณีศึกษา 1 หน้า (slideRole="case-study"), (5) สไลด์ทบทวนเนื้อหา 1 หน้า (slideRole="review"), (6) สไลด์คำถามท้ายบท พร้อมคำตอบ 1 หน้า (slideRole="questions", layout="comparison-table"), (7) สไลด์ปกหลัง 1 หน้า (slideRole="back-cover")
+- ค่า recommendedLayout ให้เลือกจาก 10 เลย์เอาต์ Slide Layout & Design Studio เท่านั้น: "title-hero", "split-left-right", "hero-3cards", "four-col-grid", "timeline-steps", "big-stat", "grid-gallery", "comparison-table", "quote-takeaway", "visual-top-bottom"`
+    : `- ช่วงท้ายของชุดสไลด์ต้องประกอบด้วยสไลด์ส่วนท้ายครบทั้ง 4 ส่วนตามลำดับ: (1) สไลด์กรณีศึกษา (slideRole="case-study"), (2) สไลด์ทบทวนเนื้อหา (slideRole="review"), (3) สไลด์คำถามท้ายบท พร้อมคำตอบ (slideRole="questions", layout="comparison-table"), (4) สไลด์ปกหลัง (slideRole="back-cover")
+- ค่า recommendedLayout ต้องเป็น 1 ในค่านี้เท่านั้น: "title-hero", "split-left-right", "hero-3cards", "four-col-grid", "timeline-steps", "big-stat", "grid-gallery", "comparison-table", "quote-takeaway", "visual-top-bottom", "title", "two-column", "split-screen", "card-grid", "process-steps", "dark-focus"`
+}
 - ค่า phase ต้องเป็น 1 ใน 4 ค่านี้เท่านั้น: "Intro & Hook", "Core Content", "Case Study & Workshop", "Wrap-up & Q&A"
-- ค่า recommendedLayout ต้องเป็น 1 ใน 8 ค่านี้เท่านั้น: "title", "two-column", "split-screen", "big-stat", "comparison-table", "card-grid", "process-steps", "dark-focus"
 - ผลรวมของ slideCount ทุกช่วงต้องเท่ากับ ${slideCount} พอดี (สูงสุดไม่เกิน ${STAGE6_MAX_SLIDES})
 
 ${courseContext}
@@ -963,53 +1064,273 @@ ${weekModule ? `\nโมดูลจากขั้นตอนที่ 4: ${we
 
   const raw = await generateStructuredJson<{ sections: SlideOutlineSection[] }>({
     prompt,
-    systemInstruction: `คุณคือผู้เชี่ยวชาญออกแบบโครงสร้างสไลด์การสอนระดับอุดมศึกษา (Instructional Presentation Architect) ${THAI_ACADEMIC_RULES}`,
+    systemInstruction: `คุณคือผู้เชี่ยวชาญด้านการออกแบบงานนำเสนอ (Presentation Designer) และนักออกแบบเลย์เอาต์เพื่อจัดทำต่อบน Google Sites ${THAI_ACADEMIC_RULES}`,
     responseSchema: schema,
     onStage,
     stageLabel: `กำลังร่างโครงร่างสไลด์ (Outline) แบบ ${template.shortName} จำนวน ${slideCount} หน้า...`,
   });
 
-  return normalizeOutlineSectionsForCount(raw.sections, outlineTemplateId, slideCount);
+  return normalizeOutlineSectionsForCount(
+    raw.sections,
+    outlineTemplateId,
+    slideCount,
+    contentSlideCount
+  );
 }
 
 interface SlideSlotPlan {
   slideNumber: number;
+  slideRole: SlideRoleType;
   sectionTitle: string;
   sectionDescription: string;
   phase: SlidePhaseType;
   recommendedLayout: SlideLayoutType;
+  splitDirection: SlideSplitDirection;
 }
 
-function buildSlideSlotPlan(sections: SlideOutlineSection[], totalSlides: number): SlideSlotPlan[] {
+function buildSlideSlotPlan(
+  sections: SlideOutlineSection[],
+  totalSlides: number,
+  templateId: SlideOutlineTemplateId
+): SlideSlotPlan[] {
   const slots: SlideSlotPlan[] = [];
-  for (const sec of sections) {
+  const isBlueprint = templateId === 'google-sites-blueprint';
+
+  if (isBlueprint) {
+    const contentCount = clampStage6ContentSlideCount(totalSlides - 6);
+    const contentEnd = 2 + contentCount;
+    const findSec = (role: SlideRoleType) => sections.find((s) => s.slideRole === role);
+
+    const coverSec = findSec('cover');
+    const outcomesSec = findSec('outcomes');
+    const contentSec = findSec('content');
+    const caseSec = findSec('case-study');
+    const reviewSec = findSec('review');
+    const questionsSec = findSec('questions');
+    const backSec = findSec('back-cover');
+
+    // Slide 1: Cover (หัวข้อเรื่อง + วิชา)
+    slots.push({
+      slideNumber: 1,
+      slideRole: 'cover',
+      sectionTitle: coverSec?.title || 'สไลด์ที่ 1: หน้าปกเนื้อหา (หัวข้อเรื่อง + รายวิชา)',
+      sectionDescription:
+        coverSec?.description || 'สไลด์หน้าปกขนาดใหญ่ แสดงหัวข้อเรื่อง ชื่อรายวิชา คำบรรยายสั้นๆ และภาพประกอบ',
+      phase: 'Intro & Hook',
+      recommendedLayout: 'title-hero',
+      splitDirection: 'image-right',
+    });
+
+    // Slide 2: Learning Outcomes (เรียนวิชานี้แล้วได้อะไร)
+    slots.push({
+      slideNumber: 2,
+      slideRole: 'outcomes',
+      sectionTitle: outcomesSec?.title || 'สไลด์ที่ 2: เรียนวิชานี้แล้วได้อะไร',
+      sectionDescription:
+        outcomesSec?.description ||
+        'อธิบายชัดเจนว่าผู้เรียนเรียนวิชานี้/สัปดาห์นี้แล้วจะได้ความรู้ ทักษะ และผลลัพธ์อะไรบ้าง (การ์ด 3 คอลัมน์)',
+      phase: 'Intro & Hook',
+      recommendedLayout: 'hero-3cards',
+      splitDirection: 'image-left',
+    });
+
+    // Slides 3 to (2 + N): Core Lesson Content (cycling richly across all 9 content layouts)
+    const contentLayoutCycle: SlideLayoutType[] = [
+      'split-left-right',
+      'hero-3cards',
+      'four-col-grid',
+      'timeline-steps',
+      'big-stat',
+      'grid-gallery',
+      'comparison-table',
+      'visual-top-bottom',
+      'quote-takeaway',
+    ];
+    for (let k = 0; k < contentCount; k++) {
+      const slideNo = 3 + k;
+      const layout = contentLayoutCycle[k % contentLayoutCycle.length];
+      slots.push({
+        slideNumber: slideNo,
+        slideRole: 'content',
+        sectionTitle: contentSec?.title || `เนื้อหาหลักบทเรียน (หน้า ${slideNo} จาก 3–${contentEnd})`,
+        sectionDescription: `เนื้อหาบทเรียนตอนที่ ${k + 1}/${contentCount} (สไลด์ที่ ${slideNo}) — ${contentSec?.description || 'ถ่ายทอดสาระสำคัญทีละประเด็นอย่างกระชับ อ่านง่ายแบบสไลด์นำเสนอจริง'}`,
+        phase: 'Core Content',
+        recommendedLayout: layout,
+        splitDirection: k % 2 === 0 ? 'image-left' : 'image-right',
+      });
+    }
+
+    // Slide N + 3: Case Study (กรณีศึกษา)
+    slots.push({
+      slideNumber: contentEnd + 1,
+      slideRole: 'case-study',
+      sectionTitle: caseSec?.title || `สไลด์ที่ ${contentEnd + 1}: กรณีศึกษา (Case Study)`,
+      sectionDescription:
+        caseSec?.description || 'กรณีศึกษาจริงที่เชื่อมโยงกับเนื้อหาในบทเรียน พร้อมข้อวิเคราะห์และบทเรียนสำคัญ',
+      phase: 'Case Study & Workshop',
+      recommendedLayout: 'split-left-right',
+      splitDirection: 'image-left',
+    });
+
+    // Slide N + 4: Content Review (ทบทวนเนื้อหา)
+    slots.push({
+      slideNumber: contentEnd + 2,
+      slideRole: 'review',
+      sectionTitle: reviewSec?.title || `สไลด์ที่ ${contentEnd + 2}: ทบทวนเนื้อหา (Content Review)`,
+      sectionDescription:
+        reviewSec?.description || 'ทบทวนเนื้อหาสำคัญทั้งหมดแบบเรียงลำดับขั้นตอนเพื่อให้ผู้เรียนจดจำภาพรวมได้ครบ',
+      phase: 'Wrap-up & Q&A',
+      recommendedLayout: 'timeline-steps',
+      splitDirection: 'image-right',
+    });
+
+    // Slide N + 5: End-of-Chapter Questions with Answers (คำถามท้ายบท พร้อมคำตอบ)
+    slots.push({
+      slideNumber: contentEnd + 3,
+      slideRole: 'questions',
+      sectionTitle: questionsSec?.title || `สไลด์ที่ ${contentEnd + 3}: คำถามท้ายบท พร้อมคำตอบ`,
+      sectionDescription:
+        questionsSec?.description ||
+        'คำถามท้ายบท 3 ข้อคู่กับคำตอบ/เฉลยชัดเจนครบทุกข้อ (ฝั่งซ้าย: คำถามท้ายบท · ฝั่งขวา: คำตอบ/เฉลย)',
+      phase: 'Wrap-up & Q&A',
+      recommendedLayout: 'comparison-table',
+      splitDirection: 'image-left',
+    });
+
+    // Slide N + 6: Back Cover (ปกหลัง)
+    slots.push({
+      slideNumber: contentEnd + 4,
+      slideRole: 'back-cover',
+      sectionTitle: backSec?.title || `สไลด์ที่ ${contentEnd + 4}: ปกหลัง (Back Cover)`,
+      sectionDescription:
+        backSec?.description || 'หน้าปกหลังปิดบทเรียนด้วยข้อคิดสำคัญ สรุปใจความฝากไว้ และช่องทางเรียนรู้เพิ่มเติม',
+      phase: 'Wrap-up & Q&A',
+      recommendedLayout: 'quote-takeaway',
+      splitDirection: 'image-right',
+    });
+
+    return slots;
+  }
+
+  // Non-blueprint templates also guarantee the 4 closing slides at the end when totalSlides >= 7
+  const reserveClosing4 = totalSlides >= 7;
+  const mainTarget = reserveClosing4 ? totalSlides - 4 : totalSlides;
+  const closingRoles = new Set<SlideRoleType>(['case-study', 'review', 'questions', 'back-cover']);
+  const mainSections = reserveClosing4
+    ? sections.filter((s) => !s.slideRole || !closingRoles.has(s.slideRole))
+    : sections;
+  const effectiveMainSections = mainSections.length > 0 ? mainSections : sections;
+
+  for (const sec of effectiveMainSections) {
     for (let k = 0; k < sec.slideCount; k++) {
-      if (slots.length >= totalSlides) break;
+      if (slots.length >= mainTarget) break;
       const isFirstSlide = slots.length === 0;
+      const inferredRole: SlideRoleType =
+        sec.slideRole ||
+        (isFirstSlide ? 'cover' : slots.length === 1 ? 'outcomes' : 'content');
       slots.push({
         slideNumber: slots.length + 1,
+        slideRole: inferredRole,
         sectionTitle: sec.title,
         sectionDescription: sec.description,
         phase: sec.phase,
-        recommendedLayout: isFirstSlide ? 'title' : sec.recommendedLayout,
+        recommendedLayout: isFirstSlide ? 'title-hero' : sec.recommendedLayout,
+        splitDirection: slots.length % 2 === 0 ? 'image-left' : 'image-right',
       });
     }
   }
-  while (slots.length < totalSlides) {
-    const lastSec = sections[sections.length - 1];
+  while (slots.length < mainTarget) {
+    const lastSec = effectiveMainSections[effectiveMainSections.length - 1] || sections[0];
     slots.push({
       slideNumber: slots.length + 1,
-      sectionTitle: lastSec?.title || 'เนื้อหาเพิ่มเติม',
+      slideRole: 'content',
+      sectionTitle: lastSec?.title || 'เนื้อหาหลักบทเรียน',
       sectionDescription: lastSec?.description || '',
       phase: lastSec?.phase || 'Core Content',
-      recommendedLayout: lastSec?.recommendedLayout || 'two-column',
+      recommendedLayout: lastSec?.recommendedLayout || 'split-left-right',
+      splitDirection: slots.length % 2 === 0 ? 'image-left' : 'image-right',
     });
   }
+
+  if (reserveClosing4) {
+    const findSec = (role: SlideRoleType) => sections.find((s) => s.slideRole === role);
+    slots.push(
+      {
+        slideNumber: mainTarget + 1,
+        slideRole: 'case-study',
+        sectionTitle: findSec('case-study')?.title || `สไลด์กรณีศึกษา (Case Study)`,
+        sectionDescription:
+          findSec('case-study')?.description ||
+          'กรณีศึกษาจากสถานการณ์จริงพร้อมประเด็นวิเคราะห์และบทเรียนสำคัญ',
+        phase: 'Case Study & Workshop',
+        recommendedLayout: 'split-left-right',
+        splitDirection: 'image-left',
+      },
+      {
+        slideNumber: mainTarget + 2,
+        slideRole: 'review',
+        sectionTitle: findSec('review')?.title || `สไลด์ทบทวนเนื้อหา (Content Review)`,
+        sectionDescription:
+          findSec('review')?.description ||
+          'สรุปทบทวนสาระสำคัญทั้งหมดของบทเรียนแบบเรียงลำดับขั้นตอน',
+        phase: 'Wrap-up & Q&A',
+        recommendedLayout: 'timeline-steps',
+        splitDirection: 'image-right',
+      },
+      {
+        slideNumber: mainTarget + 3,
+        slideRole: 'questions',
+        sectionTitle: findSec('questions')?.title || `สไลด์คำถามท้ายบท พร้อมคำตอบ`,
+        sectionDescription:
+          findSec('questions')?.description ||
+          'คำถามท้ายบท 3 ข้อคู่กับคำตอบ/เฉลยชัดเจนครบทุกข้อ (ฝั่งซ้าย: คำถาม · ฝั่งขวา: คำตอบ/เฉลย)',
+        phase: 'Wrap-up & Q&A',
+        recommendedLayout: 'comparison-table',
+        splitDirection: 'image-left',
+      },
+      {
+        slideNumber: mainTarget + 4,
+        slideRole: 'back-cover',
+        sectionTitle: findSec('back-cover')?.title || `สไลด์ปกหลัง (Back Cover)`,
+        sectionDescription:
+          findSec('back-cover')?.description ||
+          'หน้าปกหลังปิดบทเรียนด้วยข้อคิดสำคัญ สรุปใจความฝากไว้ และช่องทางติดต่อผู้สอน',
+        phase: 'Wrap-up & Q&A',
+        recommendedLayout: 'quote-takeaway',
+        splitDirection: 'image-right',
+      }
+    );
+  }
+
   return slots;
 }
 
-function getTemplateStylePromptGuidance(templateId: SlideOutlineTemplateId): string {
+function getTemplateStylePromptGuidance(
+  templateId: SlideOutlineTemplateId,
+  contentSlideCount: number
+): string {
   switch (templateId) {
+    case 'google-sites-blueprint':
+      return `สไตล์แม่แบบ "Slide Layout & Design Studio (10 เลย์เอาต์ 16:9 พร้อมจัดหน้าต่อบน Google Sites)":
+- ใช้ข้อความกระชับ อ่านง่าย แบบสไลด์นำเสนอจริง (ห้ามเขียนเป็นย่อหน้ายาว)
+- ต้องสร้างครบตามโครงสร้าง 7 ส่วนอย่างเคร่งครัด:
+  1) สไลด์ที่ 1 (slideRole="cover", layout="title-hero"): สไลด์หน้าปกเนื้อหา ระบุหัวข้อเรื่อง ชื่อวิชา และ subtitle สั้นๆ 1 บรรทัด
+  2) สไลด์ที่ 2 (slideRole="outcomes", layout="hero-3cards"): สไลด์ที่บอกว่าคุณเรียนวิชานี้แล้วได้อะไร (bulletPoints 3 ข้อ รูปแบบ "ผลลัพธ์ที่ 1: คำอธิบายทักษะสั้นๆ")
+  3) สไลด์ที่ 3 ถึง ${2 + contentSlideCount} (slideRole="content"): เนื้อหาหลักจำนวน ${contentSlideCount} หน้า สลับเลย์เอาต์ทั้ง 10 รูปแบบตามแผนรายหน้า:
+     - "title-hero": หัวข้อใหญ่ + subtitle สั้นๆ + ภาพประกอบ
+     - "split-left-right": ภาพซ้าย-ข้อความขวา หรือสลับข้างได้ (3–4 bulletPoints กระชับ)
+     - "hero-3cards": การ์ด 3 คอลัมน์ (3 bulletPoints รูปแบบ "หัวข้อการ์ด: คำอธิบายสั้น")
+     - "four-col-grid": ตาราง 4 ช่องเปรียบเทียบ 4 มิติ (4 bulletPoints รูปแบบ "มิติที่ 1: คำอธิบายสั้น")
+     - "timeline-steps": เส้นทางขั้นตอน 1-2-3-4 แนวนอน (4 bulletPoints รูปแบบ "ขั้นที่ 1 - ชื่อขั้น: คำอธิบายสั้น")
+     - "big-stat": ตัวเลขสถิติเด่น 1–2 ค่า (ใส่ bigStatValue, bigStatLabel และเสริม bigStatValue2, bigStatLabel2) + 2–3 bulletPoints
+     - "grid-gallery": แกลเลอรีภาพประกอบ 2–3 ภาพพร้อมคำอธิบาย (3 bulletPoints สำหรับคำบรรยายแต่ละภาพ)
+     - "comparison-table": ตารางเปรียบเทียบ 2 ฝั่ง ข้อดี-ข้อเสีย หรือ ก่อน-หลัง (ใส่ tableHeaders 2 ฝั่ง เช่น ["ข้อดี / จุดแข็ง", "ข้อควรระวัง / ข้อจำกัด"] และ tableRows 3 แถว x 2 คอลัมน์)
+     - "quote-takeaway": คำคมหรือข้อสรุปสำคัญกลางสไลด์ (ใส่ quoteText และ quoteAuthor)
+     - "visual-top-bottom": ภาพกว้างด้านบน + สรุปข้อความ 3 จุดด้านล่าง (3 bulletPoints สั้นกระชับ)
+  4) สไลด์ที่ ${3 + contentSlideCount} (slideRole="case-study", layout="split-left-right"): สไลด์กรณีศึกษาจริง (Case Study) ระบุบริบท ปัญหา แนวทางแก้ไข และบทเรียนสำคัญ
+  5) สไลด์ที่ ${4 + contentSlideCount} (slideRole="review", layout="timeline-steps"): สไลด์ทบทวนเนื้อหา (Content Review) สรุป 4 ขั้นตอนสำคัญของบทเรียน
+  6) สไลด์ที่ ${5 + contentSlideCount} (slideRole="questions", layout="comparison-table"): สไลด์คำถามท้ายบท พร้อมคำตอบ — บังคับใส่ tableHeaders=["คำถามท้ายบท (Questions)", "คำตอบ / เฉลย (Answers)"] และ tableRows 3 แถว x 2 คอลัมน์ (คอลัมน์ซ้าย = คำถาม 1 ข้อ, คอลัมน์ขวา = คำตอบ/เฉลยชัดเจน) พร้อมใส่ bulletPoints 3 ข้อในรูปแบบ "ข้อที่ 1: [คำถาม] — คำตอบ: [เฉลยกระชับ]"
+  7) สไลด์ที่ ${6 + contentSlideCount} (slideRole="back-cover", layout="quote-takeaway"): สไลด์ปกหลัง (Back Cover) สรุปข้อคิดฝากไว้ (quoteText, quoteAuthor) และช่องทางติดต่อ`;
     case 'academic-obe':
       return `สไตล์แม่แบบ "วิชาการ 3 แถบสี (Academic OBE)" (อ้างอิงสไลด์วิชาการ):
 - สไลด์ Learning Outcomes ใช้ layout "card-grid" โดยมี bulletPoints 3 ข้อในรูปแบบ "หัวข้อผลลัพธ์: คำอธิบายสั้นๆ (LO1)" เพื่อให้แสดงเป็นการ์ด 3 ใบสวยงาม
@@ -1032,7 +1353,7 @@ function getTemplateStylePromptGuidance(templateId: SlideOutlineTemplateId): str
 - สไลด์กระบวนการ ใช้ layout "process-steps" พร้อม 4 ขั้นตอนในรูปแบบ "ชื่อขั้นตอน: รายละเอียดการปฏิบัติ" เพื่อแสดงบนแถบ Process Ribbon 4 วงกลม`;
     default:
       return `สไตล์แม่แบบ "มาตรฐาน 4 ช่วงการสอน (Standard 16:9)":
-- สลับเลย์เอาต์หลากหลายทั้ง title, two-column, split-screen, big-stat, comparison-table, card-grid และ process-steps ให้เหมาะกับเนื้อหาแต่ละหน้า`;
+- สลับเลย์เอาต์หลากหลายทั้ง hero-3cards, split-left-right, timeline-steps, grid-gallery, title, two-column, split-screen, big-stat, comparison-table, card-grid และ process-steps ให้เหมาะกับเนื้อหาแต่ละหน้า`;
   }
 }
 
@@ -1068,10 +1389,10 @@ export async function generateStage6Slides(params: {
   const outlineTemplateId: SlideOutlineTemplateId =
     designConfig?.outlineTemplateId && designConfig.outlineTemplateId in SLIDE_OUTLINE_TEMPLATES
       ? designConfig.outlineTemplateId
-      : 'academic-obe';
+      : 'google-sites-blueprint';
   const templateDef = SLIDE_OUTLINE_TEMPLATES[outlineTemplateId];
   const defaultPreset =
-    SLIDE_THEME_PRESETS[templateDef.defaultThemePreset] || SLIDE_THEME_PRESETS['modern-academic'];
+    SLIDE_THEME_PRESETS[templateDef.defaultThemePreset] || SLIDE_THEME_PRESETS['pastel-tri'];
 
   const defaultBloomLevels = ['Understand (เข้าใจ)', 'Apply (ประยุกต์ใช้)', 'Analyze (วิเคราะห์)'];
   const resolvedBloomLevels =
@@ -1082,15 +1403,23 @@ export async function generateStage6Slides(params: {
     designConfig?.languageStyle?.trim() ||
     'ภาษาไทยร่วมสมัย กระชับ เข้าใจง่าย เป็นกันเองแต่ได้สาระวิชาการ';
 
-  const resolvedSlideCount = Math.min(
-    STAGE6_MAX_SLIDES,
-    Math.max(STAGE6_MIN_SLIDES, Number(designConfig?.targetSlideCount || targetSlideCount) || 26)
+  const isBlueprint = outlineTemplateId === 'google-sites-blueprint';
+  const resolvedContentSlideCount = clampStage6ContentSlideCount(
+    designConfig?.contentSlideCount ??
+      Math.max(1, Number(designConfig?.targetSlideCount || targetSlideCount || 16) - 6)
   );
+  const resolvedSlideCount = isBlueprint
+    ? Math.min(STAGE6_MAX_SLIDES, resolvedContentSlideCount + 6)
+    : Math.min(
+        STAGE6_MAX_SLIDES,
+        Math.max(STAGE6_MIN_SLIDES, Number(designConfig?.targetSlideCount || targetSlideCount) || 16)
+      );
 
   const normalizedOutline = normalizeOutlineSectionsForCount(
     designConfig?.outlineSections,
     outlineTemplateId,
-    resolvedSlideCount
+    resolvedSlideCount,
+    resolvedContentSlideCount
   );
 
   const effectiveConfig: SlideDesignConfig = {
@@ -1099,6 +1428,7 @@ export async function generateStage6Slides(params: {
     bloomLevels: resolvedBloomLevels,
     durationMinutes: Math.min(240, Math.max(30, Number(designConfig?.durationMinutes) || 90)),
     targetSlideCount: resolvedSlideCount,
+    contentSlideCount: resolvedContentSlideCount,
     outlineTemplateId,
     outlineSections: normalizedOutline,
     bodyFontSizePt: STAGE6_BODY_FONT_SIZE_PT,
@@ -1115,18 +1445,22 @@ export async function generateStage6Slides(params: {
 
   const duration = effectiveConfig.durationMinutes;
   const slideCount = effectiveConfig.targetSlideCount;
-  const slotPlans = buildSlideSlotPlan(normalizedOutline, slideCount);
+  const slotPlans = buildSlideSlotPlan(normalizedOutline, slideCount, outlineTemplateId);
 
   const slideItemSchema = {
     type: Type.OBJECT,
     required: [
       'slideNumber',
+      'slideRole',
       'phase',
       'sectionTag',
       'layout',
+      'splitDirection',
       'title',
       'bulletPoints',
       'visualCue',
+      'aiImagePrompt',
+      'cc0SearchKeywords',
       'imageKeywords',
       'imageCaption',
       'speakerNotes',
@@ -1135,16 +1469,25 @@ export async function generateStage6Slides(params: {
     ],
     properties: {
       slideNumber: { type: Type.INTEGER },
+      slideRole: { type: Type.STRING },
       phase: { type: Type.STRING },
       sectionTag: { type: Type.STRING },
       layout: { type: Type.STRING },
+      splitDirection: { type: Type.STRING },
       title: { type: Type.STRING },
+      subtitle: { type: Type.STRING },
       bulletPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
       visualCue: { type: Type.STRING },
+      aiImagePrompt: { type: Type.STRING },
+      cc0SearchKeywords: { type: Type.STRING },
       imageKeywords: { type: Type.STRING },
       imageCaption: { type: Type.STRING },
       bigStatValue: { type: Type.STRING },
       bigStatLabel: { type: Type.STRING },
+      bigStatValue2: { type: Type.STRING },
+      bigStatLabel2: { type: Type.STRING },
+      quoteText: { type: Type.STRING },
+      quoteAuthor: { type: Type.STRING },
       tableHeaders: { type: Type.ARRAY, items: { type: Type.STRING } },
       tableRows: {
         type: Type.ARRAY,
@@ -1197,15 +1540,18 @@ export async function generateStage6Slides(params: {
   const outlineOverviewText = normalizedOutline
     .map(
       (sec, idx) =>
-        `${idx + 1}. [${sec.phase}] ${sec.title} (${sec.slideCount} หน้า · แนะนำ layout: ${sec.recommendedLayout}) — ${sec.description}`
+        `${idx + 1}. [${sec.slideRole || sec.phase}] ${sec.title} (${sec.slideCount} หน้า · แนะนำ layout: ${sec.recommendedLayout}) — ${sec.description}`
     )
     .join('\n');
 
-  const templateGuidance = getTemplateStylePromptGuidance(outlineTemplateId);
-  const speakerNoteWordRange = slideCount > 45 ? '50–90 คำต่อสไลด์' : '80–130 คำต่อสไลด์';
+  const templateGuidance = getTemplateStylePromptGuidance(
+    outlineTemplateId,
+    resolvedContentSlideCount
+  );
+  const speakerNoteWordRange = slideCount > 40 ? '45–80 คำต่อสไลด์' : '70–110 คำต่อสไลด์';
 
-  // Split into safe batches (max 25 slides per AI call) so up to 90 slides never hit output token limits
-  const MAX_SLIDES_PER_BATCH = 25;
+  // Split into safe batches (max 20 slides per AI call) so up to 96+ slides never hit output token limits
+  const MAX_SLIDES_PER_BATCH = 20;
   const batches: SlideSlotPlan[][] = [];
   for (let start = 0; start < slotPlans.length; start += MAX_SLIDES_PER_BATCH) {
     batches.push(slotPlans.slice(start, start + MAX_SLIDES_PER_BATCH));
@@ -1229,7 +1575,7 @@ export async function generateStage6Slides(params: {
     const batchSlotInstruction = batchSlots
       .map(
         (sl) =>
-          `- สไลด์ที่ ${sl.slideNumber}: ช่วง "${sl.sectionTitle}" | phase="${sl.phase}" | layout="${sl.recommendedLayout}"${sl.sectionDescription ? ` | แนวทาง: ${sl.sectionDescription}` : ''}`
+          `- สไลด์ที่ ${sl.slideNumber}: บทบาท="${SLIDE_ROLE_LABELS[sl.slideRole]}" (slideRole="${sl.slideRole}") | phase="${sl.phase}" | layout="${sl.recommendedLayout}" | splitDirection="${sl.splitDirection}" | ช่วง="${sl.sectionTitle}"${sl.sectionDescription ? ` | แนวทาง: ${sl.sectionDescription}` : ''}`
       )
       .join('\n');
 
@@ -1242,37 +1588,40 @@ export async function generateStage6Slides(params: {
           }`
         : '';
 
-    const prompt = `จงออกแบบชุดสไลด์ประกอบการสอน 16:9 Widescreen สำหรับสัปดาห์ที่ ${weekNumber}
-จำนวนสไลด์ทั้งหมดของบทเรียน: ${slideCount} หน้า (เวลาสอนรวม ${duration} นาที · เฉลี่ย ${(duration / slideCount).toFixed(1)} นาที/สไลด์)
+    const prompt = `จงออกแบบชุดสไลด์ประกอบการสอน 16:9 Widescreen (รูปแบบ Google Sites Blueprint & Layout Studio) สำหรับสัปดาห์ที่ ${weekNumber}
+จำนวนสไลด์ทั้งหมดของบทเรียน: ${slideCount} หน้า (เนื้อหาหลัก N = ${resolvedContentSlideCount} หน้า ตั้งแต่หน้า 3 ถึงหน้า ${2 + resolvedContentSlideCount} · เวลาสอนรวม ${duration} นาที)
 ${batchContextNote}
 
 กลุ่มเป้าหมายผู้เรียน: "${effectiveConfig.audience}"
 ภาษาและระดับภาษาที่ใช้กับกลุ่มเป้าหมาย (บังคับใช้ตลอดทั้งข้อความบนสไลด์และ Speaker Notes): "${resolvedLanguageStyle}"
 ระดับ Bloom's Taxonomy ที่ผู้สอนกำหนด: ${resolvedBloomLevels.join(' → ')}
-แม่แบบ Outline ที่ผู้สอนเลือก: ${templateDef.name} (ฟอนต์หลัก: ${effectiveConfig.theme.fontFamily} · ตัวหนังสือเนื้อหาอ่าน 16 pt)
+แม่แบบโครงสร้าง: ${templateDef.name} (ฟอนต์หลัก: ${effectiveConfig.theme.fontFamily} · ตัวหนังสือเนื้อหาอ่าน 16 pt)
 ${customWeekTitle ? `หัวข้อหลักของสัปดาห์ที่เลือก: ${customWeekTitle}` : ''}
 ${customSubtopics && customSubtopics.length > 0 ? `หัวข้อย่อยที่ต้องสอนครบถ้วน:\n- ${customSubtopics.join('\n- ')}` : ''}
 
-โครงร่างสไลด์ทั้งหมด (Outline ที่ผู้สอนกำหนด):
+โครงร่างสไลด์ทั้งหมด:
 ${outlineOverviewText}
 
-แผนรายหน้าสำหรับชุดนี้ (ต้องสร้างครบทุกหน้าตามลำดับและเลขหน้าต่อไปนี้จำนวน ${batchSizeCount} หน้าพอดี):
+แผนรายหน้าสำหรับชุดนี้ (ต้องสร้างครบทุกหน้าตามลำดับและเลขหน้าต่อไปนี้จำนวน ${batchSizeCount} หน้าพอดี ห้ามข้ามหน้า):
 ${batchSlotInstruction}
 
 ${templateGuidance}
 
-กติกาการออกแบบสไลด์มืออาชีพ (ห้ามละเมิด):
-- หลัก "One Idea per Slide" และรองรับตัวหนังสือเนื้อหาขนาด 16 pt: ข้อความบนสไลด์ต้องกระชับ อ่านง่าย สบายตา (3–5 bulletPoints สั้นๆ ต่อหน้า หรือ 4–6 การ์ดสั้นๆ สำหรับ card-grid ห้ามใส่ย่อหน้ายาวเป็นพืด!)
-- เลือกค่า layout จาก 8 ค่านี้เท่านั้นให้สอดคล้องกับแผนรายหน้าข้างต้น:
-  1) "title" (หน้าปก / หน้าคั่นช่วง / หน้าปิดท้าย Thank You & Q&A)
-  2) "two-column" (ฝั่งซ้ายข้อความ + ฝั่งขวาภาพ CC0 หรือกล่องสรุป TL;DR)
-  3) "split-screen" (แบ่งจอซ้าย-ขวา: แผงบริบท/เคส + รายการบทเรียนหรือภาพเต็มกรอบ)
-  4) "big-stat" (ตัวเลขสถิติ/ข้อความเน้นขนาดใหญ่ ต้องกรอก bigStatValue และ bigStatLabel สั้นๆ ควบคู่กับ bulletPoints 2–4 ข้อ)
-  5) "comparison-table" (ตารางเปรียบเทียบ ต้องกรอก tableHeaders 3–4 คอลัมน์ และ tableRows 3–4 แถวกระชับๆ พร้อม bulletPoints สรุป 1–2 ข้อ)
-  6) "card-grid" (ตารางการ์ด 2–6 ใบ เช่น Learning Outcomes 3 ใบ, เนื้อหาหลัก 6 ช่อง, หรือ 4 เสาหลัก ให้เขียนแต่ละข้อใน bulletPoints ในรูปแบบ "หัวข้อสั้น: คำอธิบายกระชับ")
-  7) "process-steps" (ขั้นตอนกระบวนการ/Workshop 3–4 ขั้นตอน ให้เขียนแต่ละข้อใน bulletPoints ในรูปแบบ "STEP 1 (15 นาที): รายละเอียด..." หรือ "ชื่อขั้น: รายละเอียด")
-  8) "dark-focus" (สไลด์เน้นประเด็นสำคัญ/Pain Points/กรณีศึกษาเด่นบนพื้นเข้ม มี bulletPoints 3–4 ข้อชัดเจน)
-- รูปภาพ CC0: ทุกสไลด์ต้องระบุ "imageKeywords" เป็นคำค้นหาภาษาอังกฤษ 2–4 คำที่เห็นภาพชัดเจนสำหรับค้นภาพถ่ายจริง CC0 และ "imageCaption" เป็นคำบรรยายภาพสั้นๆ ภาษาไทย (ไม่เกิน 8 คำ)
+กติกาการออกแบบสไลด์และบล็อกภาพประกอบ (ห้ามละเมิด):
+- หลัก "One Idea per Slide" แบบสไลด์นำเสนอจริง: ข้อความบนสไลด์ต้องกระชับ อ่านง่าย สบายตา (ห้ามเขียนเป็นย่อหน้ายาว 3–4 bulletPoints สั้นต่อหน้า)
+- ค่า layout ให้ใช้ให้ตรงกับแผนรายหน้า (รองรับ 10 เลย์เอาต์หลัก: "title-hero", "split-left-right", "hero-3cards", "four-col-grid", "timeline-steps", "big-stat", "grid-gallery", "comparison-table", "quote-takeaway", "visual-top-bottom")
+- ค่า slideRole ต้องตรงตามแผนรายหน้า ("cover", "outcomes", "content", "case-study", "review", "questions", "back-cover")
+- ค่า splitDirection ต้องเป็น "image-left" หรือ "image-right" ตามแผนรายหน้า
+- ถ้า layout="big-stat" ให้ระบุ bigStatValue, bigStatLabel และ (ถ้ามี) bigStatValue2, bigStatLabel2
+- ถ้า layout="comparison-table" และ slideRole="questions" (สไลด์คำถามท้ายบท พร้อมคำตอบ): บังคับระบุ tableHeaders=["คำถามท้ายบท (Questions)", "คำตอบ / เฉลย (Answers)"] และ tableRows 3 แถว x 2 คอลัมน์ โดยฝั่งซ้ายคือคำถาม 3 ข้อ และฝั่งขวาคือคำตอบ/เฉลยชัดเจนครบทั้ง 3 ข้อ รวมถึงใส่ bulletPoints 3 ข้อในรูปแบบ "ข้อที่ 1: [คำถาม] — คำตอบ: [เฉลยสั้นกระชับ]"
+- ถ้า layout="comparison-table" สำหรับเนื้อหาทั่วไป ให้ระบุ tableHeaders 2 ฝั่ง เช่น ["ข้อดี / จุดแข็ง", "ข้อควรระวัง / ข้อจำกัด"] และ tableRows 3 แถว x 2 คอลัมน์
+- ถ้า layout="quote-takeaway" (รวมถึง slideRole="back-cover" ปกหลัง) ให้ระบุ quoteText (ข้อสรุปสำคัญ 1–2 ประโยคทรงพลัง) และ quoteAuthor
+- บังคับให้สไลด์ 4 หน้าสุดท้ายของบทเรียนครบทั้ง 4 ส่วนเสมอ: (1) สไลด์กรณีศึกษา (case-study), (2) สไลด์ทบทวนเนื้อหา (review), (3) สไลด์คำถามท้ายบท พร้อมคำตอบ (questions), (4) สไลด์ปกหลัง (back-cover)
+- ส่วนภาพประกอบในแต่ละบล็อก (บังคับครบทุกสไลด์):
+  1) "aiImagePrompt": Prompt ภาษาอังกฤษคุณภาพสูง (18–35 คำ) สำหรับนำไปสร้างภาพด้วย AI Image Generator ให้ตรงกับบริบทของสไลด์หน้านั้น
+  2) "cc0SearchKeywords": คำค้นหารูปภาพแบบ CC0 บน Pexels / Pixabay (ภาษาอังกฤษ 2–5 คำที่ตรงบริบท เช่น "modern classroom teacher presentation")
+  3) "imageKeywords": คำค้นหา CC0 สั้นๆ 2–4 คำ (สอดคล้องกับ cc0SearchKeywords)
+  4) "imageCaption": คำบรรยายภาพภาษาไทยสั้นๆ (ไม่เกิน 10 คำ)
 - "speakerNotes": บทพูดบรรยายภาษาไทยธรรมชาติสำหรับอาจารย์ผู้สอนบนทุกสไลด์ เหมาะกับ "${effectiveConfig.audience}" (${speakerNoteWordRange})
 - ระบุ phase ให้ตรงกับ 4 ค่านี้เท่านั้น: "Intro & Hook", "Core Content", "Case Study & Workshop", "Wrap-up & Q&A"
 
@@ -1284,12 +1633,12 @@ ${textbookExcerpt}`;
 
     const batchStageLabel =
       batches.length > 1
-        ? `กำลังร่างเนื้อหาสไลด์ช่วงที่ ${bIdx + 1}/${batches.length} (สไลด์ที่ ${startNo}–${endNo} จาก ${slideCount} หน้า · แม่แบบ ${templateDef.shortName})...`
-        : `กำลังร่างเนื้อหาสไลด์ตาม Outline "${templateDef.shortName}" จำนวน ${slideCount} หน้า (สัปดาห์ที่ ${weekNumber})...`;
+        ? `กำลังออกแบบสไลด์ชุดที่ ${bIdx + 1}/${batches.length} (สไลด์ที่ ${startNo}–${endNo} จาก ${slideCount} หน้า · ${templateDef.shortName})...`
+        : `กำลังออกแบบสไลด์แบบ "${templateDef.shortName}" จำนวน ${slideCount} หน้า (สัปดาห์ที่ ${weekNumber})...`;
 
     const raw = await generateStructuredJson<Omit<Stage6SlidesData, 'generatedAt'>>({
       prompt,
-      systemInstruction: `คุณคือผู้เชี่ยวชาญการออกแบบสื่อนำเสนอ (Presentation Designer) และอาจารย์มหาวิทยาลัยประสบการณ์ 20+ ปี เชี่ยวชาญการสื่อสารกับผู้เรียน ${effectiveConfig.audience} ${THAI_ACADEMIC_RULES}`,
+      systemInstruction: `คุณคือผู้เชี่ยวชาญด้านการออกแบบงานนำเสนอ (Presentation Designer) และนักออกแบบเลย์เอาต์ 16:9 เพื่อนำไปจัดหน้าต่อบน Google Sites สำหรับ ${effectiveConfig.audience} ${THAI_ACADEMIC_RULES}`,
       responseSchema: schema,
       onStage,
       stageLabel: batchStageLabel,
@@ -1302,38 +1651,160 @@ ${textbookExcerpt}`;
     }
 
     const batchItems = Array.isArray(raw.slides) ? raw.slides : [];
-    for (let i = 0; i < batchItems.length; i++) {
-      const slot = batchSlots[Math.min(i, batchSlots.length - 1)];
-      collectedRawSlides.push({ raw: batchItems[i], slot });
-      if (batchItems[i]?.title) {
-        generatedTitlesSoFar.push(String(batchItems[i].title).trim());
+    // Guarantee exact slot count per batch so no slides (especially Case Study / Review / Questions / Back Cover) are ever dropped
+    for (let i = 0; i < batchSlots.length; i++) {
+      const slot = batchSlots[i];
+      const matchedRaw = batchItems[i];
+      if (matchedRaw) {
+        collectedRawSlides.push({ raw: matchedRaw, slot });
+        if (matchedRaw.title) {
+          generatedTitlesSoFar.push(String(matchedRaw.title).trim());
+        }
+      } else {
+        const fallbackTitle =
+          slot.slideRole === 'cover'
+            ? `${resolvedTopicTitle}`
+            : slot.slideRole === 'outcomes'
+              ? `เรียนสัปดาห์ที่ ${weekNumber} แล้วได้อะไร?`
+              : slot.slideRole === 'case-study'
+                ? `กรณีศึกษา: การประยุกต์ใช้${resolvedTopicTitle}`
+                : slot.slideRole === 'review'
+                  ? `ทบทวนเนื้อหาสำคัญ: ${resolvedTopicTitle}`
+                  : slot.slideRole === 'questions'
+                    ? `คำถามท้ายบท พร้อมคำตอบ: ${resolvedTopicTitle}`
+                    : slot.slideRole === 'back-cover'
+                      ? `ปกหลัง — สรุปปิดบทเรียนและพบกันใหม่สัปดาห์หน้า`
+                      : `${resolvedTopicTitle} — ประเด็นที่ ${Math.max(1, slot.slideNumber - 2)}`;
+        const fallbackBullets =
+          slot.slideRole === 'questions'
+            ? [
+                `ข้อที่ 1: หลักการสำคัญของ ${resolvedTopicTitle} คืออะไร? — คำตอบ: คือกรอบแนวคิดหลักที่ช่วยวิเคราะห์และตัดสินใจได้อย่างถูกต้องตามบริบท`,
+                `ข้อที่ 2: จากกรณีศึกษา ปัจจัยใดส่งผลต่อการตัดสินใจมากที่สุด? — คำตอบ: การแยกแยะเงื่อนไข ความเสี่ยง และหลักฐานประกอบก่อนสรุปทางเลือก`,
+                `ข้อที่ 3: จะนำความรู้เรื่องนี้ไปประยุกต์ในงานจริงได้อย่างไร? — คำตอบ: ใช้เป็นเช็กลิสต์ตรวจสอบขั้นตอนและประเมินผลลัพธ์ก่อนลงมือปฏิบัติ`,
+              ]
+            : slot.slideRole === 'case-study'
+              ? [
+                  `บริบทสถานการณ์: องค์กรตัวอย่างที่เผชิญโจทย์จริงด้าน ${resolvedTopicTitle}`,
+                  `ปัญหาและข้อจำกัด: ความเสี่ยงและข้อมูลสำคัญที่ต้องแยกแยะให้ชัดเจน`,
+                  `แนวทางแก้ไข: ประยุกต์ใช้หลักการประจำสัปดาห์ที่ ${weekNumber} อย่างเป็นขั้นตอน`,
+                  `บทเรียนสำคัญ: ข้อคิดที่ผู้เรียนนำไปปรับใช้กับงานจริงได้ทันที`,
+                ]
+              : slot.slideRole === 'review'
+                ? [
+                    `1. เป้าหมายหลัก: ทำความเข้าใจแก่นสำคัญของ ${resolvedTopicTitle}`,
+                    `2. เนื้อหาสำคัญ: เชื่อมโยงหลักการ องค์ประกอบ และตัวอย่างใช้งานจริง`,
+                    `3. กรณีศึกษา: ถอดบทเรียนและข้อควรระวังจากสถานการณ์จริง`,
+                    `4. พร้อมต่อยอด: เตรียมความพร้อมสู่กิจกรรมและบทเรียนสัปดาห์ถัดไป`,
+                  ]
+                : [
+                    `ประเด็นหลักที่ 1: สรุปแนวคิดสำคัญของ ${fallbackTitle}`,
+                    `ประเด็นหลักที่ 2: ตัวอย่างการประยุกต์ใช้ในบริบทจริง`,
+                    `ประเด็นหลักที่ 3: ข้อควรระวังและจุดตรวจสอบความเข้าใจ`,
+                  ];
+        const fallbackSlide: RawSlide = {
+          id: '',
+          slideNumber: slot.slideNumber,
+          slideRole: slot.slideRole,
+          phase: slot.phase,
+          sectionTag: SLIDE_ROLE_LABELS[slot.slideRole],
+          layout: slot.recommendedLayout,
+          splitDirection: slot.splitDirection,
+          title: fallbackTitle,
+          bulletPoints: fallbackBullets,
+          tableHeaders:
+            slot.slideRole === 'questions'
+              ? ['คำถามท้ายบท (Questions)', 'คำตอบ / เฉลย (Answers)']
+              : undefined,
+          tableRows:
+            slot.slideRole === 'questions'
+              ? [
+                  [
+                    `หลักการสำคัญของ ${resolvedTopicTitle} มีแก่นอะไรบ้าง?`,
+                    `การเข้าใจนิยาม องค์ประกอบหลัก และเงื่อนไขการนำไปใช้อย่างถูกต้องตามบริบท`,
+                  ],
+                  [
+                    `จากกรณีศึกษา เหตุใดจึงต้องวิเคราะห์ข้อจำกัดก่อนตัดสินใจ?`,
+                    `เพื่อลดความเสี่ยงและเลือกแนวทางที่สอดคล้องกับหลักฐานและเป้าหมายจริง`,
+                  ],
+                  [
+                    `ผู้เรียนจะนำความรู้เรื่องนี้ไปใช้ต่อยอดในงานจริงได้อย่างไร?`,
+                    `นำไปจัดทำเป็นแนวทางปฏิบัติและตรวจสอบความถูกต้องของงานอย่างเป็นระบบ`,
+                  ],
+                ]
+              : undefined,
+          quoteText:
+            slot.slideRole === 'back-cover'
+              ? `การเรียนรู้ที่ดีที่สุด เริ่มจากการเข้าใจแก่นหลักและนำ ${resolvedTopicTitle} ไปประยุกต์ใช้จริงได้อย่างมั่นใจ`
+              : undefined,
+          quoteAuthor:
+            slot.slideRole === 'back-cover'
+              ? `สัปดาห์ที่ ${weekNumber} · ขอบคุณและพบกันใหม่ในบทเรียนถัดไป`
+              : undefined,
+          visualCue: slot.sectionDescription || 'จัดวางภาพประกอบสอดคล้องกับเนื้อหาหน้านี้บน Google Sites',
+          aiImagePrompt: `Clean modern flat educational illustration depicting ${resolvedTopicTitle}, soft pastel sky blue, mint green, and blush pink accents, minimal Google Sites presentation style, crisp lighting, high clarity`,
+          cc0SearchKeywords: 'university students modern classroom presentation',
+          imageKeywords: 'modern education presentation',
+          imageCaption: `ภาพประกอบ ${fallbackTitle}`,
+          speakerNotes: `ในสไลด์ที่ ${slot.slideNumber} นี้เราจะอธิบายประเด็นเรื่อง ${fallbackTitle} เพื่อให้ผู้เรียนเข้าใจภาพรวมและสามารถนำไปประยุกต์ใช้ได้จริง`,
+          durationMinutes: Number((duration / Math.max(1, slideCount)).toFixed(1)),
+          alignedSlo: `SLO สัปดาห์ที่ ${weekNumber}`,
+        };
+        collectedRawSlides.push({ raw: fallbackSlide, slot });
+        generatedTitlesSoFar.push(fallbackTitle);
       }
     }
   }
 
   const ts = Date.now();
   const baseSlides = collectedRawSlides.slice(0, STAGE6_MAX_SLIDES).map(({ raw: s, slot }, i, arr) => {
-    const layout = normalizeSlideLayout(s.layout, i, slot?.recommendedLayout);
+    const slideRole = isBlueprint ? slot.slideRole : normalizeSlideRole(s.slideRole, slot.slideRole);
+    const layout = isBlueprint
+      ? GOOGLE_SITES_LAYOUTS.includes(s.layout as SlideLayoutType)
+        ? (s.layout as SlideLayoutType)
+        : slot.recommendedLayout
+      : normalizeSlideLayout(s.layout, i, slot?.recommendedLayout, false);
+    const splitDirection = normalizeSplitDirection(s.splitDirection, i);
     const phase = normalizeSlidePhase(s.phase, i, arr.length, slot?.phase);
     const maxBullets = layout === 'card-grid' ? 6 : 5;
     const bullets = Array.isArray(s.bulletPoints)
       ? s.bulletPoints.map((b) => String(b).trim()).filter(Boolean).slice(0, maxBullets)
       : [];
+    const cc0Kw = (s.cc0SearchKeywords || s.imageKeywords || 'modern education presentation').trim();
+    const aiPrompt = (
+      s.aiImagePrompt ||
+      `Clean modern educational editorial illustration for "${(s.title || slot.sectionTitle).trim()}", soft pastel blue, mint green and pink accents, minimalist layout ready for Google Sites, crisp vector aesthetic`
+    ).trim();
+
     return {
       ...s,
       id: `slide-${weekNumber}-${ts}-${i + 1}`,
       slideNumber: i + 1,
+      slideRole,
       phase,
-      sectionTag: (s.sectionTag || slot?.sectionTitle || phase).trim(),
+      sectionTag: (s.sectionTag || SLIDE_ROLE_LABELS[slideRole] || slot?.sectionTitle || phase).trim(),
       layout,
+      splitDirection,
       title: (s.title || slot?.sectionTitle || `สไลด์ที่ ${i + 1}`).trim(),
+      subtitle: (s.subtitle || '').trim() || undefined,
       bulletPoints: bullets,
-      visualCue: (s.visualCue || 'จัดวางภาพประกอบ CC0 สัดส่วน 40% ข้อความ : 60% ภาพและพื้นที่ว่าง').trim(),
-      imageKeywords: (s.imageKeywords || 'modern education classroom presentation').trim(),
+      visualCue: (s.visualCue || 'จัดวางภาพประกอบ CC0 สัดส่วนสมดุลพร้อมข้อความอ่านง่ายบน Google Sites').trim(),
+      aiImagePrompt: aiPrompt,
+      cc0SearchKeywords: cc0Kw,
+      imageKeywords: (s.imageKeywords || cc0Kw).trim(),
       imageCaption: (s.imageCaption || s.title || '').trim(),
-      bigStatValue: layout === 'big-stat' ? (s.bigStatValue || '100%').trim() : s.bigStatValue,
+      bigStatValue: layout === 'big-stat' ? (s.bigStatValue || '85%').trim() : s.bigStatValue,
       bigStatLabel:
         layout === 'big-stat' ? (s.bigStatLabel || 'ประเด็นสำคัญประจำหัวข้อ').trim() : s.bigStatLabel,
+      bigStatValue2: s.bigStatValue2?.trim() || undefined,
+      bigStatLabel2: s.bigStatLabel2?.trim() || undefined,
+      quoteText:
+        layout === 'quote-takeaway'
+          ? (s.quoteText || bullets[0] || s.title || '').trim()
+          : s.quoteText?.trim() || undefined,
+      quoteAuthor:
+        layout === 'quote-takeaway'
+          ? (s.quoteAuthor || `สรุปสาระสำคัญ · ${resolvedWeekLabel}`).trim()
+          : s.quoteAuthor?.trim() || undefined,
       tableHeaders: Array.isArray(s.tableHeaders) ? s.tableHeaders.slice(0, 4) : undefined,
       tableRows: Array.isArray(s.tableRows)
         ? s.tableRows.slice(0, 5).map((r) => (Array.isArray(r) ? r.slice(0, 4) : []))
@@ -1345,7 +1816,7 @@ ${textbookExcerpt}`;
     };
   });
 
-  // Enrich slides with real CC0 images in parallel batches of 6 with query cache (fast even for 90 slides)
+  // Enrich slides with real CC0 images in parallel batches of 6 with query cache (fast even for 90+ slides)
   onStage?.(`กำลังค้นหาและแทรกรูปภาพ CC0 ถูกลิขสิทธิ์สำหรับ ${baseSlides.length} สไลด์...`);
   const usedUrls = new Set<string>();
   const queryCache = new Map<string, Cc0ImageCandidate[]>();
@@ -1356,7 +1827,7 @@ ${textbookExcerpt}`;
     await Promise.all(
       batch.map(async (slide) => {
         if (slide.layout === 'comparison-table' || slide.layout === 'process-steps') return;
-        const query = (slide.imageKeywords || slide.title).trim();
+        const query = (slide.cc0SearchKeywords || slide.imageKeywords || slide.title).trim();
         const cacheKey = query.toLowerCase();
         try {
           let candidates = queryCache.get(cacheKey);
@@ -1371,7 +1842,7 @@ ${textbookExcerpt}`;
             slide.imageCredit = picked.credit;
           }
         } catch {
-          // Leave imageUrl undefined so user can still pick or upload in Live Preview
+          // Leave imageUrl undefined so user can still pick, paste URL, or upload in Live Preview
         }
       })
     );
@@ -1647,6 +2118,68 @@ export async function generateStage9ActiveActivity(params: {
   onStage?: (stage: string) => void;
 }): Promise<Stage9ActivityData> {
   const { tqf, syllabus, stage3, stage5Textbook, weekNumber, onStage } = params;
+  const weekPad = String(weekNumber).padStart(2, '0');
+
+  const taskItemSchema = {
+    type: Type.OBJECT,
+    required: [
+      'title',
+      'trialWeight',
+      'bloomLevel',
+      'difficultyLevel',
+      'formatType',
+      'sloCode',
+      'deliverableText',
+      'criterionTitle',
+      'scale4',
+      'scale3',
+      'scale2',
+      'scale1',
+    ],
+    properties: {
+      title: { type: Type.STRING },
+      trialWeight: { type: Type.STRING },
+      bloomLevel: { type: Type.STRING },
+      difficultyLevel: { type: Type.STRING },
+      formatType: { type: Type.STRING },
+      sloCode: { type: Type.STRING },
+      deliverableText: { type: Type.STRING },
+      criterionTitle: { type: Type.STRING },
+      weightDisclaimer: { type: Type.STRING },
+      scale4: { type: Type.STRING },
+      scale3: { type: Type.STRING },
+      scale2: { type: Type.STRING },
+      scale1: { type: Type.STRING },
+      diagramTitle: { type: Type.STRING },
+      diagramNodes: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          required: ['stepNumber', 'title', 'subtitle', 'detail'],
+          properties: {
+            stepNumber: { type: Type.STRING },
+            title: { type: Type.STRING },
+            subtitle: { type: Type.STRING },
+            detail: { type: Type.STRING },
+            badgeText: { type: Type.STRING },
+          },
+        },
+      },
+      comparisonTable: {
+        type: Type.OBJECT,
+        required: ['caption', 'headers', 'rows'],
+        properties: {
+          caption: { type: Type.STRING },
+          headers: { type: Type.ARRAY, items: { type: Type.STRING } },
+          rows: {
+            type: Type.ARRAY,
+            items: { type: Type.ARRAY, items: { type: Type.STRING } },
+          },
+          summaryRecommendation: { type: Type.STRING },
+        },
+      },
+    },
+  };
 
   const schema = {
     type: Type.OBJECT,
@@ -1662,6 +2195,8 @@ export async function generateStage9ActiveActivity(params: {
       'scenarioOrPrompt',
       'stepByStepInstructions',
       'worksheetTemplateMarkdown',
+      'formativeTask',
+      'summativeTask',
       'rubric',
     ],
     properties: {
@@ -1676,6 +2211,8 @@ export async function generateStage9ActiveActivity(params: {
       scenarioOrPrompt: { type: Type.STRING },
       stepByStepInstructions: { type: Type.ARRAY, items: { type: Type.STRING } },
       worksheetTemplateMarkdown: { type: Type.STRING },
+      formativeTask: taskItemSchema,
+      summativeTask: taskItemSchema,
       rubric: {
         type: Type.ARRAY,
         items: {
@@ -1696,12 +2233,25 @@ export async function generateStage9ActiveActivity(params: {
   };
 
   const weekMap = stage3?.mappings.find((m) => m.weekNumber === weekNumber);
-  const prompt = `จงออกแบบ "กิจกรรมรายสัปดาห์แบบ Active Learning" สำหรับสัปดาห์ที่ ${weekNumber} ให้สอดคล้องกับ Course Schedule และ SLO ประจำสัปดาห์:
-1. ระบุชื่อกิจกรรม, รูปแบบ (เช่น PBL, Case-Based Learning, Workshop, Role-Play), ลักษณะกลุ่ม (เดี่ยว/กลุ่มย่อย 4–5 คน), ระยะเวลา และรหัส SLO ที่วัดผล
-2. scenarioOrPrompt: โจทย์กรณีศึกษา/สถานการณ์จำลองที่สมจริงและท้าทายสำหรับผู้เรียนทุกเจเนอเรชัน
-3. stepByStepInstructions: ขั้นตอนดำเนินกิจกรรมทีละขั้น (รองรับทั้งห้องเรียน On-site และ Online Breakout Room)
-4. worksheetTemplateMarkdown: ใบงานแม่แบบ (Worksheet Template) ในรูปแบบ Markdown พร้อมช่องกรอกชื่อ-รหัสนักศึกษา, ตารางวิเคราะห์/คำถามนำ และพื้นที่สรุปผลที่นำไปพิมพ์แจกได้ทันที
-5. rubric: เกณฑ์การให้คะแนน (Scoring Rubric 4 ระดับ: ดีเยี่ยม / ดี / พอใช้ / ควรปรับปรุง) อย่างน้อย 4 เกณฑ์ โดยมีรหัส SLO และคะแนนน้ำหนักกำกับทุกเกณฑ์
+  const prompt = `จงออกแบบเอกสาร "กิจกรรมการเรียนรู้" ประจำสัปดาห์ ${weekPad} ตามต้นแบบ "BUS22667 _ สัปดาห์ 02 _ กิจกรรมการเรียนรู้.pdf" โดยต้องประกอบด้วย 2 ส่วนหลัก:
+
+1. **Formative Task (formativeTask)**:
+   - title: เช่น "แยกประเด็นจากกรณี · เลือกโครงสร้างองค์กรจากความเสี่ยง ไม่ใช่จากชื่อ" (ปรับให้ตรงกับหัวข้อสัปดาห์ที่ ${weekNumber})
+   - trialWeight: "0%", bloomLevel: "Understand", difficultyLevel: "ง่าย", formatType: "วิเคราะห์กรณี", sloCode: "SLO-${weekPad}.1"
+   - deliverableText: อธิบายกรณีศึกษาเป็นแผนผังสั้น (เช่น «ผู้ก่อตั้งสองคนเปิดร้านอาหารโดยมีนักลงทุนใหม่» เป็นแผนผังสั้น)
+   - criterionTitle: "ความถูกต้องของประเด็นและหลักฐาน"
+   - scale4..scale1: เกณฑ์ 4 ระดับ (4 แยกข้อมูลถูกต้อง ระบุแหล่งตรวจ และอธิบายข้อจำกัด / 3 แยกข้อมูลหลักและให้หลักฐานที่ตรงประเด็น / 2 แยกได้บางส่วน แต่สับสนหลักฐานกับข้อสันนิษฐาน / 1 ยังอธิบายประเด็นหลักไม่ได้ ให้ทวนแล้วส่งใหม่)
+   - diagramNodes: แผนผังสั้น 4 ขั้นตอน (1. ข้อเท็จจริงจากกรณีศึกษา, 2. ประเด็นความเสี่ยง/หลักการสำคัญ, 3. แหล่งตรวจสอบและหลักฐานอ้างอิง, 4. ข้อจำกัดและข้อเท็จจริงที่ต้องถามเพิ่ม) เพื่อใช้สร้างภาพแผนผัง (Visual Diagram)
+
+2. **Summative Task (summativeTask)**:
+   - title: เช่น "ชิ้นงานประยุกต์ · <ชื่อหัวข้อสัปดาห์>"
+   - trialWeight: "100%", bloomLevel: "Analyze", difficultyLevel: "ปานกลาง", formatType: "แบบฝึกหัด", sloCode: "SLO-${weekPad}.3"
+   - deliverableText: ทำตารางเทียบอย่างน้อยสองทางเลือก โดยอ้างแหล่งข้อมูลทางการ (เช่น หน้า DBD / ตัวบทกฎหมาย) และระบุข้อเท็จจริงที่ยังขาดก่อนเสนอความเห็น
+   - weightDisclaimer: "น้ำหนัก 100% เฉพาะคะแนนกิจกรรมทดลองสัปดาห์นี้ ไม่ใช่น้ำหนักทางการของรายวิชา"
+   - scale4..scale1: เกณฑ์ 4 ระดับ (4 แสดงผลลัพธ์ชัด ตรวจสอบเหตุผล แหล่งที่มา และข้อจำกัดได้ครบ / 3 ผลลัพธ์และเหตุผลถูกต้องในส่วนหลัก มีหลักฐานตรวจได้ / 2 เข้าประเด็นบางส่วน แต่หลักฐานหรือวิธีใช้ยังไม่ครบ / 1 ชิ้นงานไม่แสดงหลักฐานหรือไม่ตอบผลลัพธ์)
+   - comparisonTable: ตารางเปรียบเทียบอย่างน้อย 2 ทางเลือก (5 คอลัมน์: ประเด็นเปรียบเทียบ, ทางเลือกที่ 1, ทางเลือกที่ 2, อ้างอิงหลักฐานทางการ/หน้า DBD, ข้อเท็จจริงที่ยังขาดก่อนเสนอความเห็น) อย่างน้อย 4–5 แถว พร้อม summaryRecommendation
+
+3. **scenarioOrPrompt, stepByStepInstructions, worksheetTemplateMarkdown, rubric**: ให้สอดคล้องกับ Formative และ Summative ข้างต้นครบถ้วน
 
 ${buildCourseContextSummary(tqf, syllabus, weekNumber)}
 ${weekMap ? `\nMapping สัปดาห์ที่ ${weekNumber}: SLO=[${weekMap.sloItems.join(', ')}] | การประเมิน=[${weekMap.assessmentMethods.join(', ')}]` : ''}
@@ -1709,32 +2259,59 @@ ${stage5Textbook ? `\nหัวข้อเอกสารคำสอนขั�
 
   const raw = await generateStructuredJson<Omit<Stage9ActivityData, 'generatedAt'>>({
     prompt,
-    systemInstruction: `คุณคือผู้เชี่ยวชาญการออกแบบการเรียนรู้เชิงรุก (Active Learning Designer) ระดับอุดมศึกษา ${THAI_ACADEMIC_RULES}`,
+    systemInstruction: `คุณคือผู้เชี่ยวชาญการออกแบบกิจกรรมการเรียนรู้ระดับอุดมศึกษาตามต้นแบบ BUS22667 (Formative แผนผังสั้น + Summative ตารางเปรียบเทียบทางเลือก + รูบริก 4 ระดับ) ${THAI_ACADEMIC_RULES}`,
     responseSchema: schema,
     onStage,
-    stageLabel: `กำลังออกแบบกิจกรรม Active Learning, ใบงานแม่แบบ และ Scoring Rubric สำหรับสัปดาห์ที่ ${weekNumber}...`,
+    stageLabel: `กำลังออกแบบเอกสารกิจกรรมการเรียนรู้ (Formative แผนผังสั้น + Summative ตารางเปรียบเทียบ) สัปดาห์ที่ ${weekNumber}...`,
   });
 
   const ts = Date.now();
-  return {
+  const initialData: Stage9ActivityData = {
     weekNumber,
-    weekLabel: raw.weekLabel || `สัปดาห์ที่ ${weekNumber}`,
-    topicTitle: raw.topicTitle || weekMap?.topic || `สัปดาห์ที่ ${weekNumber}`,
-    activityTitle: raw.activityTitle || `กิจกรรมปฏิบัติการ สัปดาห์ที่ ${weekNumber}`,
-    activityType: raw.activityType || 'Case-Based Learning / Workshop',
-    groupMode: raw.groupMode || 'กลุ่มย่อย 4–5 คน',
-    durationMinutes: Number(raw.durationMinutes) || 35,
-    alignedSloCodes: Array.isArray(raw.alignedSloCodes) ? raw.alignedSloCodes : [],
+    weekLabel: raw.weekLabel || `สัปดาห์ ${weekPad}`,
+    topicTitle: raw.topicTitle || weekMap?.topic || `สัปดาห์ ${weekPad}`,
+    activityTitle: raw.activityTitle || `กิจกรรมการเรียนรู้ — สัปดาห์ ${weekPad}`,
+    activityType: raw.activityType || 'Formative (วิเคราะห์กรณี) & Summative (แบบฝึกหัดตารางเทียบ)',
+    groupMode: raw.groupMode || 'รายบุคคล / กลุ่มย่อย',
+    durationMinutes: Number(raw.durationMinutes) || 45,
+    alignedSloCodes: Array.isArray(raw.alignedSloCodes) ? raw.alignedSloCodes : [`SLO-${weekPad}.1`, `SLO-${weekPad}.3`],
     scenarioOrPrompt: normalizeThaiAcademicMarkdown(raw.scenarioOrPrompt || ''),
     stepByStepInstructions: Array.isArray(raw.stepByStepInstructions) ? raw.stepByStepInstructions : [],
     worksheetTemplateMarkdown: normalizeThaiAcademicMarkdown(raw.worksheetTemplateMarkdown || ''),
+    formativeTask: raw.formativeTask
+      ? {
+          ...raw.formativeTask,
+          id: `formative-w${weekPad}`,
+          kind: 'Formative',
+          diagramNodes: (raw.formativeTask.diagramNodes || []).map((n, idx) => ({
+            ...n,
+            id: `node-${weekNumber}-${idx + 1}`,
+          })),
+        }
+      : undefined,
+    summativeTask: raw.summativeTask
+      ? {
+          ...raw.summativeTask,
+          id: `summative-w${weekPad}`,
+          kind: 'Summative',
+        }
+      : undefined,
     rubric: (raw.rubric || []).map((r, i) => ({
       ...r,
       id: `rub-${weekNumber}-${ts}-${i + 1}`,
-      weightPoints: Number(r.weightPoints) || 5,
+      weightPoints: Number(r.weightPoints) ?? 0,
     })),
     generatedAt: new Date().toISOString(),
   };
+
+  return synthesizeStage9TemplateFromCourseData({
+    weekNumber,
+    weekTopic: initialData.topicTitle,
+    tqf,
+    syllabus,
+    stage3,
+    existing: initialData,
+  });
 }
 
 /* ============================================================
@@ -1749,6 +2326,8 @@ export async function generateStage10VideoPackage(params: {
   onStage?: (stage: string) => void;
 }): Promise<Stage10VideoPackageData> {
   const { tqf, syllabus, stage5Textbook, stage6Slides, weekNumber, onStage } = params;
+  const weekPad = String(weekNumber).padStart(2, '0');
+  const courseCode = tqf?.generalInfo?.courseCode || 'BUS22667';
 
   const schema = {
     type: Type.OBJECT,
@@ -1763,26 +2342,74 @@ export async function generateStage10VideoPackage(params: {
         type: Type.ARRAY,
         items: {
           type: Type.OBJECT,
-          required: ['clipNumber', 'title', 'targetDurationMinutes', 'alignedSlo', 'avatarPromptNote', 'narrationScript', 'storyboard'],
+          required: [
+            'clipNumber',
+            'clipCode',
+            'setCode',
+            'title',
+            'targetDurationMinutes',
+            'alignedSlo',
+            'alignedSloDescription',
+            'learningEvidence',
+            'sourceReference',
+            'avatarPromptNote',
+            'narrationScript',
+            'storyboard',
+          ],
           properties: {
             clipNumber: { type: Type.INTEGER },
+            clipCode: { type: Type.STRING, description: 'รหัสคลิป เช่น C25, C26' },
+            setCode: { type: Type.STRING, description: 'รหัสชุด เช่น B25, B26' },
             title: { type: Type.STRING },
             targetDurationMinutes: { type: Type.INTEGER },
-            alignedSlo: { type: Type.STRING },
+            alignedSlo: { type: Type.STRING, description: 'เช่น SLO 02.3' },
+            alignedSloDescription: { type: Type.STRING },
+            learningEvidence: { type: Type.STRING, description: 'หลักฐานการเรียนรู้: ...' },
+            sourceReference: { type: Type.STRING, description: 'เช่น บทพูดต้นฉบับ C25 / ต้นทาง: เนื้อหาการเรียนรู้สัปดาห์ 02 (กรณีสมมติ)' },
             avatarPromptNote: { type: Type.STRING },
             narrationScript: { type: Type.STRING },
             storyboard: {
               type: Type.ARRAY,
               items: {
                 type: Type.OBJECT,
-                required: ['sceneNumber', 'timecode', 'shotType', 'visualDescription', 'onScreenText', 'narrationExcerpt'],
+                required: [
+                  'sceneNumber',
+                  'slideNumber',
+                  'sceneCode',
+                  'sceneTitle',
+                  'coreEssence',
+                  'sloCode',
+                  'mediaTypeLabel',
+                  'timecode',
+                  'pauseSeconds',
+                  'shotType',
+                  'narrationExcerpt',
+                  'onScreenText',
+                  'visualDescription',
+                  'checkpointNote',
+                  'checkpointBadge',
+                  'voiceDirection',
+                  'pauseCueNote',
+                ],
                 properties: {
                   sceneNumber: { type: Type.INTEGER },
-                  timecode: { type: Type.STRING },
+                  slideNumber: { type: Type.INTEGER },
+                  sceneCode: { type: Type.STRING, description: 'เช่น W02-C25-S01' },
+                  sceneTitle: { type: Type.STRING, description: 'เรื่อง (คอลัมน์ 2)' },
+                  coreEssence: { type: Type.STRING, description: 'สาระหลัก (คอลัมน์ 2)' },
+                  sloCode: { type: Type.STRING, description: 'เช่น SLO 02.3' },
+                  mediaTypeLabel: { type: Type.STRING, description: 'เช่น ภาพเปรียบเทียบ, ตารางหลักฐาน, แผนผังทางเลือก, การ์ดตรวจสอบ' },
+                  timecode: { type: Type.STRING, description: 'เช่น 00:00–01:00' },
+                  pauseSeconds: { type: Type.NUMBER, description: 'เช่น 1.0, 1.5, 0.5' },
+                  titleBumperNote: { type: Type.STRING, description: 'ไตเติลต้น 5 วินาที หรือ ไตเติลท้าย 5 วินาที' },
                   shotType: { type: Type.STRING, description: 'Presenter, Slide, Split-Screen, B-Roll หรือ Demo' },
-                  visualDescription: { type: Type.STRING },
-                  onScreenText: { type: Type.STRING },
-                  narrationExcerpt: { type: Type.STRING },
+                  narrationExcerpt: { type: Type.STRING, description: 'เสียงบรรยายสำหรับส่ง HeyGen' },
+                  onScreenText: { type: Type.STRING, description: 'ข้อความบนภาพ (คั่นบรรทัดด้วย \\n)' },
+                  visualDescription: { type: Type.STRING, description: 'สื่อและโน้ตทีมผลิต' },
+                  checkpointNote: { type: Type.STRING, description: 'จุดตรวจ (คอลัมน์ 5)' },
+                  checkpointBadge: { type: Type.STRING, description: 'ป้ายจุดตรวจ เช่น [เปิดเห็นข้อขัดแย้ง]' },
+                  voiceDirection: { type: Type.STRING, description: 'กำกับเสียง (ภาษาอังกฤษสำหรับ HeyGen / TTS เช่น Speak with a warm...)' },
+                  pauseCueNote: { type: Type.STRING, description: 'จุดหยุด เช่น เว้น 1.0 วินาที หลัง “...”' },
                 },
               },
             },
@@ -1793,57 +2420,227 @@ export async function generateStage10VideoPackage(params: {
     },
   };
 
-  const slidesContext = stage6Slides
-    ? `\nสไลด์จากขั้นตอนที่ 6 (${stage6Slides.slides.length} แผ่น):\n${stage6Slides.slides
+  const slidesCount = stage6Slides?.slides?.length || 0;
+  const slidesContext = stage6Slides && slidesCount > 0
+    ? `\nสไลด์จากขั้นตอนที่ 6 ทั้งหมด (${slidesCount} แผ่น — ต้องสร้าง Storyboard Version B ให้ครบทุกสไลด์ แผ่นละ 1 แถว/Scene):\n${stage6Slides.slides
         .map((s) => `สไลด์ ${s.slideNumber}: ${s.title} | Bullet: ${s.bulletPoints.join('; ')} | Visual: ${s.visualCue}`)
         .join('\n')
-        .slice(0, 6000)}`
+        .slice(0, 9000)}`
     : '';
 
-  const prompt = `จงจัดทำ "ชุดผลิตวิดีโอการสอนแบบ Micro-learning (Video Production Package)" สำหรับสัปดาห์ที่ ${weekNumber} โดยอ้างอิงเนื้อหาและสไลด์จากขั้นตอนที่ 5–6:
-- แบ่งเนื้อหาออกเป็น 3–4 คลิปสั้น (Micro-learning คลิปละ 5–8 นาที)
-- แต่ละคลิปต้องมี:
-  1. narrationScript: บทพูดบรรยายภาษาพูดที่เป็นธรรมชาติ อบอุ่น เป็นกันเอง มีจังหวะหยุดหายใจและเน้นเสียง พร้อมนำไปใช้กับ AI Avatar (เช่น HeyGen) หรือบันทึกเสียงผู้สอนจริงได้ทันที
-  2. avatarPromptNote: คำแนะนำน้ำเสียง สีหน้า และจังหวะการพูดสำหรับ AI Avatar / ผู้บรรยาย
-  3. storyboard: ตาราง Storyboard & Cut Scenes อย่างน้อย 4–6 ซีนต่อคลิป ระบุ timecode (เช่น 00:00–00:45), shotType ("Presenter" | "Slide" | "Split-Screen" | "B-Roll" | "Demo"), visualDescription (ระบุหมายเลขสไลด์หรือภาพ Insert B-Roll ชัดเจน), onScreenText (ข้อความขึ้นหน้าจอ/Lower Third) และ narrationExcerpt
+  const prompt = `จงจัดทำ "เอกสารกำกับการผลิตวิดีโอการสอน Storyboard Version B (อ้างอิงต้นแบบ BUS22667-W02-C25-Storyboard-Version-B.pdf)" สำหรับสัปดาห์ที่ ${weekNumber} (${courseCode}):
+ข้อกำหนดสำคัญ:
+1. ต้องสร้างตาราง Storyboard Version B ให้ "ครบทุกสไลด์" (${slidesCount > 0 ? `ทั้ง ${slidesCount} สไลด์จากขั้นตอนที่ 6 โดย 1 สไลด์ = 1 แถว Scene` : 'อย่างน้อย 6–8 สไลด์ครอบคลุมเนื้อหาทั้งสัปดาห์'})
+2. อ้างอิงโครงสร้างตาราง 5 คอลัมน์ตามต้นแบบ Storyboard Version B อย่างเคร่งครัด:
+   - คอลัมน์ 1 (ลำดับภาพและรหัสฉาก): ภาพ N / Scene NN, รหัสฉาก W${weekPad}-C25-SNN
+   - คอลัมน์ 2 (เรื่อง สาระหลัก และ LO): เรื่อง (sceneTitle), สาระหลัก (coreEssence), รหัส SLO (sloCode เช่น SLO ${weekPad}.3)
+   - คอลัมน์ 3 (Version B ประเภทสื่อและเวลา): ประเภทสื่อ (ภาพเปรียบเทียบ / ตารางหลักฐาน / แผนผังทางเลือก / การ์ดตรวจสอบ), ช่วงเวลาแผน (timecode คำนวณจาก 120 คำต่อนาที + Pause + ไตเติลต้น 5 วินาที / ท้าย 5 วินาที), Pause (วินาที)
+   - คอลัมน์ 4 (Version B เนื้อหา): เสียงบรรยาย (narrationExcerpt บทพูดภาษาไทยธรรมชาติพร้อมส่งเข้า HeyGen ทันที), ข้อความบนภาพ (onScreenText 3–4 บรรทัดชัดเจน), สื่อและโน้ตทีมผลิต (visualDescription)
+   - คอลัมน์ 5 (ข้อสังเกต/ข้อเสนอแนะ): จุดตรวจ (checkpointNote + checkpointBadge ในวงเล็บเหลี่ยม เช่น [เปิดเห็นข้อขัดแย้ง]), กำกับเสียง (voiceDirection ภาษาอังกฤษสำหรับกำกับน้ำเสียง HeyGen), จุดหยุด (pauseCueNote เช่น เว้น 1.0 วินาที หลัง “...”)
+3. คำนวณเวลาแผนจากจำนวนคำที่ความเร็ว 120 คำต่อนาที + เวลา Pause + ไตเติล 10 วินาที (ต้น 5 / ท้าย 5)
 
 ${buildCourseContextSummary(tqf, syllabus, weekNumber)}
 ${stage5Textbook ? `\nหัวข้อเอกสารคำสอนขั้นตอนที่ 5: ${stage5Textbook.title}` : ''}${slidesContext}`;
 
   const raw = await generateStructuredJson<Omit<Stage10VideoPackageData, 'generatedAt'>>({
     prompt,
-    systemInstruction: `คุณคือผู้กำกับสื่อการสอนดิจิทัล (Instructional Video Producer) และ Instructional Designer ${THAI_ACADEMIC_RULES}`,
+    systemInstruction: `คุณคือผู้กำกับสื่อการสอนดิจิทัล (Instructional Video Producer) และผู้ออกแบบ Storyboard Version B ตามมาตรฐาน มคอ. ${THAI_ACADEMIC_RULES}`,
     responseSchema: schema,
     onStage,
-    stageLabel: `กำลังเขียนบทพูด Micro-learning และ Storyboard วิดีโอการสอนสำหรับสัปดาห์ที่ ${weekNumber}...`,
+    stageLabel: `กำลังสร้าง Storyboard Version B ครบทุกสไลด์และบทพูด HeyGen สำหรับสัปดาห์ที่ ${weekNumber}...`,
   });
 
   const ts = Date.now();
   const validShots = new Set(['Presenter', 'Slide', 'Split-Screen', 'B-Roll', 'Demo']);
+  const layoutKinds: Array<'comparison' | 'weights-table' | 'calculation' | 'flowchart' | 'checklist'> = [
+    'comparison',
+    'weights-table',
+    'calculation',
+    'flowchart',
+    'checklist',
+  ];
+
+  const fallbackAllSlidesClip = buildAllSlidesVersionBClip({
+    weekNumber,
+    weekTopic: raw.topicTitle || stage6Slides?.topicTitle || `สัปดาห์ ${weekPad}`,
+    stage6Slides,
+    clipNumber: 1,
+    clipCode: weekNumber === 2 ? 'C23' : `C${21 + weekNumber}`,
+    setCode: weekNumber === 2 ? 'B23' : `B${21 + weekNumber}`,
+    preserveExactW02C23FirstFive: weekNumber === 2,
+  });
+
+  const targetTotalSlides = fallbackAllSlidesClip.storyboard.length;
+
   return {
     weekNumber,
-    weekLabel: raw.weekLabel || `สัปดาห์ที่ ${weekNumber}`,
-    topicTitle: raw.topicTitle || stage6Slides?.topicTitle || `สัปดาห์ที่ ${weekNumber}`,
-    totalDurationMinutes: Number(raw.totalDurationMinutes) || 24,
-    productionOverview: raw.productionOverview || '',
-    clips: (raw.clips || []).map((c, ci) => ({
-      ...c,
-      id: `clip-${weekNumber}-${ts}-${ci + 1}`,
-      clipNumber: Number(c.clipNumber) || ci + 1,
-      targetDurationMinutes: Number(c.targetDurationMinutes) || 6,
-      narrationScript: normalizeThaiAcademicMarkdown(c.narrationScript || ''),
-      storyboard: (c.storyboard || []).map((sc, si) => ({
-        ...sc,
-        id: `scene-${weekNumber}-${ts}-${ci + 1}-${si + 1}`,
-        sceneNumber: Number(sc.sceneNumber) || si + 1,
-        shotType: (validShots.has(sc.shotType) ? sc.shotType : 'Slide') as
-          | 'Presenter'
-          | 'Slide'
-          | 'Split-Screen'
-          | 'B-Roll'
-          | 'Demo',
-      })),
-    })),
+    weekLabel: raw.weekLabel || `สัปดาห์ ${weekPad}`,
+    topicTitle: raw.topicTitle || stage6Slides?.topicTitle || `สัปดาห์ ${weekPad}`,
+    courseCode,
+    totalDurationMinutes: Number(raw.totalDurationMinutes) || 15,
+    productionOverview:
+      raw.productionOverview ||
+      `เอกสารข้อมูลที่ส่งให้ HeyGen (HeyGen ฉบับขยาย อ้างอิงต้นแบบ BUS22667 W02 C23) และตารางกำกับการผลิตวิดีโอการสอน Storyboard Version B ครบทุกสไลด์ (${targetTotalSlides} สไลด์)`,
+    clips: (raw.clips && raw.clips.length > 0 ? raw.clips : [fallbackAllSlidesClip]).map((c, ci) => {
+      const clipCode = c.clipCode || (weekNumber === 2 && ci === 0 ? 'C23' : `C${23 + ci}`);
+      const setCode = c.setCode || (weekNumber === 2 && ci === 0 ? 'B23' : `B${23 + ci}`);
+      const rawScenes = c.storyboard || [];
+
+      // Guarantee that every slide (1..targetTotalSlides) has a complete HeyGen Expanded scene!
+      const mergedRawScenes = Array.from({ length: Math.max(targetTotalSlides, rawScenes.length) }, (_, si) => {
+        const aiScene = rawScenes[si];
+        const fallbackScene =
+          fallbackAllSlidesClip.storyboard[si] ||
+          fallbackAllSlidesClip.storyboard[fallbackAllSlidesClip.storyboard.length - 1];
+        if (!aiScene) {
+          return fallbackScene;
+        }
+        return {
+          ...fallbackScene,
+          ...aiScene,
+          sceneNumber: si + 1,
+          slideNumber: si + 1,
+          sceneTitle: aiScene.sceneTitle || fallbackScene.sceneTitle,
+          coreEssence: aiScene.coreEssence || fallbackScene.coreEssence,
+          narrationExcerpt:
+            aiScene.narrationExcerpt && aiScene.narrationExcerpt.trim().length > 30
+              ? aiScene.narrationExcerpt.trim()
+              : fallbackScene.narrationExcerpt,
+          onScreenText: aiScene.onScreenText || fallbackScene.onScreenText,
+          visualDescription: aiScene.visualDescription || fallbackScene.visualDescription,
+          checkpointNote: aiScene.checkpointNote || fallbackScene.checkpointNote,
+          checkpointBadge: aiScene.checkpointBadge || fallbackScene.checkpointBadge,
+          voiceDirection: aiScene.voiceDirection || fallbackScene.voiceDirection,
+          pauseCueNote: aiScene.pauseCueNote || fallbackScene.pauseCueNote,
+          pauseSeconds:
+            typeof aiScene.pauseSeconds === 'number' && aiScene.pauseSeconds > 0
+              ? aiScene.pauseSeconds
+              : fallbackScene.pauseSeconds,
+        };
+      });
+
+      const totalScenes = mergedRawScenes.length;
+      const sceneRangeLabel = `Scene 01–${String(Math.max(1, totalScenes)).padStart(2, '0')}`;
+
+      let totalWords = 0;
+      let totalPause = 0;
+      let elapsedSec = 5;
+
+      const normalizedScenes = mergedRawScenes.map((sc, si) => {
+        const scNum = si + 1;
+        const scPad = String(scNum).padStart(2, '0');
+        const narration = (sc.narrationExcerpt || '').trim();
+        const words = Math.max(35, Math.round(narration.replace(/\s+/g, '').length / 4.2));
+        totalWords += words;
+        const pauseSec = typeof sc.pauseSeconds === 'number' && sc.pauseSeconds > 0 ? sc.pauseSeconds : 1.0;
+        totalPause += pauseSec;
+
+        const speakSec = Math.round((words / 120) * 60 * 2) / 2;
+        const startSec = si === 0 ? 0 : elapsedSec;
+        const endSec =
+          si === 0
+            ? speakSec + pauseSec + 5
+            : si === totalScenes - 1
+              ? elapsedSec + speakSec + pauseSec + 5
+              : elapsedSec + speakSec + pauseSec;
+        elapsedSec = endSec;
+
+        const fmtSec = (sec: number) => {
+          const m = Math.floor(sec / 60);
+          const r = sec - m * 60;
+          const w = Math.floor(r);
+          const t = Math.round((r - w) * 10);
+          return `${String(m).padStart(2, '0')}:${String(w).padStart(2, '0')}${t > 0 ? `.${t}` : ''}`;
+        };
+
+        return {
+          ...sc,
+          id: `scene-${weekNumber}-${ts}-${ci + 1}-${si + 1}`,
+          sceneNumber: scNum,
+          slideNumber: scNum,
+          sceneCode: `W${weekPad}-${clipCode}-S${scPad}`,
+          sceneTitle: sc.sceneTitle || `สไลด์ที่ ${scNum}`,
+          coreEssence: sc.coreEssence || sc.sceneTitle || '',
+          sloCode: sc.sloCode || c.alignedSlo || `SLO ${weekPad}.3`,
+          mediaTypeLabel: sc.mediaTypeLabel || 'ภาพเปรียบเทียบ',
+          sceneRangeLabel,
+          timecode: `${fmtSec(startSec)}–${fmtSec(endSec)}`,
+          pauseSeconds: pauseSec,
+          titleBumperNote:
+            si === 0 ? 'ไตเติลต้น 5 วินาที' : si === totalScenes - 1 ? 'ไตเติลท้าย 5 วินาที' : undefined,
+          shotType: (validShots.has(sc.shotType) ? sc.shotType : 'Slide') as
+            | 'Presenter'
+            | 'Slide'
+            | 'Split-Screen'
+            | 'B-Roll'
+            | 'Demo',
+          narrationExcerpt: narration,
+          onScreenText: sc.onScreenText || '',
+          visualDescription: sc.visualDescription || '',
+          checkpointNote: sc.checkpointNote || 'ตรวจสอบความสอดคล้องของหลักฐานและข้อสมมติ',
+          checkpointBadge: sc.checkpointBadge || `[Scene ${scPad}]`,
+          voiceDirection:
+            sc.voiceDirection ||
+            'Speak at a clear 120 WPM conversational pace with natural emphasis on key phrases.',
+          pauseCueNote: sc.pauseCueNote || `เว้น ${pauseSec.toFixed(1)} วินาที หลังจบประเด็นหลัก`,
+          reviewerNote: '',
+          draftLayoutKind: layoutKinds[si % layoutKinds.length],
+        };
+      });
+
+      const totalMinutes = Math.floor(elapsedSec / 60);
+      const remSec = Math.round(elapsedSec - totalMinutes * 60);
+      const plannedTimeDisplay = `${String(totalMinutes).padStart(2, '0')}:${String(remSec).padStart(2, '0')}`;
+      const minSec = Math.max(45, Math.round(elapsedSec * 0.85));
+      const minMin = Math.floor(minSec / 60);
+      const minRem = Math.round(minSec - minMin * 60);
+      const estimatedTimeRangeDisplay = `${minMin}:${String(minRem).padStart(2, '0')}–${totalMinutes}:${String(remSec).padStart(2, '0')}`;
+      const setCodeAndTotalTime = `ชุด ${setCode} รวม ${plannedTimeDisplay}`;
+
+      const finalScenes = normalizedScenes.map((s) => ({
+        ...s,
+        setCodeAndTotalTime,
+      }));
+
+      return {
+        ...c,
+        id: `clip-${weekNumber}-${ts}-${ci + 1}`,
+        clipNumber: Number(c.clipNumber) || ci + 1,
+        clipCode,
+        teachingClipNumber: clipCode.replace(/\D+/g, '') || '23',
+        setCode,
+        versionLabel: `HeyGen ฉบับขยาย + Storyboard Version B (ครบทุกสไลด์ ${finalScenes.length} สไลด์)`,
+        targetDurationMinutes: Number(c.targetDurationMinutes) || Math.max(1, Math.round(elapsedSec / 60)),
+        plannedTimeDisplay,
+        estimatedTimeRangeDisplay,
+        wordCount: totalWords,
+        wordsPerMinute: 120,
+        totalPauseSeconds: Number(totalPause.toFixed(1)),
+        titleBumperSeconds: 10,
+        alignedSlo: c.alignedSlo || `SLO ${weekPad}.3`,
+        alignedSloDescription:
+          c.alignedSloDescription ||
+          'แยกค่าเริ่มต้น ค่าใช้จ่ายประจำ ความพร้อมด้านบัญชี และภาระงานกำกับดูแล',
+        learningEvidence:
+          c.learningEvidence ||
+          'หลักฐานการเรียนรู้: ตารางต้นทุนสองทางเลือกในหกเดือน แยกสมมติฐานจากตัวเลขที่ยืนยันได้',
+        sourceReference:
+          c.sourceReference ||
+          `บทพูดต้นฉบับ ${clipCode} / ต้นทาง: เนื้อหาการเรียนรู้สัปดาห์ ${weekPad} (กรณีสมมติ)`,
+        sourceOriginLabel: `ต้นทาง: เนื้อหาการเรียนรู้สัปดาห์ ${weekPad} (กรณีสมมติ)`,
+        externalReferenceLabel: 'กรมพัฒนาธุรกิจการค้า: หน้าที่ด้านบัญชีและเอกสารของกิจการ',
+        heygenImportInstruction:
+          'นำเข้าเฉพาะบทพูดใต้ Script ใช้ Panda Voice Director และปุ่ม Pause แยกกัน เพดานคลิป 5:00 นาที',
+        heygenVerifyInstruction: 'ต้องตรวจจากไฟล์จริงก่อนใช้',
+        avatarPromptNote:
+          'นำเข้าเฉพาะบทพูดใต้ Script ใช้ Panda Voice Director และปุ่ม Pause แยกกัน เพดานคลิป 5:00 นาที',
+        narrationScript:
+          finalScenes.length > 0
+            ? finalScenes.map((s) => s.narrationExcerpt).join('\n\n')
+            : normalizeThaiAcademicMarkdown(c.narrationScript || ''),
+        storyboard: finalScenes,
+      };
+    }),
     postProductionNotes: raw.postProductionNotes || '',
     generatedAt: new Date().toISOString(),
   };

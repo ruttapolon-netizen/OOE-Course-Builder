@@ -56,6 +56,12 @@ interface SyllabusViewerProps {
   subtopicAnalysisStageMessage?: string;
   subtopicAnalysisError?: string | null;
   subtopicAnalysisNotice?: string | null;
+  onGenerateFromTqf?: (weekIndex?: number) => void;
+  isGeneratingFromTqf?: boolean;
+  generatingFromTqfWeekIndex?: number | null;
+  generateFromTqfStageMessage?: string;
+  generateFromTqfError?: string | null;
+  generateFromTqfNotice?: string | null;
 }
 
 const FieldRow: React.FC<{ label: string; value: string | string[] | undefined }> = ({ label, value }) => {
@@ -194,6 +200,12 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
   subtopicAnalysisStageMessage,
   subtopicAnalysisError,
   subtopicAnalysisNotice,
+  onGenerateFromTqf,
+  isGeneratingFromTqf = false,
+  generatingFromTqfWeekIndex = null,
+  generateFromTqfStageMessage,
+  generateFromTqfError,
+  generateFromTqfNotice,
 }) => {
   const canEdit = Boolean(onUpdateData);
   const [viewMode, setViewMode] = useState<'structured' | 'json'>('structured');
@@ -239,6 +251,11 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
   const [newSubtopicInput, setNewSubtopicInput] = useState('');
   const [newLoInput, setNewLoInput] = useState('');
   const [lastDeletedWeek, setLastDeletedWeek] = useState<{ index: number; item: SyllabusScheduleItem } | null>(null);
+  const [lastDeletedSubtopic, setLastDeletedSubtopic] = useState<{
+    weekIdx: number;
+    subIdx: number;
+    entry: SyllabusSubtopicEntry;
+  } | null>(null);
 
   // Relationship mappings CRUD
   const [editingRelIdx, setEditingRelIdx] = useState<number | null>(null);
@@ -647,6 +664,10 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
       cancelEditSubtopic();
     }
     const currentEntries = getEffectiveSubtopicEntries(weekItem, alignedLos, weekIdx);
+    const removedEntry = currentEntries[subIdx];
+    if (removedEntry && (removedEntry.subtopic || removedEntry.los.length > 0 || removedEntry.clos.length > 0)) {
+      setLastDeletedSubtopic({ weekIdx, subIdx, entry: removedEntry });
+    }
     let nextEntries: SyllabusSubtopicEntry[];
     if (currentEntries.length <= 1) {
       nextEntries = [
@@ -665,6 +686,34 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
     const nextSchedule = [...data.weeklySchedule];
     nextSchedule[weekIdx] = syncWeekFromSubtopicEntries(weekItem, nextEntries);
     commitUpdate({ ...data, weeklySchedule: nextSchedule });
+  };
+
+  const handleUndoDeleteSubtopic = () => {
+    if (!lastDeletedSubtopic) return;
+    const { weekIdx, subIdx, entry } = lastDeletedSubtopic;
+    const weekItem = data.weeklySchedule[weekIdx];
+    if (!weekItem) {
+      setLastDeletedSubtopic(null);
+      return;
+    }
+    const match = findMatchingTqfWeeklyLos(weekItem, weekIdx, tqfWeeklyPlan);
+    const currentEntries = [...getEffectiveSubtopicEntries(weekItem, match.los, weekIdx)];
+    const hasOnlyEmptyPlaceholder =
+      currentEntries.length === 1 &&
+      !currentEntries[0].subtopic.trim() &&
+      currentEntries[0].clos.length === 0 &&
+      currentEntries[0].los.length === 0;
+    const nextEntries = hasOnlyEmptyPlaceholder
+      ? [entry]
+      : (() => {
+          const copy = [...currentEntries];
+          copy.splice(Math.min(subIdx, copy.length), 0, entry);
+          return copy;
+        })();
+    const nextSchedule = [...data.weeklySchedule];
+    nextSchedule[weekIdx] = syncWeekFromSubtopicEntries(weekItem, nextEntries);
+    commitUpdate({ ...data, weeklySchedule: nextSchedule });
+    setLastDeletedSubtopic(null);
   };
 
   const openAddWeekForm = () => {
@@ -1224,6 +1273,32 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onGenerateFromTqf && (
+            <button
+              type="button"
+              onClick={() => onGenerateFromTqf()}
+              disabled={
+                isGeneratingFromTqf ||
+                isGeneratingSubtopicAnalysis ||
+                isGeneratingObeLos ||
+                isGeneratingAssessments
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed shadow-xs"
+              title="นำข้อมูลจาก มคอ.3 แผนการสอนรายสัปดาห์ มาวิเคราะห์เป็นรายหัวข้อ สร้างหัวข้อเนื้อหาการสอนอย่างน้อย 3 หัวข้อต่อสัปดาห์ พร้อมทั้ง LO ที่มีความสัมพันธ์ตรงตาม CLO ของสัปดาห์นั้นตาม มคอ."
+            >
+              {isGeneratingFromTqf && generatingFromTqfWeekIndex === null ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {isGeneratingFromTqf && generatingFromTqfWeekIndex === null
+                  ? 'กำลังสร้างเนื้อหา Course Schedule รายสัปดาห์...'
+                  : 'สร้างเนื้อหา Course Schedule รายสัปดาห์'}
+              </span>
+            </button>
+          )}
+
           {canEdit && viewMode === 'structured' && (
             <button
               type="button"
@@ -1302,8 +1377,8 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
       {viewMode === 'structured' && (
         <div className="px-6 py-3 bg-slate-50/70 border-b border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-3">
           <nav className="flex items-center gap-4 overflow-x-auto text-xs font-medium text-slate-600 py-1">
-            <a href="#syl-relationships" className="text-blue-800 font-semibold hover:text-blue-900 whitespace-nowrap shrink-0">ความสัมพันธ์ (CLO–ประเมินผล)</a>
-            <a href="#syl-schedule" className="hover:text-blue-800 whitespace-nowrap shrink-0">3. แผนการเรียนรายสัปดาห์</a>
+            <a href="#syl-schedule" className="text-emerald-800 font-semibold hover:text-emerald-900 whitespace-nowrap shrink-0">3. แผนการเรียนและหัวข้อรายสัปดาห์</a>
+            <a href="#syl-relationships" className="hover:text-blue-800 whitespace-nowrap shrink-0">ความสัมพันธ์ (CLO–ประเมินผล)</a>
             <a href="#syl-grading" className="hover:text-blue-800 whitespace-nowrap shrink-0">4. สัดส่วนคะแนน & เกณฑ์เกรด</a>
             <a href="#syl-policies" className="hover:text-blue-800 whitespace-nowrap shrink-0">5. นโยบายรายวิชา</a>
             <a href="#syl-resources" className="hover:text-blue-800 whitespace-nowrap shrink-0">6. ตำรา & แหล่งเรียนรู้</a>
@@ -1486,296 +1561,51 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
             </div>
           </div>
 
-          {/* ตารางความสัมพันธ์เชิงโครงสร้าง (Course Alignment & Relationships) */}
-          <div id="syl-relationships" className="scroll-mt-24 space-y-3">
-            <div className="flex items-center justify-between gap-4 flex-wrap">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  ตารางความสัมพันธ์ของรายวิชา (CLO ↔ PLO ↔ สัปดาห์ ↔ วิธีสอน ↔ การประเมินผล)
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-600">
-                  แสดงความเชื่อมโยงระหว่างผลลัพธ์การเรียนรู้ของรายวิชากับมาตรฐานหลักสูตร แผนการสอนรายสัปดาห์ กิจกรรมการเรียนรู้ และรายการประเมินผล
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                {relationshipRowsWithIndex.length > 0 && (
-                  <span className="text-xs font-medium text-slate-600 tabular-nums">
-                    {relationshipRowsWithIndex.length} ความสัมพันธ์
-                  </span>
-                )}
-                {canEdit && (
-                  <button
-                    type="button"
-                    onClick={openAddRel}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-800 hover:bg-blue-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>เพิ่มความสัมพันธ์</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {isAddingRel && newRelDraft && (
-              <div className="border border-blue-300 bg-blue-50/35 rounded-xl p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-semibold text-slate-900">เพิ่มรายการความสัมพันธ์ใหม่</h4>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsAddingRel(false);
-                      setNewRelDraft(null);
-                    }}
-                    className="text-slate-400 hover:text-slate-700 cursor-pointer"
-                    aria-label="ปิดฟอร์ม"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                  <div className="sm:col-span-3 space-y-1">
-                    <label className="block text-[11px] font-medium text-slate-600">CLO / LO</label>
-                    <input
-                      type="text"
-                      value={newRelDraft.cloCode}
-                      onChange={(e) => setNewRelDraft({ ...newRelDraft, cloCode: e.target.value })}
-                      placeholder="เช่น CLO1"
-                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                    />
-                  </div>
-                  <div className="sm:col-span-3 space-y-1">
-                    <label className="block text-[11px] font-medium text-slate-600">เชื่อมโยง PLO</label>
-                    <input
-                      type="text"
-                      value={newRelDraft.ploCode}
-                      onChange={(e) => setNewRelDraft({ ...newRelDraft, ploCode: e.target.value })}
-                      placeholder="เช่น PLO1"
-                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                    />
-                  </div>
-                  <div className="sm:col-span-4 space-y-1">
-                    <label className="block text-[11px] font-medium text-slate-600">สัปดาห์ที่เกี่ยวข้อง</label>
-                    <input
-                      type="text"
-                      value={newRelDraft.relatedWeeks}
-                      onChange={(e) => setNewRelDraft({ ...newRelDraft, relatedWeeks: e.target.value })}
-                      placeholder="เช่น สัปดาห์ที่ 1–4"
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                    />
-                  </div>
-                  <div className="sm:col-span-2 space-y-1">
-                    <label className="block text-[11px] font-medium text-slate-600">น้ำหนัก (%)</label>
-                    <input
-                      type="text"
-                      value={newRelDraft.weightPercentage}
-                      onChange={(e) => setNewRelDraft({ ...newRelDraft, weightPercentage: e.target.value })}
-                      placeholder="20%"
-                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                    />
-                  </div>
-                  <div className="sm:col-span-6 space-y-1">
-                    <label className="block text-[11px] font-medium text-slate-600">กิจกรรมการสอน / การเรียนรู้</label>
-                    <textarea
-                      rows={2}
-                      value={newRelDraft.teachingStrategies}
-                      onChange={(e) => setNewRelDraft({ ...newRelDraft, teachingStrategies: e.target.value })}
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                    />
-                  </div>
-                  <div className="sm:col-span-6 space-y-1">
-                    <label className="block text-[11px] font-medium text-slate-600">รายการวัดและประเมินผล</label>
-                    <textarea
-                      rows={2}
-                      value={newRelDraft.assessmentItems}
-                      onChange={(e) => setNewRelDraft({ ...newRelDraft, assessmentItems: e.target.value })}
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                    />
-                  </div>
-                </div>
-                <div className="flex justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsAddingRel(false);
-                      setNewRelDraft(null);
-                    }}
-                    className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
-                  >
-                    ยกเลิก
-                  </button>
-                  <button
-                    type="button"
-                    onClick={saveNewRel}
-                    className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 cursor-pointer"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>บันทึก</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {relationshipRowsWithIndex.length === 0 ? (
-              <p className="text-sm text-slate-500">ไม่พบข้อมูลตารางความสัมพันธ์ในเอกสารนี้</p>
-            ) : (
-              <div className="overflow-x-auto border border-slate-200 rounded-lg">
-                <table className="w-full text-left border-collapse text-sm">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-600">
-                      <th className="py-2.5 px-3 w-24 whitespace-nowrap">CLO / LO</th>
-                      <th className="py-2.5 px-3 w-28 whitespace-nowrap">เชื่อมโยง PLO</th>
-                      <th className="py-2.5 px-3 w-40">สัปดาห์ที่เกี่ยวข้อง</th>
-                      <th className="py-2.5 px-3">กิจกรรมการสอน / การเรียนรู้</th>
-                      <th className="py-2.5 px-3">รายการวัดและประเมินผล</th>
-                      <th className="py-2.5 px-3 w-28 text-right whitespace-nowrap">น้ำหนัก (%)</th>
-                      {canEdit && <th className="py-2.5 px-3 w-28 text-right whitespace-nowrap">จัดการ</th>}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {relationshipRowsWithIndex.map(({ rel, idx }) => {
-                      if (canEdit && editingRelIdx === idx && draftRel) {
-                        return (
-                          <tr key={idx} className="bg-blue-50/35 align-top">
-                            <td className="p-2.5">
-                              <input
-                                type="text"
-                                value={draftRel.cloCode}
-                                onChange={(e) => setDraftRel({ ...draftRel, cloCode: e.target.value })}
-                                className="w-full px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                              />
-                            </td>
-                            <td className="p-2.5">
-                              <input
-                                type="text"
-                                value={draftRel.ploCode}
-                                onChange={(e) => setDraftRel({ ...draftRel, ploCode: e.target.value })}
-                                className="w-full px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                              />
-                            </td>
-                            <td className="p-2.5">
-                              <input
-                                type="text"
-                                value={draftRel.relatedWeeks}
-                                onChange={(e) => setDraftRel({ ...draftRel, relatedWeeks: e.target.value })}
-                                className="w-full px-2 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                              />
-                            </td>
-                            <td className="p-2.5">
-                              <textarea
-                                rows={2}
-                                value={draftRel.teachingStrategies}
-                                onChange={(e) => setDraftRel({ ...draftRel, teachingStrategies: e.target.value })}
-                                className="w-full px-2 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                              />
-                            </td>
-                            <td className="p-2.5">
-                              <textarea
-                                rows={2}
-                                value={draftRel.assessmentItems}
-                                onChange={(e) => setDraftRel({ ...draftRel, assessmentItems: e.target.value })}
-                                className="w-full px-2 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                              />
-                            </td>
-                            <td className="p-2.5">
-                              <input
-                                type="text"
-                                value={draftRel.weightPercentage}
-                                onChange={(e) => setDraftRel({ ...draftRel, weightPercentage: e.target.value })}
-                                className="w-full px-2 py-1 text-xs font-mono text-right bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
-                              />
-                            </td>
-                            <td className="p-2.5 text-right">
-                              <div className="flex flex-col gap-1 items-end">
-                                <button
-                                  type="button"
-                                  onClick={saveEditRel}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-blue-800 rounded-md hover:bg-blue-900 whitespace-nowrap cursor-pointer"
-                                >
-                                  <Check className="w-3 h-3" />
-                                  <span>บันทึก</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setEditingRelIdx(null);
-                                    setDraftRel(null);
-                                  }}
-                                  className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-                                >
-                                  ยกเลิก
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      }
-
-                      return (
-                        <tr key={idx} className="hover:bg-slate-50/60 align-top">
-                          <td className="py-2.5 px-3 font-mono text-xs font-semibold text-blue-800 tabular-nums whitespace-nowrap">
-                            {rel.cloCode || '-'}
-                          </td>
-                          <td className="py-2.5 px-3 font-mono text-xs text-slate-700 whitespace-nowrap">
-                            {rel.ploCode || '-'}
-                          </td>
-                          <td className="py-2.5 px-3 text-xs text-slate-700 tabular-nums">
-                            {rel.relatedWeeks || '-'}
-                          </td>
-                          <td className="py-2.5 px-3 text-xs text-slate-800 leading-relaxed whitespace-pre-line">
-                            {rel.teachingStrategies || '-'}
-                          </td>
-                          <td className="py-2.5 px-3 text-xs text-slate-800 leading-relaxed whitespace-pre-line">
-                            {rel.assessmentItems || '-'}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-xs font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                            {rel.weightPercentage || '-'}
-                          </td>
-                          {canEdit && (
-                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => startEditRel(idx)}
-                                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
-                                >
-                                  <Pencil className="w-3 h-3" />
-                                  <span>แก้ไข</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => deleteRel(idx)}
-                                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-red-700 bg-white border border-slate-200 rounded-md hover:bg-red-50 hover:border-red-200 transition-colors cursor-pointer"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                  <span>ลบ</span>
-                                </button>
-                              </div>
-                            </td>
-                          )}
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-
           {/* 3. ตารางเรียนรายสัปดาห์ (รายหัวข้อย่อยประจำสัปดาห์: CLO · LO · SLO · การประเมิน) */}
-          <div id="syl-schedule" className="scroll-mt-24 pt-8 border-t border-slate-200 space-y-4">
+          <div id="syl-schedule" className="scroll-mt-24 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">3. แผนการเรียนและหัวข้อรายสัปดาห์</h3>
                 <p className="mt-0.5 text-xs text-slate-600">
-                  แจกแจงรายหัวข้อย่อยประจำสัปดาห์ครบ 10 คอลัมน์ (CLO ยึดข้อความเดิมจาก มคอ. · LO · SLO · กิจกรรม / งาน / การประเมิน) พร้อมรายงานวิเคราะห์ 6 หัวข้อ และแก้ไขได้รายหัวข้อย่อย
+                  วิเคราะห์จากแผนการสอนรายสัปดาห์ มคอ.3 แยกเป็นหัวข้อเนื้อหาการสอนอย่างน้อย 3 หัวข้อต่อสัปดาห์ พร้อมทั้ง LO ที่มีความสัมพันธ์ตรงตาม CLO ของสัปดาห์นั้นตาม มคอ. (สามารถแก้ไข เพิ่ม หรือลบได้ทุกรายการ)
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onGenerateFromTqf && (
+                  <button
+                    type="button"
+                    onClick={() => onGenerateFromTqf()}
+                    disabled={
+                      isGeneratingFromTqf ||
+                      isGeneratingSubtopicAnalysis ||
+                      isGeneratingObeLos ||
+                      isGeneratingAssessments
+                    }
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed shadow-xs"
+                    title="นำข้อมูลที่ได้จาก มคอ. แผนการสอนรายสัปดาห์ มาวิเคราะห์เป็นรายหัวข้อ และสร้างหัวข้อเนื้อหาการสอนอย่างน้อย 3 หัวข้อต่อสัปดาห์ พร้อมทั้ง LO ที่มีความสัมพันธ์ตรงตาม CLO ของสัปดาห์นั้นตาม มคอ."
+                  >
+                    {isGeneratingFromTqf && generatingFromTqfWeekIndex === null ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {isGeneratingFromTqf && generatingFromTqfWeekIndex === null
+                        ? 'กำลังสร้างเนื้อหา Course Schedule รายสัปดาห์...'
+                        : 'สร้างเนื้อหา Course Schedule รายสัปดาห์'}
+                    </span>
+                  </button>
+                )}
                 {onGenerateSubtopicAnalysis && data.weeklySchedule.length > 0 && (
                   <button
                     type="button"
                     onClick={() => onGenerateSubtopicAnalysis()}
-                    disabled={isGeneratingSubtopicAnalysis || isGeneratingObeLos || isGeneratingAssessments}
+                    disabled={
+                      isGeneratingFromTqf ||
+                      isGeneratingSubtopicAnalysis ||
+                      isGeneratingObeLos ||
+                      isGeneratingAssessments
+                    }
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                     title="วิเคราะห์รายหัวข้อย่อยประจำสัปดาห์ (CLO เดิมจาก มคอ. · LO · SLO · วิธีประเมินผล · รายงาน 6 หัวข้อ)"
                   >
@@ -1817,6 +1647,16 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
               </div>
             </div>
 
+            {isGeneratingFromTqf && (
+              <div className="px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center gap-2.5 text-xs text-emerald-950">
+                <Loader2 className="w-4 h-4 text-emerald-700 animate-spin shrink-0" />
+                <span>
+                  {generateFromTqfStageMessage ||
+                    'กำลังนำข้อมูลแผนการสอนรายสัปดาห์จาก มคอ.3 มาวิเคราะห์เป็นรายหัวข้อ สร้างหัวข้อเนื้อหาการสอนอย่างน้อย 3 หัวข้อต่อสัปดาห์ พร้อมทั้ง LO ที่มีความสัมพันธ์ตรงตาม CLO ของสัปดาห์นั้นตาม มคอ....'}
+                </span>
+              </div>
+            )}
+
             {isGeneratingSubtopicAnalysis && (
               <div className="px-4 py-3 bg-teal-50 border border-teal-200 rounded-lg flex items-center gap-2.5 text-xs text-teal-900">
                 <Loader2 className="w-4 h-4 text-teal-700 animate-spin shrink-0" />
@@ -1838,6 +1678,24 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
               <div className="px-4 py-3 bg-indigo-50 border border-indigo-200 rounded-lg flex items-center gap-2.5 text-xs text-indigo-900">
                 <Loader2 className="w-4 h-4 text-indigo-700 animate-spin shrink-0" />
                 <span>{assessmentStageMessage || 'กำลังเขียนวิธีการวัดและประเมินผล...'}</span>
+              </div>
+            )}
+
+            {!isGeneratingFromTqf && generateFromTqfError && (
+              <div className="px-4 py-3 bg-red-50 border border-red-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-red-800">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <span>{generateFromTqfError}</span>
+                </div>
+                {onGenerateFromTqf && (
+                  <button
+                    type="button"
+                    onClick={() => onGenerateFromTqf()}
+                    className="px-3 py-1.5 text-xs font-medium text-red-800 bg-white border border-red-300 rounded-md hover:bg-red-50 whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                  >
+                    ลองสร้างเนื้อหาอีกครั้ง
+                  </button>
+                )}
               </div>
             )}
 
@@ -1870,6 +1728,13 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
               <div className="px-4 py-3 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2 text-xs text-red-800">
                 <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                 <span>{assessmentError}</span>
+              </div>
+            )}
+
+            {!isGeneratingFromTqf && generateFromTqfNotice && (
+              <div className="px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center gap-2 text-xs text-emerald-900">
+                <Check className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>{generateFromTqfNotice}</span>
               </div>
             )}
 
@@ -2142,6 +2007,37 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
               </div>
             )}
 
+            {/* Undo Bar for Deleted Subtopic */}
+            {lastDeletedSubtopic && (
+              <div className="px-4 py-2.5 bg-amber-50/70 border border-amber-200 rounded-lg flex items-center justify-between gap-3 text-xs text-slate-700">
+                <span>
+                  ลบหัวข้อย่อย{' '}
+                  <strong className="font-semibold text-slate-900">
+                    {lastDeletedSubtopic.entry.subtopic || `รายการที่ ${lastDeletedSubtopic.subIdx + 1}`}
+                  </strong>{' '}
+                  ออกแล้ว
+                </span>
+                <div className="flex items-center gap-3 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleUndoDeleteSubtopic}
+                    className="inline-flex items-center gap-1 font-medium text-blue-800 hover:text-blue-900 cursor-pointer whitespace-nowrap"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                    <span>กู้คืนหัวข้อย่อยนี้</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLastDeletedSubtopic(null)}
+                    className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                    aria-label="ปิดการแจ้งเตือน"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {scheduleRowsWithAlignment.length === 0 ? (
               <div className="border border-slate-200 rounded-lg p-8 text-center">
                 <p className="text-sm text-slate-600">
@@ -2326,6 +2222,12 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
                                           )}
                                         </div>
 
+                                        <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                                          <span className="inline-flex items-center px-2 py-0.5 text-[10px] font-semibold rounded bg-emerald-50 text-emerald-800 border border-emerald-200 tabular-nums">
+                                            เนื้อหาการสอน {entries.length} หัวข้อย่อย
+                                          </span>
+                                        </div>
+
                                         <div className="mt-2.5 pt-2 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
                                           {row.cloLoSloReport && (
                                             <button
@@ -2347,24 +2249,25 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
                                             </button>
                                           )}
 
-                                          {onGenerateSubtopicAnalysis && (
+                                          {onGenerateFromTqf && (
                                             <button
                                               type="button"
-                                              onClick={() => onGenerateSubtopicAnalysis(idx)}
+                                              onClick={() => onGenerateFromTqf(idx)}
                                               disabled={
+                                                isGeneratingFromTqf ||
                                                 isGeneratingSubtopicAnalysis ||
                                                 isGeneratingObeLos ||
                                                 isGeneratingAssessments
                                               }
-                                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-50 cursor-pointer whitespace-nowrap disabled:opacity-50"
-                                              title="วิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล) เฉพาะสัปดาห์นี้"
+                                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded hover:bg-emerald-100 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                                              title="วิเคราะห์และสร้างหัวข้อเนื้อหาการสอนอย่างน้อย 3 หัวข้อ พร้อม LO ตาม CLO ของสัปดาห์นี้ใหม่"
                                             >
-                                              {isAnalyzingThisWeek ? (
-                                                <Loader2 className="w-3 h-3 animate-spin text-teal-700" />
+                                              {isGeneratingFromTqf && generatingFromTqfWeekIndex === idx ? (
+                                                <Loader2 className="w-3 h-3 animate-spin text-emerald-700" />
                                               ) : (
-                                                <Sparkles className="w-3 h-3 text-teal-700" />
+                                                <Sparkles className="w-3 h-3 text-emerald-700" />
                                               )}
-                                              <span>{isAnalyzingThisWeek ? 'กำลังวิเคราะห์...' : 'วิเคราะห์สัปดาห์นี้'}</span>
+                                              <span>สร้างเนื้อหาสัปดาห์นี้</span>
                                             </button>
                                           )}
 
@@ -2716,6 +2619,15 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
                                             >
                                               <Pencil className="w-3 h-3" />
                                               <span>แก้ไข</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => openAddSubtopicRow(idx)}
+                                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-800 bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 cursor-pointer"
+                                              title="เพิ่มหัวข้อย่อยใหม่ในสัปดาห์นี้"
+                                            >
+                                              <Plus className="w-3 h-3" />
+                                              <span>เพิ่ม</span>
                                             </button>
                                             <button
                                               type="button"
@@ -3081,6 +2993,281 @@ export const SyllabusViewer: React.FC<SyllabusViewerProps> = ({
                   <Plus className="w-3.5 h-3.5" />
                   <span>เพิ่มสัปดาห์ใหม่ต่อท้าย</span>
                 </button>
+              </div>
+            )}
+          </div>
+
+          {/* ตารางความสัมพันธ์เชิงโครงสร้าง (Course Alignment & Relationships) */}
+          <div id="syl-relationships" className="scroll-mt-24 pt-8 border-t border-slate-200 space-y-3">
+            <div className="flex items-center justify-between gap-4 flex-wrap">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  ตารางความสัมพันธ์ของรายวิชา (CLO ↔ PLO ↔ สัปดาห์ ↔ วิธีสอน ↔ การประเมินผล)
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  แสดงความเชื่อมโยงระหว่างผลลัพธ์การเรียนรู้ของรายวิชากับมาตรฐานหลักสูตร แผนการสอนรายสัปดาห์ กิจกรรมการเรียนรู้ และรายการประเมินผล
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {relationshipRowsWithIndex.length > 0 && (
+                  <span className="text-xs font-medium text-slate-600 tabular-nums">
+                    {relationshipRowsWithIndex.length} ความสัมพันธ์
+                  </span>
+                )}
+                {canEdit && (
+                  <button
+                    type="button"
+                    onClick={openAddRel}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-800 hover:bg-blue-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>เพิ่มความสัมพันธ์</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {isAddingRel && newRelDraft && (
+              <div className="border border-blue-300 bg-blue-50/35 rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs font-semibold text-slate-900">เพิ่มรายการความสัมพันธ์ใหม่</h4>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsAddingRel(false);
+                      setNewRelDraft(null);
+                    }}
+                    className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                    aria-label="ปิดฟอร์ม"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                  <div className="sm:col-span-3 space-y-1">
+                    <label className="block text-[11px] font-medium text-slate-600">CLO / LO</label>
+                    <input
+                      type="text"
+                      value={newRelDraft.cloCode}
+                      onChange={(e) => setNewRelDraft({ ...newRelDraft, cloCode: e.target.value })}
+                      placeholder="เช่น CLO1"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                    />
+                  </div>
+                  <div className="sm:col-span-3 space-y-1">
+                    <label className="block text-[11px] font-medium text-slate-600">เชื่อมโยง PLO</label>
+                    <input
+                      type="text"
+                      value={newRelDraft.ploCode}
+                      onChange={(e) => setNewRelDraft({ ...newRelDraft, ploCode: e.target.value })}
+                      placeholder="เช่น PLO1"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                    />
+                  </div>
+                  <div className="sm:col-span-4 space-y-1">
+                    <label className="block text-[11px] font-medium text-slate-600">สัปดาห์ที่เกี่ยวข้อง</label>
+                    <input
+                      type="text"
+                      value={newRelDraft.relatedWeeks}
+                      onChange={(e) => setNewRelDraft({ ...newRelDraft, relatedWeeks: e.target.value })}
+                      placeholder="เช่น สัปดาห์ที่ 1–4"
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                    />
+                  </div>
+                  <div className="sm:col-span-2 space-y-1">
+                    <label className="block text-[11px] font-medium text-slate-600">น้ำหนัก (%)</label>
+                    <input
+                      type="text"
+                      value={newRelDraft.weightPercentage}
+                      onChange={(e) => setNewRelDraft({ ...newRelDraft, weightPercentage: e.target.value })}
+                      placeholder="20%"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                    />
+                  </div>
+                  <div className="sm:col-span-6 space-y-1">
+                    <label className="block text-[11px] font-medium text-slate-600">กิจกรรมการสอน / การเรียนรู้</label>
+                    <textarea
+                      rows={2}
+                      value={newRelDraft.teachingStrategies}
+                      onChange={(e) => setNewRelDraft({ ...newRelDraft, teachingStrategies: e.target.value })}
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                    />
+                  </div>
+                  <div className="sm:col-span-6 space-y-1">
+                    <label className="block text-[11px] font-medium text-slate-600">รายการวัดและประเมินผล</label>
+                    <textarea
+                      rows={2}
+                      value={newRelDraft.assessmentItems}
+                      onChange={(e) => setNewRelDraft({ ...newRelDraft, assessmentItems: e.target.value })}
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsAddingRel(false);
+                      setNewRelDraft(null);
+                    }}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                  >
+                    ยกเลิก
+                  </button>
+                  <button
+                    type="button"
+                    onClick={saveNewRel}
+                    className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>บันทึก</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {relationshipRowsWithIndex.length === 0 ? (
+              <p className="text-sm text-slate-500">ไม่พบข้อมูลตารางความสัมพันธ์ในเอกสารนี้</p>
+            ) : (
+              <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                <table className="w-full text-left border-collapse text-sm">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-600">
+                      <th className="py-2.5 px-3 w-24 whitespace-nowrap">CLO / LO</th>
+                      <th className="py-2.5 px-3 w-28 whitespace-nowrap">เชื่อมโยง PLO</th>
+                      <th className="py-2.5 px-3 w-40">สัปดาห์ที่เกี่ยวข้อง</th>
+                      <th className="py-2.5 px-3">กิจกรรมการสอน / การเรียนรู้</th>
+                      <th className="py-2.5 px-3">รายการวัดและประเมินผล</th>
+                      <th className="py-2.5 px-3 w-28 text-right whitespace-nowrap">น้ำหนัก (%)</th>
+                      {canEdit && <th className="py-2.5 px-3 w-28 text-right whitespace-nowrap">จัดการ</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {relationshipRowsWithIndex.map(({ rel, idx }) => {
+                      if (canEdit && editingRelIdx === idx && draftRel) {
+                        return (
+                          <tr key={idx} className="bg-blue-50/35 align-top">
+                            <td className="p-2.5">
+                              <input
+                                type="text"
+                                value={draftRel.cloCode}
+                                onChange={(e) => setDraftRel({ ...draftRel, cloCode: e.target.value })}
+                                className="w-full px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                              />
+                            </td>
+                            <td className="p-2.5">
+                              <input
+                                type="text"
+                                value={draftRel.ploCode}
+                                onChange={(e) => setDraftRel({ ...draftRel, ploCode: e.target.value })}
+                                className="w-full px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                              />
+                            </td>
+                            <td className="p-2.5">
+                              <input
+                                type="text"
+                                value={draftRel.relatedWeeks}
+                                onChange={(e) => setDraftRel({ ...draftRel, relatedWeeks: e.target.value })}
+                                className="w-full px-2 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                              />
+                            </td>
+                            <td className="p-2.5">
+                              <textarea
+                                rows={2}
+                                value={draftRel.teachingStrategies}
+                                onChange={(e) => setDraftRel({ ...draftRel, teachingStrategies: e.target.value })}
+                                className="w-full px-2 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                              />
+                            </td>
+                            <td className="p-2.5">
+                              <textarea
+                                rows={2}
+                                value={draftRel.assessmentItems}
+                                onChange={(e) => setDraftRel({ ...draftRel, assessmentItems: e.target.value })}
+                                className="w-full px-2 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                              />
+                            </td>
+                            <td className="p-2.5">
+                              <input
+                                type="text"
+                                value={draftRel.weightPercentage}
+                                onChange={(e) => setDraftRel({ ...draftRel, weightPercentage: e.target.value })}
+                                className="w-full px-2 py-1 text-xs font-mono text-right bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-700"
+                              />
+                            </td>
+                            <td className="p-2.5 text-right">
+                              <div className="flex flex-col gap-1 items-end">
+                                <button
+                                  type="button"
+                                  onClick={saveEditRel}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-blue-800 rounded-md hover:bg-blue-900 whitespace-nowrap cursor-pointer"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>บันทึก</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingRelIdx(null);
+                                    setDraftRel(null);
+                                  }}
+                                  className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                                >
+                                  ยกเลิก
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      }
+
+                      return (
+                        <tr key={idx} className="hover:bg-slate-50/60 align-top">
+                          <td className="py-2.5 px-3 font-mono text-xs font-semibold text-blue-800 tabular-nums whitespace-nowrap">
+                            {rel.cloCode || '-'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-xs text-slate-700 whitespace-nowrap">
+                            {rel.ploCode || '-'}
+                          </td>
+                          <td className="py-2.5 px-3 text-xs text-slate-700 tabular-nums">
+                            {rel.relatedWeeks || '-'}
+                          </td>
+                          <td className="py-2.5 px-3 text-xs text-slate-800 leading-relaxed whitespace-pre-line">
+                            {rel.teachingStrategies || '-'}
+                          </td>
+                          <td className="py-2.5 px-3 text-xs text-slate-800 leading-relaxed whitespace-pre-line">
+                            {rel.assessmentItems || '-'}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-xs font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                            {rel.weightPercentage || '-'}
+                          </td>
+                          {canEdit && (
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => startEditRel(idx)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  <span>แก้ไข</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteRel(idx)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-red-700 bg-white border border-slate-200 rounded-md hover:bg-red-50 hover:border-red-200 transition-colors cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>ลบ</span>
+                                </button>
+                              </div>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>

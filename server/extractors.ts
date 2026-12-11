@@ -1225,6 +1225,218 @@ ${weeksText}
   }
 }
 
+const tqfGenerateClosSchema = {
+  type: Type.OBJECT,
+  required: ['analysisNote', 'clos'],
+  properties: {
+    analysisNote: {
+      type: Type.STRING,
+      description:
+        'สรุปการวิเคราะห์โครงสร้างรายวิชา คำอธิบายรายวิชา จุดมุ่งหมาย หมวดที่ 4 และแผนการสอนรายสัปดาห์ เพื่อสังเคราะห์เป็นผลลัพธ์การเรียนรู้ของรายวิชา (CLOs) ตามหลัก OBE, Revised Bloom Taxonomy และ KSEC (2-3 ประโยค)',
+    },
+    clos: {
+      type: Type.ARRAY,
+      description: 'รายการผลลัพธ์การเรียนรู้ที่คาดหวังของรายวิชา (CLOs) จำนวน 4–6 ข้อ ที่ครอบคลุมเนื้อหาและทักษะตลอดรายวิชา',
+      items: {
+        type: Type.OBJECT,
+        required: ['code', 'description', 'ploMapping', 'domainOrLevel'],
+        properties: {
+          code: {
+            type: Type.STRING,
+            description: 'รหัส CLO เรียงลำดับ เช่น "CLO1", "CLO2", "CLO3", "CLO4", "CLO5"',
+          },
+          description: {
+            type: Type.STRING,
+            description:
+              'รายละเอียดผลลัพธ์การเรียนรู้ระดับรายวิชา (Course Learning Outcome) เขียนตามหลัก OBE (Action Verb ที่วัดผลได้ตาม Revised Bloom Taxonomy + Object สิ่งที่เรียนรู้/ปฏิบัติ + Context/Criterion บริบทหรือเกณฑ์มาตรฐาน) ใช้ภาษาไทยเชิงวิชาการที่ชัดเจน',
+          },
+          ploMapping: {
+            type: Type.STRING,
+            description:
+              'ความเชื่อมโยงกับ PLO หรือด้านผลการเรียนรู้ตามมาตรฐานคุณวุฒิ (มคอ. หมวดที่ 4) เช่น "PLO1, PLO2 (ด้านความรู้และทักษะทางปัญญา)"',
+          },
+          domainOrLevel: {
+            type: Type.STRING,
+            description:
+              'มิติ KSEC และระดับการเรียนรู้ตาม Revised Bloom Taxonomy เช่น "K, S / Understand & Apply (เข้าใจและประยุกต์ใช้)", "S, C / Analyze (วิเคราะห์)", "E, C / Evaluate & Create (ประเมินค่าและสร้างสรรค์)"',
+          },
+        },
+      },
+    },
+  },
+};
+
+async function generateTqfClosInternal(
+  ai: GoogleGenAI,
+  normalized: TqfExtractedData,
+  onStage?: (stage: string) => void
+): Promise<boolean> {
+  onStage?.(
+    'กำลังวิเคราะห์คำอธิบายรายวิชา จุดมุ่งหมาย หมวดที่ 4 และแผนการสอน เพื่อสังเคราะห์และสร้าง CLO ของรายวิชา...'
+  );
+
+  const domainsText = normalized.learningOutcomesDevelopment.domains
+    .map(
+      (d) =>
+        `- ${d.domainName}: ผลการเรียนรู้=[${d.outcomes.join(' ; ')}] | วิธีสอน=[${d.teachingMethods.join(
+          ' ; '
+        )}] | วิธีประเมิน=[${d.assessmentMethods.join(' ; ')}]`
+    )
+    .join('\n');
+
+  const weeklyTopicsText = normalized.teachingAndAssessmentPlan.weeklyPlan
+    .map(
+      (w, idx) =>
+        `- ${w.week || `สัปดาห์ที่ ${idx + 1}`}: ${w.topic || '(ไม่ระบุหัวข้อ)'}${
+          w.learningOutcomes?.length ? ` (LO: ${w.learningOutcomes.join(' ; ')})` : ''
+        }`
+    )
+    .join('\n');
+
+  const assessmentText = normalized.teachingAndAssessmentPlan.assessmentPlan
+    .map(
+      (a) =>
+        `- ${a.learningOutcome || '-'} | วิธีประเมิน: ${a.assessmentMethod || '-'} | สัปดาห์: ${
+          a.assessmentWeek || '-'
+        } | สัดส่วน: ${a.percentageText || (a.percentage !== null ? `${a.percentage}%` : '-')}`
+    )
+    .join('\n');
+
+  const existingClosText =
+    normalized.aimsAndObjectives.clos.length > 0
+      ? normalized.aimsAndObjectives.clos
+          .map((c) => `- ${c.code}: ${c.description} (${c.domainOrLevel || '-'})`)
+          .join('\n')
+      : '(ไม่พบรายการ CLO ในเอกสาร มคอ.3)';
+
+  const systemInstruction =
+    'คุณคือผู้เชี่ยวชาญด้านการออกแบบหลักสูตรอุดมศึกษาตามแนวทาง Outcome-Based Education (OBE), มาตรฐานคุณวุฒิระดับอุดมศึกษา (มคอ.3), Revised Bloom’s Taxonomy และกรอบ KSEC (Knowledge, Skills, Ethics, Character) ตอบเป็น JSON ที่ถูกต้องตาม schema เท่านั้น';
+
+  const prompt = `ในเอกสาร มคอ.3 ของรายวิชานี้ไม่พบรายการ "ผลลัพธ์การเรียนรู้ที่คาดหวังของรายวิชา (CLOs)" หรือผู้สอนต้องการให้วิเคราะห์และสร้างชุด CLOs ของรายวิชาใหม่จากข้อมูลใน มคอ.3
+กรุณาวิเคราะห์ข้อมูลรายวิชาทั้งหมดด้านล่างอย่างละเอียด แล้วสังเคราะห์และสร้าง **ผลลัพธ์การเรียนรู้ระดับรายวิชา (CLOs)** จำนวน **4–6 ข้อ** ที่มีความถูกต้องตามหลักวิชาการ วัดผลได้จริง และครอบคลุมเนื้อหาตลอดทั้ง 15 สัปดาห์
+
+ข้อมูลจากเอกสาร มคอ.3:
+- รหัสและชื่อรายวิชา: ${normalized.generalInfo.courseCode || '-'} ${normalized.generalInfo.courseTitleTh || '-'} (${normalized.generalInfo.courseTitleEn || '-'})
+- จำนวนหน่วยกิต: ${normalized.generalInfo.credits || '-'}
+- หลักสูตรและประเภทรายวิชา: ${normalized.generalInfo.curriculumAndType || '-'}
+- คำอธิบายรายวิชา (ภาษาไทย): ${normalized.aimsAndObjectives.courseDescriptionTh || '-'}
+- คำอธิบายรายวิชา (ภาษาอังกฤษ): ${normalized.aimsAndObjectives.courseDescriptionEn || '-'}
+- จุดมุ่งหมายของรายวิชา (หมวดที่ 2): ${normalized.aimsAndObjectives.courseAims.join(' ; ') || '-'}
+- วัตถุประสงค์ในการพัฒนา/ปรับปรุงรายวิชา: ${normalized.aimsAndObjectives.developmentObjectives || '-'}
+- รายการ CLO เดิม (หากมี):
+${existingClosText}
+
+หมวดที่ 4 การพัฒนาผลการเรียนรู้ของนักศึกษา (5–6 ด้าน):
+${domainsText || '-'}
+
+หมวดที่ 5.1 แผนการสอนรายสัปดาห์:
+${weeklyTopicsText || '-'}
+
+หมวดที่ 5.2 แผนการประเมินผลการเรียนรู้:
+${assessmentText || '-'}
+
+หลักการวิเคราะห์และออกแบบ CLO (สำคัญมาก):
+1. สร้าง CLO จำนวน 4–6 ข้อ เรียงรหัสเป็น "CLO1", "CLO2", "CLO3", "CLO4", "CLO5" (ตามความเหมาะสมของขนาดและขอบเขตรายวิชา)
+2. แต่ละข้อต้องเขียนด้วยโครงสร้าง **Action Verb ที่สังเกตและวัดผลได้ (ตาม Revised Bloom's Taxonomy) + สิ่งที่ผู้เรียนต้องทำได้/เนื้อหาหลัก (Object) + บริบทหรือเกณฑ์ความสำเร็จ (Context/Standard)**
+   - หลีกเลี่ยงคำกริยากว้างๆ ที่วัดผลไม่ได้โดยตรง เช่น "รู้", "เข้าใจ", "มีความรู้", "ตระหนัก"
+   - ใช้คำกริยาที่วัดผลได้ชัดเจน เช่น "อธิบายและจำแนก...", "ประยุกต์ใช้...", "วิเคราะห์และเปรียบเทียบ...", "ออกแบบและสร้าง...", "ประเมินและนำเสนอแนวทางแก้ไขปัญหา..."
+3. จัดลำดับพัฒนาการการเรียนรู้ (Scaffolding) จากระดับพื้นฐาน (Understand / Apply) ไปสู่ระดับขั้นสูง (Analyze / Evaluate / Create) และครอบคลุมมิติ **KSEC** (Knowledge ความรู้, Skills ทักษะปฏิบัติ/วิชาชีพ, Ethics จริยธรรม/จรรยาบรรณ, Character ลักษณะบุคคล/การทำงานร่วมกัน)
+4. ระบุ \`ploMapping\` ให้เชื่อมโยงกับด้านผลการเรียนรู้ในหมวดที่ 4 หรือ PLO ที่เกี่ยวข้องอย่างชัดเจน
+5. ระบุ \`domainOrLevel\` ให้แสดงทั้งมิติ KSEC และระดับ Revised Bloom's Taxonomy เช่น "K, S / Understand & Apply (เข้าใจและประยุกต์ใช้)"
+6. สรุปแนวทางการวิเคราะห์ไว้ใน \`analysisNote\` สั้นๆ 2–3 ประโยค เพื่ออธิบายที่มาของการสังเคราะห์ CLOs ชุดนี้`;
+
+  const result = await generateJsonWithFallback<{
+    analysisNote?: string;
+    clos?: Array<{
+      code?: string;
+      description?: string;
+      ploMapping?: string;
+      domainOrLevel?: string;
+    }>;
+  }>(
+    ai,
+    [],
+    prompt,
+    tqfGenerateClosSchema,
+    (msg) => onStage?.(`วิเคราะห์และสร้าง CLO ของรายวิชา: ${msg}`),
+    systemInstruction
+  );
+
+  const generatedClos = (result?.clos || [])
+    .map((item, idx) => ({
+      code: (item.code || `CLO${idx + 1}`).trim() || `CLO${idx + 1}`,
+      description: (item.description || '').trim(),
+      ploMapping: (item.ploMapping || '').trim(),
+      domainOrLevel: (item.domainOrLevel || '').trim(),
+      source: 'ai_generated' as const,
+    }))
+    .filter((c) => c.description.length > 0);
+
+  if (generatedClos.length === 0) {
+    return false;
+  }
+
+  normalized.aimsAndObjectives.clos = generatedClos;
+  normalized.aimsAndObjectives.cloSource = 'ai_generated';
+  normalized.aimsAndObjectives.cloAnalysisNote =
+    result?.analysisNote?.trim() ||
+    `วิเคราะห์และสังเคราะห์ CLO อัตโนมัติจำนวน ${generatedClos.length} ข้อ จากคำอธิบายรายวิชา จุดมุ่งหมาย หมวดที่ 4 และแผนการสอนรายสัปดาห์ ตามหลัก OBE, Revised Bloom's Taxonomy และกรอบ KSEC`;
+
+  const cleanBaseSummary = (normalized.extractionSummary || '')
+    .replace(/\s*\(วิเคราะห์และสร้าง CLO อัตโนมัติ[^)]*\)/g, '')
+    .trim();
+  normalized.extractionSummary = cleanBaseSummary
+    ? `${cleanBaseSummary} (วิเคราะห์และสร้าง CLO อัตโนมัติ ${generatedClos.length} ข้อ ตามหลัก OBE & Bloom's Taxonomy)`
+    : `วิเคราะห์และสร้าง CLO อัตโนมัติ ${generatedClos.length} ข้อ ตามหลัก OBE & Bloom's Taxonomy`;
+
+  return true;
+}
+
+export async function analyzeAndGenerateTqfClos(
+  tqfData: TqfExtractedData,
+  options?: {
+    onStage?: (stage: string) => void;
+  }
+): Promise<TqfExtractedData> {
+  const ai = getAiClient();
+  const normalized = normalizeTqfData(tqfData);
+
+  try {
+    const ok = await generateTqfClosInternal(ai, normalized, options?.onStage);
+    if (!ok || normalized.aimsAndObjectives.clos.length === 0) {
+      throw new Error('โมเดลไม่สามารถวิเคราะห์และสร้าง CLO ได้ กรุณาลองใหม่อีกครั้ง');
+    }
+
+    // If Section 5.1 weeklyPlan exists, also re-analyze Section 5.1 weekly LOs so they link to the newly generated CLOs
+    if (
+      Array.isArray(normalized.teachingAndAssessmentPlan.weeklyPlan) &&
+      normalized.teachingAndAssessmentPlan.weeklyPlan.length > 0
+    ) {
+      options?.onStage?.(
+        `สร้าง CLO สำเร็จ (${normalized.aimsAndObjectives.clos.length} ข้อ) — กำลังเชื่อมโยงกับหมวดที่ 5.1 แผนการสอนรายสัปดาห์...`
+      );
+      try {
+        const reanalyzed = await reanalyzeTqfWeeklyPlanFromClos(normalized, {
+          onStage: options?.onStage,
+        });
+        reanalyzed.aimsAndObjectives.clos = normalized.aimsAndObjectives.clos;
+        reanalyzed.aimsAndObjectives.cloSource = 'ai_generated';
+        reanalyzed.aimsAndObjectives.cloAnalysisNote = normalized.aimsAndObjectives.cloAnalysisNote;
+        return reanalyzed;
+      } catch {
+        // Return normalized with newly generated CLOs even if weekly reanalysis fallback encounters an issue
+      }
+    }
+
+    return normalized;
+  } catch (err) {
+    const parsed = parseGeminiError(err);
+    const error = new Error(parsed.message) as Error & { statusCode?: number };
+    error.statusCode = parsed.status;
+    throw error;
+  }
+}
+
 function normalizeThaiDigits(text: string): string {
   const thaiDigits = '๐๑๒๓๔๕๖๗๘๙';
   return text.replace(/[๐-๙]/g, (ch) => String(thaiDigits.indexOf(ch)));
@@ -1528,6 +1740,25 @@ ${missingLabels.map((l, idx) => `${idx + 1}. ${l}`).join('\n')}
     normalized.teachingAndAssessmentPlan.weeklyPlan = expandWeeklyPlanRanges(
       normalized.teachingAndAssessmentPlan.weeklyPlan
     );
+
+    // Stage 1 Guarantee (CLOs): If no CLOs were found in the มคอ.3 document, automatically analyze
+    // the course description, course aims, Section 4 domains, and Section 5.1 weekly topics to synthesize CLOs.
+    if (normalized.aimsAndObjectives.clos.length === 0) {
+      onStage?.(
+        'ไม่พบรายการ CLO ในเอกสาร มคอ.3 — กำลังวิเคราะห์คำอธิบายรายวิชา จุดมุ่งหมาย หมวดที่ 4 และแผนการสอน เพื่อสร้าง CLO อัตโนมัติ...'
+      );
+      try {
+        await generateTqfClosInternal(ai, normalized, onStage);
+      } catch {
+        // Keep extraction progressing even if optional auto-CLO synthesis encounters an error
+      }
+    } else {
+      normalized.aimsAndObjectives.cloSource = 'document';
+      normalized.aimsAndObjectives.clos = normalized.aimsAndObjectives.clos.map((c) => ({
+        ...c,
+        source: c.source || 'document',
+      }));
+    }
 
     // Stage 1 Guarantee: If any week is missing "LO ประจำสัปดาห์", re-check the มคอ.3 document first;
     // if still not found, automatically generate Weekly CLOs using Bloom's Taxonomy.
@@ -2410,6 +2641,50 @@ function resolveVerbatimCloText(
   return trimmed;
 }
 
+function resolveWeekTqfClos(
+  tqfWeek: TqfWeeklyPlanItem | undefined,
+  scheduleWeek: SyllabusExtractedData['weeklySchedule'][number] | undefined,
+  canonicalClos: Array<{ code: string; description: string; full: string }>
+): {
+  matchedClos: Array<{ code: string; description: string; full: string }>;
+  rawWeeklyOutcomes: string[];
+} {
+  const rawWeeklyOutcomes = Array.from(
+    new Set(
+      [
+        ...(tqfWeek?.learningOutcomes || []),
+        ...(scheduleWeek?.learningOutcomes || []),
+      ]
+        .map((x) => String(x || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  const matchedClos: Array<{ code: string; description: string; full: string }> = [];
+  const combinedText = [
+    ...rawWeeklyOutcomes,
+    tqfWeek?.topic || '',
+    scheduleWeek?.topics || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+  const compactText = combinedText.replace(/\s+/g, '');
+
+  for (const c of canonicalClos) {
+    const codeNorm = c.code.toLowerCase().replace(/\s+/g, '');
+    if (
+      codeNorm &&
+      new RegExp(`(?:^|[^a-z0-9])${codeNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^0-9])`, 'i').test(
+        compactText
+      )
+    ) {
+      matchedClos.push(c);
+    }
+  }
+
+  return { matchedClos, rawWeeklyOutcomes };
+}
+
 export async function generateSyllabusSubtopicCloLoSlo(
   syllabusData: SyllabusExtractedData,
   options?: {
@@ -2417,6 +2692,7 @@ export async function generateSyllabusSubtopicCloLoSlo(
     tqfWeeklyPlan?: TqfWeeklyPlanItem[];
     tqfAssessmentPlan?: TqfAssessmentItem[];
     weekIndex?: number;
+    forceMinThreeSubtopics?: boolean;
     onStage?: (stage: string) => void;
   }
 ): Promise<SyllabusExtractedData> {
@@ -2481,7 +2757,7 @@ export async function generateSyllabusSubtopicCloLoSlo(
             .join(', ')
         : 'ไม่ระบุ';
 
-  const systemInstruction = `คุณเป็นผู้เชี่ยวชาญด้านการออกแบบผลลัพธ์การเรียนรู้และการวัดประเมินผลในระดับอุดมศึกษา ตอบเป็น JSON ที่ถูกต้องตาม schema เท่านั้น โดยยึด CLO จากเอกสาร มคอ. ของรายวิชาเป็นหลัก ห้ามสร้าง แก้ไข หรือตีความ CLO ใหม่เอง เว้นแต่จะแยกข้อเสนอแนะไว้ในหัวข้อ "ข้อเสนอแนะเพิ่มเติม" อย่างชัดเจน`;
+  const systemInstruction = `คุณเป็นผู้เชี่ยวชาญด้านการออกแบบผลลัพธ์การเรียนรู้และการวัดประเมินผลในระดับอุดมศึกษา ตอบเป็น JSON ที่ถูกต้องตาม schema เท่านั้น โดยนำข้อมูลจาก มคอ. แผนการสอนรายสัปดาห์ มาวิเคราะห์เป็นรายหัวข้อ และสร้างหัวข้อเนื้อหาการสอนอย่างน้อย 3 หัวข้อต่อสัปดาห์ พร้อมทั้ง LO ที่มีความสัมพันธ์ตรงตาม CLO ของสัปดาห์นั้นตาม มคอ. ห้ามสร้าง แก้ไข หรือตีความ CLO ใหม่เอง เว้นแต่จะแยกข้อเสนอแนะไว้ในหัวข้อ "ข้อเสนอแนะเพิ่มเติม" อย่างชัดเจน`;
 
   const BATCH_SIZE = 4;
   const batches: number[][] = [];
@@ -2501,26 +2777,43 @@ export async function generateSyllabusSubtopicCloLoSlo(
 
       options?.onStage?.(
         batches.length > 1
-          ? `กำลังวิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · การประเมิน) ${firstWeekLabel}–${lastWeekLabel} (ชุดที่ ${bIdx + 1}/${batches.length})...`
-          : `กำลังวิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · การประเมิน) ${firstWeekLabel}...`
+          ? `กำลังวิเคราะห์แผนการสอน มคอ. และสร้างหัวข้อเนื้อหาการสอน (≥3 หัวข้อย่อย/สัปดาห์ + LO ตรงตาม CLO) ${firstWeekLabel}–${lastWeekLabel} (ชุดที่ ${bIdx + 1}/${batches.length})...`
+          : `กำลังวิเคราะห์แผนการสอน มคอ. และสร้างหัวข้อเนื้อหาการสอน (≥3 หัวข้อย่อย/สัปดาห์ + LO ตรงตาม CLO) ${firstWeekLabel}...`
       );
 
       const batchWeeksText = batchIndices
         .map((idx) => {
           const w = schedule[idx];
-          const existingSubs =
-            w.subtopicEntries && w.subtopicEntries.length > 0
-              ? w.subtopicEntries.map((s) => s.subtopic).filter(Boolean)
-              : (w.subtopics || []).filter(Boolean);
           const tqfMatch = options?.tqfWeeklyPlan?.[idx];
+          const mainTopic = (w.topics || tqfMatch?.topic || '').trim() || `หัวข้อการสอนสัปดาห์ที่ ${idx + 1}`;
+          const existingSubs =
+            !options?.forceMinThreeSubtopics &&
+            w.subtopicEntries &&
+            w.subtopicEntries.length >= 3
+              ? w.subtopicEntries.map((s) => s.subtopic).filter(Boolean)
+              : !options?.forceMinThreeSubtopics && (w.subtopics || []).filter(Boolean).length >= 3
+                ? (w.subtopics || []).filter(Boolean)
+                : [];
+          const { matchedClos, rawWeeklyOutcomes } = resolveWeekTqfClos(tqfMatch, w, canonicalClos);
+          const weekCloSummary =
+            matchedClos.length > 0
+              ? matchedClos.map((c) => c.full).join(' | ')
+              : rawWeeklyOutcomes.length > 0
+                ? rawWeeklyOutcomes.join(' | ')
+                : canonicalClos.length > 0
+                  ? `(พิจารณาเลือก CLO จากรายการ CLO ของ มคอ. ที่ตรงกับหัวข้อสัปดาห์ที่ ${idx + 1} ที่สุด)`
+                  : '(อ้างอิงตามคำอธิบายรายวิชาและแผนการสอน มคอ.)';
           const hoursText = tqfMatch?.hours ? `${tqfMatch.hours} ชั่วโมง/สัปดาห์` : 'ตามตารางรายสัปดาห์';
           return [
             `weekIndex=${idx} | ${w.week} (${w.dateRange || '-'}) | ระยะเวลาเรียน: ${hoursText}`,
-            `  หัวข้อหลัก: ${w.topics || '(ไม่ระบุหัวข้อ)'}`,
-            `  หัวข้อย่อยประจำสัปดาห์ที่มีอยู่ (${existingSubs.length} ข้อ): ${
-              existingSubs.length > 0 ? existingSubs.join(' | ') : '(ยังไม่ได้แตกหัวข้อย่อย — ให้แตกหัวข้อย่อยที่เหมาะสม 2–3 หัวข้อย่อย หรือ 1 หัวข้อหากเป็นสัปดาห์สอบ)'
+            `  หัวข้อหลักจากแผนการสอน มคอ.: ${mainTopic}`,
+            `  CLO และผลลัพธ์การเรียนรู้ประจำสัปดาห์นี้ตาม มคอ.: ${weekCloSummary}`,
+            `  หัวข้อย่อยเนื้อหาการสอน: ${
+              existingSubs.length >= 3
+                ? existingSubs.join(' | ')
+                : `(ให้วิเคราะห์หัวข้อหลัก "${mainTopic}" จากแผนการสอน มคอ. แล้วแตกเป็นหัวข้อเนื้อหาการสอนย่อยอย่างน้อย 3 หัวข้อต่อสัปดาห์ เช่น "${idx + 1}.1 ...", "${idx + 1}.2 ...", "${idx + 1}.3 ...")`
             }`,
-            `  กิจกรรม/งานเดิม: ${w.activitiesOrAssignments || '-'}`,
+            `  กิจกรรม/สื่อจาก มคอ. หรือ Schedule เดิม: ${tqfMatch?.activitiesAndMedia || w.activitiesOrAssignments || '-'}`,
             `  เอกสารอ่านประกอบ: ${w.readings || '-'}`,
           ].join('\n');
         })
@@ -2528,7 +2821,8 @@ export async function generateSyllabusSubtopicCloLoSlo(
 
       const prompt = `คุณเป็นผู้เชี่ยวชาญด้านการออกแบบผลลัพธ์การเรียนรู้และการวัดประเมินผลในระดับอุดมศึกษา
 
-ช่วยวิเคราะห์และออกแบบ LO, SLO และวิธีประเมินผล โดยยึด CLO ที่ผู้ใช้ให้มาเป็นหลัก CLO เหล่านี้คัดลอกมาจากเอกสาร มคอ. ของรายวิชา ห้ามสร้าง แก้ไข หรือตีความ CLO ใหม่เอง เว้นแต่จะแยกข้อเสนอแนะไว้ในหัวข้อ “ข้อเสนอแนะเพิ่มเติม” อย่างชัดเจน
+ช่วยวิเคราะห์ข้อมูลจาก **แผนการสอนรายสัปดาห์ในเอกสาร มคอ.3** เป็นรายหัวข้อ แล้วสร้าง **หัวข้อเนื้อหาการสอนย่อยอย่างน้อย 3 หัวข้อต่อสัปดาห์** พร้อมทั้งออกแบบ **LO (Learning Outcome)**, **SLO (Specific Learning Outcome)** และวิธีประเมินผล โดยให้ **LO มีความสัมพันธ์ตรงตาม CLO ของสัปดาห์นั้นตาม มคอ.** อย่างเคร่งครัด
+CLO เหล่านี้คัดลอกมาจากเอกสาร มคอ. ของรายวิชา ห้ามสร้าง แก้ไข หรือตีความ CLO ใหม่เอง เว้นแต่จะแยกข้อเสนอแนะไว้ในหัวข้อ “ข้อเสนอแนะเพิ่มเติม” อย่างชัดเจน
 
 ข้อมูลรายวิชาและหัวข้อ:
 - ชื่อรายวิชา: ${courseName}
@@ -2542,7 +2836,7 @@ ${cloListFormatted}
 
 หลักการในการออกแบบ (ปฏิบัติตามครบทั้ง 10 ข้อ):
 1. ใช้ CLO ตามที่ผู้ใช้ให้มาเป็นผลลัพธ์ระดับรายวิชา ห้ามเปลี่ยนถ้อยคำในส่วนการวิเคราะห์ความเชื่อมโยง
-2. ออกแบบ LO ให้เป็นผลลัพธ์ของหัวข้อหรือหน่วยการเรียนรู้ โดยต้องเชื่อมโยงกับ CLO ที่เกี่ยวข้องจริง
+2. ออกแบบ LO ให้เป็นผลลัพธ์ของหัวข้อหรือหน่วยการเรียนรู้ โดยต้องมีความสัมพันธ์ตรงตาม CLO ของสัปดาห์นั้นตามที่ระบุไว้ในแผนการสอน มคอ.
 3. ออกแบบ SLO ให้เป็นผลลัพธ์ย่อยที่เฉพาะเจาะจง สังเกตได้ และประเมินได้ โดยแต่ละข้อควรสนับสนุน LO อย่างชัดเจน
 4. เลือกคำกริยาที่วัดผลได้ เช่น อธิบาย ระบุ จำแนก เปรียบเทียบ วิเคราะห์ คำนวณ จัดทำ หรือปฏิบัติ หลีกเลี่ยงคำกว้าง ๆ เช่น รู้ เข้าใจ หรือมีความรู้ หากไม่มีพฤติกรรมที่ใช้ตรวจสอบได้
 5. เสนอวิธีประเมินที่สอดคล้องกับสิ่งที่ SLO ต้องการวัด เช่น แบบทดสอบ ใบงาน การวิเคราะห์กรณีศึกษา การนำเสนอ การสังเกตการปฏิบัติ หรือชิ้นงาน
@@ -2555,21 +2849,20 @@ ${cloListFormatted}
 รายการสัปดาห์ที่ต้องวิเคราะห์ในชุดนี้ (ส่งคืนครบทุก weekIndex ในอาร์เรย์ weeks):
 ${batchWeeksText}
 
-ข้อกำหนดการจัดโครงสร้าง JSON สำหรับแต่ละสัปดาห์:
-1. ใน \`subtopicEntries\`: ทำเป็น **รายหัวข้อย่อยประจำสัปดาห์** (1 รายการต่อ 1 หัวข้อย่อยของสัปดาห์นั้น):
-   - หากสัปดาห์นั้นมี "หัวข้อย่อยประจำสัปดาห์ที่มีอยู่" ให้สร้างครบทุกหัวข้อย่อยตามลำดับเดิม
+ข้อกำหนดการจัดโครงสร้าง JSON สำหรับแต่ละสัปดาห์ (สำคัญมาก):
+1. ใน \`subtopicEntries\`: ต้องวิเคราะห์หัวข้อการสอนของสัปดาห์นั้นจากแผนการสอน มคอ. แล้วสร้าง **หัวข้อเนื้อหาการสอนย่อยอย่างน้อย 3 หัวข้อต่อสัปดาห์** (อย่างน้อย 3 รายการใน \`subtopicEntries\` สำหรับทุกสัปดาห์ เช่น 1.1 ..., 1.2 ..., 1.3 ...):
    - แต่ละหัวข้อย่อยต้องระบุ:
-     * \`subtopic\`: ชื่อหัวข้อย่อยประจำสัปดาห์
-     * \`clos\`: CLO จาก มคอ. ที่เชื่อมโยงจริง (คัดลอกข้อความ CLO เดิมห้ามแก้คำ หากไม่เชื่อมโยงให้ใส่ ["ไม่เชื่อมโยงโดยตรงในหัวข้อนี้"])
-     * \`los\`: LO ของหัวข้อย่อยนี้ (1–2 ข้อ เขียนรูปแบบ "LOx: เมื่อสิ้นสุดการเรียนหัวข้อนี้ นักศึกษาสามารถ... (สนับสนุน CLO...)" ด้วยคำกริยาที่วัดผลได้)
-     * \`slos\`: SLO ย่อยที่เฉพาะเจาะจง 2–3 ข้อ เช่น ["SLO 1.1: ...", "SLO 1.2: ...", "SLO 1.3: ..."]
+     * \`subtopic\`: ชื่อหัวข้อเนื้อหาการสอนย่อย (ระบุเลขหัวข้อย่อยชัดเจน เช่น "1.1 แนวคิดและหลักการพื้นฐานของ...", "1.2 องค์ประกอบและกระบวนการของ...", "1.3 การประยุกต์ใช้และกรณีศึกษาของ...")
+     * \`clos\`: CLO ของสัปดาห์นั้นตาม มคอ. ที่หัวข้อย่อยนี้เชื่อมโยงโดยตรง (คัดลอกข้อความ CLO เดิมจาก มคอ. ห้ามแก้คำ)
+     * \`los\`: LO ของหัวข้อย่อยนี้ (1–2 ข้อ ที่มีความสัมพันธ์ตรงตาม CLO ของสัปดาห์นั้นตาม มคอ. เขียนรูปแบบ "LOx.y: เมื่อสิ้นสุดการเรียนหัวข้อนี้ นักศึกษาสามารถ... (สอดคล้องกับ CLO...)" ด้วยคำกริยาที่วัดผลได้)
+     * \`slos\`: SLO ย่อยที่เฉพาะเจาะจง 2–3 ข้อ เช่น ["SLO 1.1.1: ...", "SLO 1.1.2: ..."]
      * \`assessmentMethod\`: วิธีประเมินที่เหมาะสมกับพฤติกรรมใน SLO
      * \`assessmentEvidence\`: หลักฐานหรือเกณฑ์เบื้องต้นในการประเมิน
      * \`activitiesAndAssessment\`: สรุปกิจกรรม/งาน + วิธีประเมิน + หลักฐาน/เกณฑ์เบื้องต้น อย่างชัดเจนสำหรับแสดงในช่อง "กิจกรรม / งาน / การประเมิน"
 2. ใน \`report\`: จัดทำครบทั้ง 6 หัวข้อสำหรับสัปดาห์นั้น:
    - \`assumptionsAndScope\` (## 1. ข้อสมมติฐานและขอบเขต)
    - \`cloLoLinks\` (## 2. ตารางความเชื่อมโยง CLO กับ LO — ครบทุก CLO จาก มคอ. คงข้อความเดิม ระบุระดับ โดยตรง / ทางอ้อม / ไม่เชื่อมโยงโดยตรง และเหตุผล)
-   - \`topicLos\` (## 3. LO ของหัวข้อ — รูปแบบ "เมื่อสิ้นสุดการเรียนหัวข้อนี้ นักศึกษาสามารถ..." เรียงจากพื้นฐานสู่ประยุกต์ + ระบุ CLO ท้ายข้อ)
+   - \`topicLos\` (## 3. LO ของหัวข้อ — รูปแบบ "เมื่อสิ้นสุดการเรียนหัวข้อนี้ นักศึกษาสามารถ..." เรียงจากพื้นฐานสู่ประยุกต์ + ระบุ CLO ของสัปดาห์นั้นตาม มคอ. ท้ายข้อ)
    - \`sloTable\` (## 4. ตัวอย่าง SLO ที่สอดคล้องกับ LO — LO | SLO เช่น 1.1, 1.2, 1.3 | วิธีประเมินที่เหมาะสม | หลักฐานหรือเกณฑ์เบื้องต้น)
    - \`applicationSummary\` (## 5. สรุปการนำไปใช้)
    - \`additionalSuggestions\` (## 6. ข้อเสนอแนะเพิ่มเติม แยกจาก CLO เดิมอย่างชัดเจน)`;
@@ -2623,17 +2916,38 @@ ${batchWeeksText}
         const idx = weekItem.weekIndex;
         if (typeof idx !== 'number' || idx < 0 || idx >= schedule.length) continue;
 
+        const tqfMatch = options?.tqfWeeklyPlan?.[idx];
+        const { matchedClos } = resolveWeekTqfClos(tqfMatch, schedule[idx], canonicalClos);
+        const defaultWeekClos =
+          matchedClos.length > 0
+            ? matchedClos.map((c) => c.full)
+            : canonicalClos.length > 0
+              ? [canonicalClos[idx % canonicalClos.length].full]
+              : ['ไม่เชื่อมโยงโดยตรงในหัวข้อนี้'];
+        const defaultWeekCloCode =
+          matchedClos.length > 0
+            ? matchedClos.map((c) => c.code).join(', ')
+            : canonicalClos.length > 0
+              ? canonicalClos[idx % canonicalClos.length].code
+              : 'CLO1';
+        const baseTopic = (schedule[idx].topics || tqfMatch?.topic || `หัวข้อประจำสัปดาห์ที่ ${idx + 1}`).trim();
+
         const cleanedEntries: SyllabusSubtopicEntry[] = [];
         for (let sIdx = 0; sIdx < (weekItem.subtopicEntries || []).length; sIdx++) {
           const rawSe = weekItem.subtopicEntries![sIdx];
           const subtopic = (rawSe?.subtopic || '').trim();
-          const clos = Array.from(
+          const parsedClos = Array.from(
             new Set(
               (rawSe?.clos || [])
                 .map((c) => resolveVerbatimCloText(String(c || ''), canonicalClos))
                 .filter(Boolean)
             )
           );
+          const clos =
+            parsedClos.length > 0 &&
+            !(parsedClos.length === 1 && parsedClos[0] === 'ไม่เชื่อมโยงโดยตรงในหัวข้อนี้' && matchedClos.length > 0)
+              ? parsedClos
+              : defaultWeekClos;
           const los = (rawSe?.los || []).map((l) => String(l || '').trim()).filter(Boolean);
           const slos = (rawSe?.slos || []).map((s) => String(s || '').trim()).filter(Boolean);
           const assessmentMethod = (rawSe?.assessmentMethod || '').trim();
@@ -2649,17 +2963,71 @@ ${batchWeeksText}
           if (!subtopic && los.length === 0 && slos.length === 0) continue;
           cleanedEntries.push({
             id: `w${idx + 1}-s${sIdx + 1}`,
-            subtopic: subtopic || schedule[idx].topics || `หัวข้อย่อยที่ ${sIdx + 1}`,
-            clos: clos.length > 0 ? clos : ['ไม่เชื่อมโยงโดยตรงในหัวข้อนี้'],
-            los,
-            slos,
-            activitiesAndAssessment,
+            subtopic: subtopic || `${idx + 1}.${sIdx + 1} ${baseTopic}`,
+            clos,
+            los:
+              los.length > 0
+                ? los
+                : [
+                    `LO ${idx + 1}.${sIdx + 1}: เมื่อสิ้นสุดการเรียนหัวข้อนี้ นักศึกษาสามารถอธิบายและประยุกต์ใช้เนื้อหาเรื่อง "${
+                      subtopic || baseTopic
+                    }" ได้อย่างถูกต้อง (สนับสนุน ${defaultWeekCloCode})`,
+                  ],
+            slos:
+              slos.length > 0
+                ? slos
+                : [
+                    `SLO ${idx + 1}.${sIdx + 1}.1: อธิบายแนวคิดและองค์ประกอบสำคัญของ ${subtopic || baseTopic} ได้ถูกต้อง`,
+                    `SLO ${idx + 1}.${sIdx + 1}.2: ประยุกต์ใช้ความรู้เรื่อง ${subtopic || baseTopic} ในกรณีศึกษาหรือแบบฝึกหัดได้`,
+                  ],
+            activitiesAndAssessment:
+              activitiesAndAssessment ||
+              tqfMatch?.activitiesAndMedia ||
+              schedule[idx].activitiesOrAssignments ||
+              'บรรยายเชิงรุก อภิปรายกรณีศึกษา และประเมินจากใบงาน/การนำเสนอตามเกณฑ์ Rubric',
             ...(assessmentMethod ? { assessmentMethod } : {}),
             ...(assessmentEvidence ? { assessmentEvidence } : {}),
           });
         }
 
-        if (cleanedEntries.length === 0) continue;
+        // Guarantee at least 3 subtopics per week aligned with that week's CLO from มคอ.3
+        const aspectTemplates = [
+          {
+            suffix: 'แนวคิด ทฤษฎี และหลักการพื้นฐาน',
+            verb: 'อธิบายและจำแนกแนวคิดหลักของ',
+          },
+          {
+            suffix: 'องค์ประกอบ กระบวนการ และการวิเคราะห์เชิงลึก',
+            verb: 'วิเคราะห์องค์ประกอบและกระบวนการของ',
+          },
+          {
+            suffix: 'การประยุกต์ใช้ กรณีศึกษา และการฝึกปฏิบัติ',
+            verb: 'ประยุกต์ใช้และแก้ปัญหาจากกรณีศึกษาเรื่อง',
+          },
+        ];
+        while (cleanedEntries.length < 3) {
+          const nextNum = cleanedEntries.length + 1;
+          const tpl = aspectTemplates[(nextNum - 1) % aspectTemplates.length];
+          const genSubtopic = `${idx + 1}.${nextNum} ${baseTopic} (${tpl.suffix})`;
+          cleanedEntries.push({
+            id: `w${idx + 1}-s${nextNum}`,
+            subtopic: genSubtopic,
+            clos: defaultWeekClos,
+            los: [
+              `LO ${idx + 1}.${nextNum}: เมื่อสิ้นสุดการเรียนหัวข้อนี้ นักศึกษาสามารถ${tpl.verb} "${baseTopic}" ได้อย่างถูกต้องตามหลักวิชาการ (สนับสนุน ${defaultWeekCloCode})`,
+            ],
+            slos: [
+              `SLO ${idx + 1}.${nextNum}.1: ระบุและอธิบายสาระสำคัญของ ${genSubtopic} ได้อย่างถูกต้อง`,
+              `SLO ${idx + 1}.${nextNum}.2: วิเคราะห์หรือประยุกต์ใช้ ${genSubtopic} ในสถานการณ์หรือใบงานที่กำหนดได้`,
+            ],
+            activitiesAndAssessment:
+              tqfMatch?.activitiesAndMedia ||
+              schedule[idx].activitiesOrAssignments ||
+              'วิธีประเมิน: ใบงาน/การวิเคราะห์กรณีศึกษาและการอภิปรายในชั้นเรียน\nหลักฐาน/เกณฑ์เบื้องต้น: ความถูกต้องครบถ้วนของคำตอบและผลงานตามเกณฑ์ Rubric ไม่น้อยกว่าร้อยละ 70',
+            assessmentMethod: 'ใบงาน / การวิเคราะห์กรณีศึกษา / การซักถามและอภิปราย',
+            assessmentEvidence: 'ผลงานใบงานและผลการประเมินตามเกณฑ์ Rubric ผ่านเกณฑ์ร้อยละ 70 ขึ้นไป',
+          });
+        }
 
         const rawRep = weekItem.report;
         const report: SyllabusWeekCloLoSloReport | undefined = rawRep
@@ -2709,6 +3077,7 @@ ${batchWeeksText}
 
         schedule[idx] = {
           ...schedule[idx],
+          topics: baseTopic,
           subtopics: flattenedSubs,
           subtopicEntries: cleanedEntries,
           ...(report ? { cloLoSloReport: report } : {}),
@@ -2731,7 +3100,7 @@ ${batchWeeksText}
     const cleanBaseSummary = (normalized.extractionSummary || '')
       .replace(/\s*\(วิเคราะห์รายหัวข้อย่อย CLO–LO–SLO[^)]*\)\s*$/g, '')
       .trim();
-    const note = `วิเคราะห์รายหัวข้อย่อย CLO · LO · SLO และวิธีประเมินผลครบ ${updatedWeeks} สัปดาห์ (ยึดข้อความ CLO เดิมจาก มคอ.)`;
+    const note = `วิเคราะห์แผนการสอน มคอ. และสร้างหัวข้อเนื้อหาการสอน (≥3 หัวข้อย่อย/สัปดาห์) พร้อม LO ที่ตรงตาม CLO ของสัปดาห์นั้นตาม มคอ. ครบ ${updatedWeeks} สัปดาห์`;
     normalized.extractionSummary = cleanBaseSummary
       ? `${cleanBaseSummary} (วิเคราะห์รายหัวข้อย่อย CLO–LO–SLO: ${note})`
       : `วิเคราะห์รายหัวข้อย่อย CLO–LO–SLO: ${note}`;
@@ -2743,6 +3112,173 @@ ${batchWeeksText}
     error.statusCode = parsed.status;
     throw error;
   }
+}
+
+export async function generateCourseScheduleFromTqf(options: {
+  tqfData: TqfExtractedData;
+  syllabusData?: SyllabusExtractedData | null;
+  weekIndex?: number;
+  onStage?: (stage: string) => void;
+}): Promise<SyllabusExtractedData> {
+  const { tqfData, syllabusData, weekIndex, onStage } = options;
+  const normTqf = normalizeTqfData(tqfData);
+  const tqfWeeks = normTqf.teachingAndAssessmentPlan.weeklyPlan;
+
+  if (!Array.isArray(tqfWeeks) || tqfWeeks.length === 0) {
+    const error = new Error(
+      'ไม่พบข้อมูลแผนการสอนรายสัปดาห์ (หมวดที่ 5.1) ในเอกสาร มคอ.3 กรุณาตรวจสอบข้อมูลในขั้นตอนที่ 1 ก่อน'
+    ) as Error & { statusCode?: number };
+    error.statusCode = 400;
+    throw error;
+  }
+
+  onStage?.(
+    `กำลังนำข้อมูลแผนการสอนรายสัปดาห์จาก มคอ.3 (${tqfWeeks.length} สัปดาห์) มาเตรียมโครงสร้าง Course Schedule...`
+  );
+
+  const existingSyl = syllabusData ? normalizeSyllabusData(syllabusData) : null;
+  const defaultInstructor =
+    normTqf.generalInfo.lecturers[0] ||
+    normTqf.generalInfo.responsibleInstructors[0] ||
+    existingSyl?.instructors[0]?.name ||
+    '';
+  const defaultReading =
+    normTqf.learningResources.requiredTextbooks[0] ||
+    normTqf.learningResources.importantDocuments[0] ||
+    '';
+
+  const seededWeeklySchedule: SyllabusExtractedData['weeklySchedule'] = tqfWeeks.map((tqfW, idx) => {
+    const existingW = existingSyl?.weeklySchedule[idx];
+    return {
+      week: tqfW.week || existingW?.week || `สัปดาห์ที่ ${idx + 1}`,
+      dateRange: existingW?.dateRange || '',
+      topics: (tqfW.topic || existingW?.topics || `หัวข้อประจำสัปดาห์ที่ ${idx + 1}`).trim(),
+      subtopics: existingW?.subtopics || [],
+      subtopicEntries: existingW?.subtopicEntries || [],
+      learningOutcomes:
+        tqfW.learningOutcomes && tqfW.learningOutcomes.length > 0
+          ? [...tqfW.learningOutcomes]
+          : existingW?.learningOutcomes || [],
+      activitiesOrAssignments:
+        tqfW.activitiesAndMedia || existingW?.activitiesOrAssignments || '',
+      readings: existingW?.readings || defaultReading,
+      instructor: tqfW.instructor || existingW?.instructor || defaultInstructor,
+    };
+  });
+
+  const baseSyllabus: SyllabusExtractedData = normalizeSyllabusData({
+    documentTitle:
+      existingSyl?.documentTitle ||
+      `Course Schedule รายสัปดาห์ (วิเคราะห์และสร้างจากแผนการสอน มคอ.3 · ${
+        normTqf.generalInfo.courseCode || ''
+      } ${normTqf.generalInfo.courseTitleTh || ''})`.trim(),
+    courseInfo: {
+      courseCode: normTqf.generalInfo.courseCode || existingSyl?.courseInfo.courseCode || '',
+      courseTitleTh: normTqf.generalInfo.courseTitleTh || existingSyl?.courseInfo.courseTitleTh || '',
+      courseTitleEn: normTqf.generalInfo.courseTitleEn || existingSyl?.courseInfo.courseTitleEn || '',
+      credits: normTqf.generalInfo.credits || existingSyl?.courseInfo.credits || '',
+      semester: existingSyl?.courseInfo.semester || normTqf.generalInfo.semesterAndYear || '',
+      academicYear: existingSyl?.courseInfo.academicYear || '',
+      facultyOrDepartment:
+        normTqf.campusOrFaculty || existingSyl?.courseInfo.facultyOrDepartment || '',
+      scheduleTime: existingSyl?.courseInfo.scheduleTime || '',
+      classroomOrPlatform:
+        normTqf.generalInfo.location || existingSyl?.courseInfo.classroomOrPlatform || '',
+      prerequisites:
+        normTqf.generalInfo.prerequisites || existingSyl?.courseInfo.prerequisites || '',
+    },
+    instructors:
+      existingSyl && existingSyl.instructors.length > 0
+        ? existingSyl.instructors
+        : Array.from(
+            new Set([
+              ...normTqf.generalInfo.lecturers,
+              ...normTqf.generalInfo.responsibleInstructors,
+            ])
+          )
+            .filter(Boolean)
+            .map((name) => ({
+              name,
+              role: 'อาจารย์ผู้สอน',
+              email: '',
+              phoneOrContact: '',
+              officeLocation: '',
+              officeHours: normTqf.natureAndOperation.consultationHoursPerWeek || '',
+            })),
+    courseDescription:
+      normTqf.aimsAndObjectives.courseDescriptionTh ||
+      normTqf.aimsAndObjectives.courseDescriptionEn ||
+      existingSyl?.courseDescription ||
+      '',
+    courseObjectives:
+      normTqf.aimsAndObjectives.courseAims.length > 0
+        ? [...normTqf.aimsAndObjectives.courseAims]
+        : existingSyl?.courseObjectives || [],
+    learningOutcomes:
+      normTqf.aimsAndObjectives.clos.length > 0
+        ? normTqf.aimsAndObjectives.clos.map((c, idx) => ({
+            code: c.code || `CLO${idx + 1}`,
+            description: c.description,
+            ploMapping: c.ploMapping || '',
+            teachingMethods: [],
+            assessmentMethods: [],
+            relatedWeeks: [],
+          }))
+        : existingSyl?.learningOutcomes || [],
+    weeklySchedule: seededWeeklySchedule,
+    gradingAndEvaluation:
+      existingSyl && existingSyl.gradingAndEvaluation.components.length > 0
+        ? existingSyl.gradingAndEvaluation
+        : {
+            components: normTqf.teachingAndAssessmentPlan.assessmentPlan.map((a, idx) => ({
+              item: a.assessmentMethod || `รายการประเมินที่ ${idx + 1}`,
+              description: a.learningOutcome ? `วัดผลการเรียนรู้: ${a.learningOutcome}` : '',
+              alignedClos: a.learningOutcome ? [a.learningOutcome] : [],
+              dueDateOrWeek: a.assessmentWeek || '',
+              percentage: a.percentage,
+              percentageText:
+                a.percentageText || (a.percentage !== null ? `${a.percentage}%` : ''),
+            })),
+            gradeScale: existingSyl?.gradingAndEvaluation.gradeScale || [],
+            evaluationNotes:
+              normTqf.teachingAndAssessmentPlan.gradingCriteria ||
+              existingSyl?.gradingAndEvaluation.evaluationNotes ||
+              '',
+          },
+    relationshipMappings: existingSyl?.relationshipMappings || [],
+    coursePolicies: existingSyl?.coursePolicies || {
+      attendancePolicy: '',
+      lateSubmissionPolicy: '',
+      academicIntegrityPolicy: '',
+      aiAndDevicePolicy: '',
+      makeupExamPolicy: '',
+      otherPolicies: [],
+    },
+    materialsAndResources:
+      existingSyl &&
+      (existingSyl.materialsAndResources.requiredTextbooks.length > 0 ||
+        existingSyl.materialsAndResources.recommendedReadings.length > 0)
+        ? existingSyl.materialsAndResources
+        : {
+            requiredTextbooks: [...normTqf.learningResources.requiredTextbooks],
+            recommendedReadings: [
+              ...normTqf.learningResources.importantDocuments,
+              ...normTqf.learningResources.recommendedResources,
+            ],
+            onlinePlatformsAndTools: [],
+          },
+    additionalSections: existingSyl?.additionalSections || [],
+    extractionSummary: `สร้างเนื้อหา Course Schedule รายสัปดาห์จากแผนการสอน มคอ.3 (${tqfWeeks.length} สัปดาห์)`,
+  });
+
+  return generateSyllabusSubtopicCloLoSlo(baseSyllabus, {
+    tqfClos: normTqf.aimsAndObjectives.clos,
+    tqfWeeklyPlan: tqfWeeks,
+    tqfAssessmentPlan: normTqf.teachingAndAssessmentPlan.assessmentPlan,
+    weekIndex,
+    forceMinThreeSubtopics: true,
+    onStage,
+  });
 }
 
 export async function extractSyllabusDocument(

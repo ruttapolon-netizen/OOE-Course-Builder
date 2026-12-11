@@ -6,9 +6,11 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { analyzeCloLoSloAlignment } from './server/cloLoSloAnalyzer.ts';
 import {
+  analyzeAndGenerateTqfClos,
   ensureTqfWeeklyLearningOutcomes,
   extractSyllabusDocument,
   extractTqfDocument,
+  generateCourseScheduleFromTqf,
   generateSyllabusObeWeeklyLos,
   generateSyllabusSubtopicCloLoSlo,
   generateSyllabusWeeklyAssessments,
@@ -34,6 +36,10 @@ import {
   reviseStageContentWithAI,
 } from './server/studioGenerator.ts';
 import { fetchSafeImageAsDataUrl, searchCc0Images } from './server/cc0Images.ts';
+import {
+  generateStage6AiIllustration,
+  type Stage6AiImageRequest,
+} from './server/stage6AiImage.ts';
 import {
   STAGE6_MAX_SLIDES,
   STAGE6_MIN_SLIDES,
@@ -431,6 +437,80 @@ app.post('/api/tqf/reanalyze-weekly-from-clos', (req, res) => {
   });
 });
 
+app.post('/api/tqf/generate-clos', (req, res) => {
+  cleanupOldJobs();
+
+  let tqfData: TqfExtractedData | null = null;
+  const rawTqfData = req.body?.tqfData;
+  if (rawTqfData && typeof rawTqfData === 'object' && !Array.isArray(rawTqfData)) {
+    tqfData = rawTqfData as TqfExtractedData;
+  } else if (typeof rawTqfData === 'string' && rawTqfData.trim()) {
+    try {
+      const parsed = JSON.parse(rawTqfData);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        tqfData = parsed as TqfExtractedData;
+      }
+    } catch {
+      res.status(400).json({ error: 'รูปแบบข้อมูล มคอ.3 ไม่ถูกต้อง (JSON ไม่สมบูรณ์)' });
+      return;
+    }
+  }
+
+  if (!tqfData || typeof tqfData !== 'object') {
+    res.status(400).json({
+      error: 'ไม่พบข้อมูลเอกสาร มคอ.3 สำหรับวิเคราะห์และสร้าง CLO',
+    });
+    return;
+  }
+
+  const jobId = crypto.randomUUID();
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'tqf',
+    status: 'processing',
+    stage:
+      'กำลังวิเคราะห์คำอธิบายรายวิชา จุดมุ่งหมาย หมวดที่ 4 และแผนการสอน เพื่อสังเคราะห์และสร้าง CLO อัตโนมัติ...',
+    fileName: 'tqf_clos_generation.json',
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void analyzeAndGenerateTqfClos(tqfData, {
+    onStage: (stage) => {
+      const current = jobs.get(jobId);
+      if (current && current.status === 'processing') {
+        current.stage = stage;
+      }
+    },
+  })
+    .then((updated) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage = 'วิเคราะห์และสร้าง CLO ของรายวิชาเสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = updated;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error =
+          err instanceof Error
+            ? err.message
+            : 'เกิดข้อผิดพลาดระหว่างวิเคราะห์และสร้าง CLO ของรายวิชา';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+  });
+});
+
 app.post('/api/extract/syllabus', optionalSingleFileUpload, (req, res) => {
   cleanupOldJobs();
   const resolved = resolveUploadedFile(req);
@@ -786,6 +866,94 @@ app.post('/api/syllabus/generate-subtopic-clo-lo-slo', (req, res) => {
           err instanceof Error
             ? err.message
             : 'เกิดข้อผิดพลาดระหว่างวิเคราะห์รายหัวข้อย่อย (CLO · LO · SLO · วิธีประเมินผล)';
+      }
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+  });
+});
+
+app.post('/api/syllabus/generate-from-tqf', (req, res) => {
+  cleanupOldJobs();
+  const body = req.body as {
+    tqfData?: TqfExtractedData;
+    syllabusData?: SyllabusExtractedData | null;
+    weekIndex?: number;
+  };
+  const tqfData = body?.tqfData;
+  const syllabusData = body?.syllabusData || null;
+
+  if (
+    !tqfData ||
+    !tqfData.teachingAndAssessmentPlan ||
+    !Array.isArray(tqfData.teachingAndAssessmentPlan.weeklyPlan) ||
+    tqfData.teachingAndAssessmentPlan.weeklyPlan.length === 0
+  ) {
+    res.status(400).json({
+      error:
+        'ไม่พบข้อมูลแผนการสอนรายสัปดาห์ในเอกสาร มคอ.3 (ขั้นตอนที่ 1) กรุณาอัปโหลดหรือตรวจสอบข้อมูล มคอ.3 ก่อนสร้างเนื้อหา Course Schedule รายสัปดาห์',
+    });
+    return;
+  }
+
+  const weekCount = tqfData.teachingAndAssessmentPlan.weeklyPlan.length;
+  const weekIndex =
+    typeof body?.weekIndex === 'number' &&
+    Number.isInteger(body.weekIndex) &&
+    body.weekIndex >= 0 &&
+    body.weekIndex < weekCount
+      ? body.weekIndex
+      : undefined;
+
+  const targetLabel =
+    weekIndex !== undefined
+      ? tqfData.teachingAndAssessmentPlan.weeklyPlan[weekIndex]?.week || `สัปดาห์ที่ ${weekIndex + 1}`
+      : `${weekCount} สัปดาห์`;
+
+  const jobId = crypto.randomUUID();
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'syllabus',
+    status: 'processing',
+    stage: `กำลังนำแผนการสอนรายสัปดาห์จาก มคอ.3 มาวิเคราะห์เป็นรายหัวข้อ สร้างหัวข้อเนื้อหาการสอนอย่างน้อย 3 หัวข้อต่อสัปดาห์ พร้อม LO ที่ตรงตาม CLO ของสัปดาห์นั้น (${targetLabel})...`,
+    fileName: 'syllabus_from_tqf.json',
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void generateCourseScheduleFromTqf({
+    tqfData,
+    syllabusData,
+    weekIndex,
+    onStage: (stage) => {
+      const current = jobs.get(jobId);
+      if (current && current.status === 'processing') {
+        current.stage = stage;
+      }
+    },
+  })
+    .then((updated) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'completed';
+        current.stage =
+          'สร้างเนื้อหา Course Schedule รายสัปดาห์จาก มคอ.3 (≥3 หัวข้อย่อย/สัปดาห์ + LO ตรงตาม CLO) เสร็จสมบูรณ์';
+        current.extractedAt = new Date().toISOString();
+        current.data = updated;
+      }
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (current) {
+        current.status = 'error';
+        current.error =
+          err instanceof Error
+            ? err.message
+            : 'เกิดข้อผิดพลาดระหว่างสร้างเนื้อหา Course Schedule รายสัปดาห์จาก มคอ.3';
       }
     });
 
@@ -1280,6 +1448,36 @@ app.get('/api/studio/stage6-image-proxy', async (req, res) => {
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'ไม่สามารถโหลดรูปภาพสำหรับฝังลงไฟล์ PowerPoint ได้',
+    });
+  }
+});
+
+app.post('/api/studio/stage6-generate-ai-image', async (req, res) => {
+  const body = (req.body || {}) as Partial<Stage6AiImageRequest>;
+  const slideTitle = typeof body.slideTitle === 'string' ? body.slideTitle.trim() : '';
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (!slideTitle && !prompt) {
+    res.status(400).json({ error: 'กรุณาระบุหัวข้อสไลด์หรือ Prompt สำหรับสร้างภาพจาก AI' });
+    return;
+  }
+  try {
+    const result = await generateStage6AiIllustration({
+      prompt: prompt || slideTitle,
+      slideTitle: slideTitle || prompt,
+      bulletPoints: Array.isArray(body.bulletPoints) ? body.bulletPoints : [],
+      courseLabel: typeof body.courseLabel === 'string' ? body.courseLabel : '',
+      weekLabel: typeof body.weekLabel === 'string' ? body.weekLabel : '',
+      style: body.style,
+      target: body.target,
+      themeColors: body.themeColors,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({
+      error:
+        err instanceof Error
+          ? err.message
+          : 'ไม่สามารถสร้างภาพประกอบจาก AI ได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง',
     });
   }
 });

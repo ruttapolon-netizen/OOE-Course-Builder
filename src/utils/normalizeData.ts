@@ -82,13 +82,45 @@ export function normalizeTqfData(rawInput: unknown): TqfExtractedData {
       courseAims: asStrArr(ao.courseAims),
       developmentObjectives: asStr(ao.developmentObjectives),
       clos: Array.isArray(ao.clos)
-        ? ao.clos.map((c) => ({
-            code: asStr(c?.code),
-            description: asStr(c?.description),
-            ploMapping: asStr(c?.ploMapping),
-            domainOrLevel: asStr(c?.domainOrLevel),
-          }))
+        ? ao.clos
+            .map((c) => {
+              const rawSource = asStr((c as { source?: string })?.source).trim();
+              const validSource: 'document' | 'ai_generated' | 'manual' | undefined =
+                rawSource === 'document' || rawSource === 'ai_generated' || rawSource === 'manual'
+                  ? rawSource
+                  : undefined;
+              return {
+                code: asStr(c?.code).trim(),
+                description: asStr(c?.description).trim(),
+                ploMapping: asStr(c?.ploMapping).trim(),
+                domainOrLevel: asStr(c?.domainOrLevel).trim(),
+                ...(validSource ? { source: validSource } : {}),
+              };
+            })
+            .filter((c) => {
+              const desc = c.description.replace(/^[-–—•*\s]+$/, '').trim();
+              const code = c.code.replace(/^[-–—•*\s]+$/, '').trim();
+              if (!desc && !code) return false;
+              if (
+                (!desc || /^(ไม่มี|ไม่ระบุ|ไม่ปรากฏ|n\/a|none|-)$/i.test(desc)) &&
+                (!code || /^(ไม่มี|ไม่ระบุ|ไม่ปรากฏ|n\/a|none|-)$/i.test(code))
+              ) {
+                return false;
+              }
+              if (/^(ไม่มี|ไม่ระบุ|ไม่ปรากฏ|n\/a|none|-)$/i.test(desc)) {
+                return false;
+              }
+              return true;
+            })
         : [],
+      ...(ao.cloSource === 'document' ||
+      ao.cloSource === 'ai_generated' ||
+      ao.cloSource === 'manual'
+        ? { cloSource: ao.cloSource }
+        : {}),
+      ...(asStr(ao.cloAnalysisNote).trim()
+        ? { cloAnalysisNote: asStr(ao.cloAnalysisNote).trim() }
+        : {}),
     },
     natureAndOperation: {
       lectureHours: asStr(no.lectureHours),

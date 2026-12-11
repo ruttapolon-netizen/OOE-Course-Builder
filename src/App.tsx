@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   CalendarDays,
+  Check,
   CheckCircle2,
   Cloud,
   CloudOff,
@@ -13,6 +15,7 @@ import {
   Plus,
   RotateCcw,
   Settings,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -31,14 +34,22 @@ import {
 import { Stage7LessonPlanView } from './components/Stage7LessonPlanView';
 import { Stage8AssessmentView } from './components/Stage8AssessmentView';
 import { Stage9ActivityView } from './components/Stage9ActivityView';
-import { Stage10VideoView } from './components/Stage10VideoView';
+import {
+  Stage10VideoView,
+  type Stage10DriveUploadRequest,
+} from './components/Stage10VideoView';
 import { SyllabusViewer } from './components/SyllabusViewer';
 import { TextbookStudio } from './components/TextbookStudio';
 import { TqfViewer } from './components/TqfViewer';
 import { UploadCard } from './components/UploadCard';
 import {
+  STAGE6_MAX_SLIDES,
+  STAGE6_MIN_SLIDES,
   STUDIO_STAGES,
   createEmptyWeeklyBundle,
+  synthesizeStage3TemplateFromCourseData,
+  synthesizeStage9TemplateFromCourseData,
+  synthesizeStage10VersionBFromCourseData,
   type DriveSavedRecord,
   type DriveSettings,
   type ExtractionStatus,
@@ -60,7 +71,10 @@ import {
   type UploadedDocMeta,
   type WeeklyStageBundle,
 } from './types/studio';
-import { alignSyllabusWithTqfWeeklyLo } from './utils/alignWeeklyLo';
+import {
+  alignSyllabusWithTqfWeeklyLo,
+  synthesizeCourseScheduleFromTqf,
+} from './utils/alignWeeklyLo';
 import {
   ApiHtmlResponseError,
   fetchApiJson,
@@ -70,6 +84,8 @@ import {
 } from './utils/apiClient';
 import { downloadTextFile } from './utils/exportHelpers';
 import {
+  buildHeyGenCsvContent,
+  buildHeyGenExpandedExport,
   buildSlidesPptxBlob,
   buildStage3Export,
   buildStage4Export,
@@ -90,6 +106,7 @@ import {
   buildDriveFolderUrl,
   deleteGoogleDriveFile,
   ensureCourseStageDriveFolder,
+  ensureDriveSubfolder,
   getCachedGoogleAccessToken,
   getStageDriveSubfolderName,
   normalizeDriveFolderId,
@@ -101,6 +118,11 @@ import {
   uploadHtmlAsGoogleDoc,
   type GoogleAccountProfile,
 } from './utils/googleDriveDocs';
+import {
+  buildStage6MediaAttributionHtml,
+  buildStage6UploadableMediaItems,
+  collectStage6MediaAttribution,
+} from './utils/stage6MediaAttribution';
 import { normalizeSyllabusData, normalizeTqfData } from './utils/normalizeData';
 import { parseUploadedProjectJson, type ParsedUploadedProject } from './utils/projectFile';
 
@@ -245,6 +267,10 @@ export default function App() {
   const [tqfReanalyzeWeeklyMsg, setTqfReanalyzeWeeklyMsg] = useState('');
   const [tqfReanalyzeWeeklyError, setTqfReanalyzeWeeklyError] = useState<string | null>(null);
   const [tqfReanalyzeWeeklyNotice, setTqfReanalyzeWeeklyNotice] = useState<string | null>(null);
+  const [tqfGeneratingClos, setTqfGeneratingClos] = useState(false);
+  const [tqfGenerateClosMsg, setTqfGenerateClosMsg] = useState('');
+  const [tqfGenerateClosError, setTqfGenerateClosError] = useState<string | null>(null);
+  const [tqfGenerateClosNotice, setTqfGenerateClosNotice] = useState<string | null>(null);
 
   const [sylFile, setSylFile] = useState<File | null>(null);
   const [sylMeta, setSylMeta] = useState<UploadedDocMeta | null>(() =>
@@ -275,6 +301,11 @@ export default function App() {
   const [sylSubtopicMsg, setSylSubtopicMsg] = useState('');
   const [sylSubtopicError, setSylSubtopicError] = useState<string | null>(null);
   const [sylSubtopicNotice, setSylSubtopicNotice] = useState<string | null>(null);
+  const [sylGeneratingFromTqf, setSylGeneratingFromTqf] = useState(false);
+  const [sylFromTqfWeekIdx, setSylFromTqfWeekIdx] = useState<number | null>(null);
+  const [sylFromTqfMsg, setSylFromTqfMsg] = useState('');
+  const [sylFromTqfError, setSylFromTqfError] = useState<string | null>(null);
+  const [sylFromTqfNotice, setSylFromTqfNotice] = useState<string | null>(null);
   const [showStage2Compare, setShowStage2Compare] = useState(false);
 
   const [previewTarget, setPreviewTarget] = useState<'tqf' | 'syllabus' | null>(null);
@@ -305,12 +336,67 @@ export default function App() {
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   const workspaceTopRef = useRef<HTMLDivElement | null>(null);
+  const horizontalStepperRef = useRef<HTMLDivElement | null>(null);
   const projectUploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Auto-scroll active stage pill into center of horizontal progress bar
+  useEffect(() => {
+    const container = horizontalStepperRef.current;
+    if (!container) return;
+    const activePill = container.querySelector<HTMLElement>(
+      `[data-stage-pill="${project.activeStage}"]`
+    );
+    if (activePill) {
+      activePill.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+    }
+  }, [project.activeStage]);
 
   // Persist project to localStorage
   useEffect(() => {
     persistProjectStateSafely(project);
   }, [project]);
+
+  // Stage 2: Ensure weekly Course Schedule content (>= 3 subtopics/week + LO aligned to CLO from มคอ.3) is ready for editing
+  useEffect(() => {
+    if (project.activeStage !== 2 || sylStatus === 'extracting') return;
+    const currentSyl = project.syllabusData;
+    const needsAutoSeed =
+      !currentSyl ||
+      currentSyl.weeklySchedule.length === 0 ||
+      !currentSyl.weeklySchedule.some((w) => (w.subtopicEntries?.length ?? 0) >= 3);
+
+    if (needsAutoSeed) {
+      const synthesized = normalizeSyllabusData(
+        synthesizeCourseScheduleFromTqf(project.tqfData, currentSyl)
+      );
+      const generatedFileName =
+        project.syllabusFileName ||
+        `${project.tqfData?.generalInfo.courseCode || 'TQF3'}_Course_Schedule_รายสัปดาห์.json`;
+
+      setProject((prev) => ({
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        syllabusFileName: prev.syllabusFileName || generatedFileName,
+        syllabusData: synthesized,
+        globalStatuses:
+          prev.globalStatuses[2] === 'pending'
+            ? { ...prev.globalStatuses, 2: 'in_review' }
+            : prev.globalStatuses,
+      }));
+      setSylMeta((prev) =>
+        prev
+          ? prev
+          : {
+              fileName: generatedFileName,
+              fileSize: 0,
+              mimeType: 'application/json',
+              previewUrl: '',
+              extractedAt: new Date().toISOString(),
+            }
+      );
+      setSylStatus('completed');
+    }
+  }, [project.activeStage, project.tqfData, project.syllabusData, project.syllabusFileName, sylStatus]);
 
   // Subscribe to Google Workspace Auth
   useEffect(() => {
@@ -376,7 +462,7 @@ export default function App() {
   };
 
   const canEnterStage = (stage: StageNumber): boolean => {
-    if (stage === 1) return true;
+    if (stage === 1 || stage === 9 || stage === 10) return true;
     if (stage === 2) return isStagePassed(getStageStatus(1));
     if (stage === 3) return isStagePassed(getStageStatus(1)) && isStagePassed(getStageStatus(2));
     if (stage === 4) return isStagePassed(getStageStatus(3));
@@ -818,6 +904,66 @@ export default function App() {
     }
   };
 
+  const handleGenerateTqfClos = async (currentData?: TqfExtractedData) => {
+    const targetData = currentData || project.tqfData;
+    if (!targetData) return;
+
+    setTqfGeneratingClos(true);
+    setTqfGenerateClosError(null);
+    setTqfGenerateClosNotice(null);
+    setTqfGenerateClosMsg(
+      'กำลังวิเคราะห์คำอธิบายรายวิชา จุดมุ่งหมาย หมวดที่ 4 และแผนการสอน เพื่อสังเคราะห์และสร้าง CLO อัตโนมัติ...'
+    );
+
+    try {
+      const startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+        '/api/tqf/generate-clos',
+        () => ({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tqfData: targetData }),
+        }),
+        'ไม่สามารถเริ่มต้นวิเคราะห์และสร้าง CLO ของรายวิชาได้',
+        {
+          warmSession: true,
+          maxRetries: 2,
+          onRetry: (attempt, max) => {
+            setTqfGenerateClosMsg(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+          },
+        }
+      );
+
+      if (startPayload.stage) setTqfGenerateClosMsg(startPayload.stage);
+      const result = await pollExtractionJob<TqfExtractedData>(
+        startPayload.jobId,
+        setTqfGenerateClosMsg
+      );
+      const normalized = normalizeTqfData(result.data);
+      const cloCount = normalized.aimsAndObjectives.clos.length;
+      const weekCount = normalized.teachingAndAssessmentPlan.weeklyPlan.length;
+
+      setProject((prev) => ({
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        tqfData: normalized,
+      }));
+
+      setTqfGenerateClosNotice(
+        `วิเคราะห์และสร้างผลลัพธ์การเรียนรู้ของรายวิชา (CLOs) สำเร็จจำนวน ${cloCount} ข้อ${
+          weekCount > 0 ? ` พร้อมเชื่อมโยงกับหมวดที่ 5.1 แผนการสอนรายสัปดาห์ (${weekCount} สัปดาห์)` : ''
+        } เรียบร้อยแล้ว สามารถแก้ไข ลบ หรือเพิ่ม CLO ได้ตามต้องการ`
+      );
+    } catch (err) {
+      setTqfGenerateClosError(
+        err instanceof Error
+          ? err.message
+          : 'เกิดข้อผิดพลาดระหว่างวิเคราะห์และสร้าง CLO ของรายวิชา'
+      );
+    } finally {
+      setTqfGeneratingClos(false);
+    }
+  };
+
   const handleClearTqf = () => {
     if (tqfMeta?.previewUrl) URL.revokeObjectURL(tqfMeta.previewUrl);
     setTqfFile(null);
@@ -827,6 +973,8 @@ export default function App() {
     setTqfEnsureLoError(null);
     setTqfReanalyzeWeeklyError(null);
     setTqfReanalyzeWeeklyNotice(null);
+    setTqfGenerateClosError(null);
+    setTqfGenerateClosNotice(null);
     setProject((prev) => ({
       ...prev,
       updatedAt: new Date().toISOString(),
@@ -1176,6 +1324,132 @@ export default function App() {
     }
   };
 
+  const handleGenerateCourseScheduleFromTqf = async (weekIndex?: number) => {
+    const tqfData = project.tqfData;
+    const instantRaw = synthesizeCourseScheduleFromTqf(
+      tqfData,
+      project.syllabusData,
+      weekIndex
+    );
+    const instantSyllabus = normalizeSyllabusData(instantRaw);
+    const totalWeeksCount = instantSyllabus.weeklySchedule.length;
+    const isSingleWeek =
+      typeof weekIndex === 'number' && weekIndex >= 0 && weekIndex < totalWeeksCount;
+    const targetLabel = isSingleWeek
+      ? instantSyllabus.weeklySchedule[weekIndex]?.week || `สัปดาห์ที่ ${weekIndex + 1}`
+      : `${totalWeeksCount} สัปดาห์`;
+
+    const generatedFileName =
+      project.syllabusFileName ||
+      `${tqfData?.generalInfo.courseCode || 'TQF3'}_Course_Schedule_จาก_มคอ3.json`;
+
+    // 1. Immediately create and display the analyzed weekly Course Schedule (>= 3 subtopics/week + LOs aligned to each week's CLO from มคอ.3)
+    setProject((prev) => ({
+      ...prev,
+      updatedAt: new Date().toISOString(),
+      syllabusFileName: prev.syllabusFileName || generatedFileName,
+      syllabusData: instantSyllabus,
+      globalStatuses:
+        prev.globalStatuses[2] === 'pending'
+          ? { ...prev.globalStatuses, 2: 'in_review' }
+          : prev.globalStatuses,
+    }));
+
+    setSylMeta((prev) =>
+      prev
+        ? { ...prev, extractedAt: new Date().toISOString() }
+        : {
+            fileName: generatedFileName,
+            fileSize: 0,
+            mimeType: 'application/json',
+            previewUrl: '',
+            extractedAt: new Date().toISOString(),
+          }
+    );
+    setSylStatus('completed');
+    setSylFromTqfError(null);
+
+    const instantTotalSubtopics = instantSyllabus.weeklySchedule.reduce(
+      (sum, w) => sum + (w.subtopicEntries?.length ?? w.subtopics?.length ?? 0),
+      0
+    );
+
+    setSylFromTqfNotice(
+      `สร้างเนื้อหา Course Schedule รายสัปดาห์จากการวิเคราะห์แผนการสอน มคอ.3 เรียบร้อยแล้วครบ ${instantSyllabus.weeklySchedule.length} สัปดาห์ (รวม ${instantTotalSubtopics} หัวข้อเนื้อหาการสอนย่อย · อย่างน้อย 3 หัวข้อต่อสัปดาห์ พร้อมทั้ง LO ที่มีความสัมพันธ์ตรงตาม CLO ของสัปดาห์นั้นตาม มคอ.) สามารถแก้ไข เพิ่ม หรือลบได้ทันที`
+    );
+
+    setTimeout(() => {
+      document
+        .getElementById('syl-schedule')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+
+    // 2. If tqfData has a weeklyPlan, also trigger optional AI deep refinement in the background
+    if (
+      !tqfData ||
+      !tqfData.teachingAndAssessmentPlan?.weeklyPlan ||
+      tqfData.teachingAndAssessmentPlan.weeklyPlan.length === 0
+    ) {
+      return;
+    }
+
+    setSylGeneratingFromTqf(true);
+    setSylFromTqfWeekIdx(isSingleWeek ? weekIndex : null);
+    setSylFromTqfMsg(
+      `สร้างโครงสร้างเนื้อหาเบื้องต้นแล้ว — กำลังให้ AI วิเคราะห์เชิงลึกเพิ่มเติม (${targetLabel})... (สามารถแก้ไข เพิ่ม หรือลบในตารางได้ทันที)`
+    );
+
+    try {
+      const startPayload = await fetchApiJson<{ jobId: string; stage?: string }>(
+        '/api/syllabus/generate-from-tqf',
+        () => ({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tqfData,
+            syllabusData: instantSyllabus,
+            ...(isSingleWeek ? { weekIndex } : {}),
+          }),
+        }),
+        'ไม่สามารถเริ่มต้นสร้างเนื้อหา Course Schedule รายสัปดาห์จาก มคอ.3 ได้',
+        {
+          warmSession: true,
+          maxRetries: 2,
+          onRetry: (attempt, max) => {
+            setSylFromTqfMsg(`กำลังเชื่อมต่อเซิร์ฟเวอร์ใหม่อัตโนมัติ (${attempt}/${max})...`);
+          },
+        }
+      );
+
+      if (startPayload.stage) setSylFromTqfMsg(startPayload.stage);
+      const result = await pollExtractionJob<SyllabusExtractedData>(
+        startPayload.jobId,
+        setSylFromTqfMsg
+      );
+      const updated = normalizeSyllabusData(result.data);
+
+      setProject((prev) => ({
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        syllabusFileName: prev.syllabusFileName || generatedFileName,
+        syllabusData: updated,
+      }));
+
+      const totalSubtopics = updated.weeklySchedule.reduce(
+        (sum, w) => sum + (w.subtopicEntries?.length ?? w.subtopics?.length ?? 0),
+        0
+      );
+      setSylFromTqfNotice(
+        `สร้างเนื้อหา Course Schedule รายสัปดาห์จากแผนการสอน มคอ.3 เรียบร้อยแล้วครบ ${updated.weeklySchedule.length} สัปดาห์ (รวม ${totalSubtopics} หัวข้อเนื้อหาการสอนย่อย · อย่างน้อย 3 หัวข้อต่อสัปดาห์ พร้อมทั้ง LO ที่มีความสัมพันธ์ตรงตาม CLO ของสัปดาห์นั้นตาม มคอ.) สามารถแก้ไข เพิ่ม หรือลบได้ทันที`
+      );
+    } catch {
+      // Keep the instant synthesized schedule intact without showing a blocking error
+    } finally {
+      setSylGeneratingFromTqf(false);
+      setSylFromTqfWeekIdx(null);
+    }
+  };
+
   const handleClearSyllabus = () => {
     if (sylMeta?.previewUrl) URL.revokeObjectURL(sylMeta.previewUrl);
     setSylFile(null);
@@ -1195,6 +1469,11 @@ export default function App() {
     setSylSubtopicMsg('');
     setSylSubtopicError(null);
     setSylSubtopicNotice(null);
+    setSylGeneratingFromTqf(false);
+    setSylFromTqfWeekIdx(null);
+    setSylFromTqfMsg('');
+    setSylFromTqfError(null);
+    setSylFromTqfNotice(null);
     setProject((prev) => ({
       ...prev,
       updatedAt: new Date().toISOString(),
@@ -1206,25 +1485,44 @@ export default function App() {
 
   // Stage 3, 4, 6, 7, 8, 9, 10 AI Generators
   const handleGenerateStage3 = async () => {
+    const instantTemplateData = synthesizeStage3TemplateFromCourseData(
+      project.tqfData,
+      project.syllabusData,
+      project.stage3Mapping
+    );
+
+    setProject((prev) => ({
+      ...prev,
+      updatedAt: new Date().toISOString(),
+      stage3Mapping: instantTemplateData,
+      globalStatuses: { ...prev.globalStatuses, 3: 'in_review' },
+    }));
+
     if (!project.tqfData) return;
+
     setGeneratingStage(3);
     setGenError(null);
-    setGenStageMsg('กำลังสร้างตาราง CLO, LO, SLO และ Mapping ครบ 15 สัปดาห์...');
+    setGenStageMsg('กำลังวิเคราะห์และจัดทำเอกสารตารางความสัมพันธ์ CLO – LO – SLO – KSEC ตามต้นแบบ...');
     try {
-      const data = await runStudioJob<Stage3MappingData>(
+      const aiData = await runStudioJob<Stage3MappingData>(
         '/api/studio/stage3-mapping',
         { tqfData: project.tqfData, syllabusData: project.syllabusData },
         'ไม่สามารถสร้างตาราง CLO / LO / SLO Mapping ได้',
         setGenStageMsg
       );
+      const mergedTemplateData = synthesizeStage3TemplateFromCourseData(
+        project.tqfData,
+        project.syllabusData,
+        aiData
+      );
       setProject((prev) => ({
         ...prev,
         updatedAt: new Date().toISOString(),
-        stage3Mapping: data,
+        stage3Mapping: mergedTemplateData,
         globalStatuses: { ...prev.globalStatuses, 3: 'in_review' },
       }));
-    } catch (err) {
-      setGenError(err instanceof Error ? err.message : 'เกิดข้อผิดพลาด');
+    } catch {
+      // Keep the synthesized template document intact even if AI is busy
     } finally {
       setGeneratingStage(null);
     }
@@ -1262,8 +1560,8 @@ export default function App() {
   const handleGenerateStage6 = async (req?: Stage6GenerateRequest) => {
     const targetWeek = req?.weekNumber || selectedWeek;
     const requestedSlideCount = Math.min(
-      90,
-      Math.max(5, req?.designConfig?.targetSlideCount || targetSlideCount || 26)
+      STAGE6_MAX_SLIDES,
+      Math.max(STAGE6_MIN_SLIDES, req?.designConfig?.targetSlideCount || targetSlideCount || 16)
     );
     const hasCustomSource = Boolean(req?.customSourceText?.trim());
     if (!project.tqfData && !hasCustomSource) return;
@@ -1329,7 +1627,10 @@ export default function App() {
         stage3Mapping: project.stage3Mapping,
         stage4Outline: project.stage4Outline,
         weekNumber: req.weekNumber,
-        targetSlideCount: Math.min(90, Math.max(5, req.targetSlideCount || 26)),
+        targetSlideCount: Math.min(
+          STAGE6_MAX_SLIDES,
+          Math.max(STAGE6_MIN_SLIDES, req.targetSlideCount || 16)
+        ),
         outlineTemplateId: req.outlineTemplateId,
         customWeekTitle: req.customWeekTitle,
         customSubtopics: req.customSubtopics,
@@ -1413,8 +1714,53 @@ export default function App() {
     }
   };
 
+  const handlePopulateAllStage9Weeks = () => {
+    setProject((prev) => {
+      const nextWeeklyData = { ...prev.weeklyData };
+      for (let w = 1; w <= 15; w++) {
+        const existingBundle = nextWeeklyData[w] ?? createEmptyWeeklyBundle(w);
+        const synthesized = synthesizeStage9TemplateFromCourseData({
+          weekNumber: w,
+          weekTopic: getWeekTopic(w),
+          tqf: prev.tqfData,
+          syllabus: prev.syllabusData,
+          stage3: prev.stage3Mapping,
+          existing: null,
+        });
+        nextWeeklyData[w] = {
+          ...existingBundle,
+          stage9Activity: synthesized,
+          statuses: {
+            ...existingBundle.statuses,
+            9: existingBundle.statuses[9] === 'pending' ? 'in_review' : existingBundle.statuses[9],
+          },
+        };
+      }
+      return {
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        weeklyData: nextWeeklyData,
+      };
+    });
+  };
+
   const handleGenerateStage9 = async () => {
-    if (!project.tqfData) return;
+    if (!project.tqfData) {
+      const fallbackData = synthesizeStage9TemplateFromCourseData({
+        weekNumber: selectedWeek,
+        weekTopic: getWeekTopic(selectedWeek),
+        tqf: project.tqfData,
+        syllabus: project.syllabusData,
+        stage3: project.stage3Mapping,
+        existing: null,
+      });
+      updateWeeklyBundle(selectedWeek, (b) => ({
+        ...b,
+        stage9Activity: fallbackData,
+        statuses: { ...b.statuses, 9: 'in_review' },
+      }));
+      return;
+    }
     setGeneratingStage(9);
     setGenError(null);
     setGenStageMsg(`กำลังออกแบบกิจกรรม Active Learning และ Rubric สัปดาห์ที่ ${selectedWeek}...`);
@@ -1444,10 +1790,25 @@ export default function App() {
   };
 
   const handleGenerateStage10 = async () => {
-    if (!project.tqfData) return;
+    if (!project.tqfData) {
+      const synthesized = synthesizeStage10VersionBFromCourseData({
+        weekNumber: selectedWeek,
+        weekTopic: getWeekTopic(selectedWeek),
+        tqf: project.tqfData,
+        stage3: project.stage3Mapping,
+        stage6Slides: currentWeekBundle.stage6Slides,
+        existing: null,
+      });
+      updateWeeklyBundle(selectedWeek, (b) => ({
+        ...b,
+        stage10Video: synthesized,
+        statuses: { ...b.statuses, 10: 'in_review' },
+      }));
+      return;
+    }
     setGeneratingStage(10);
     setGenError(null);
-    setGenStageMsg(`กำลังสร้างบทพูด Micro-learning และ Storyboard สัปดาห์ที่ ${selectedWeek}...`);
+    setGenStageMsg(`กำลังสร้าง Storyboard Version B ครบทุกสไลด์และบทพูด HeyGen สัปดาห์ที่ ${selectedWeek}...`);
     try {
       const data = await runStudioJob<Stage10VideoPackageData>(
         '/api/studio/stage10-video',
@@ -1681,11 +2042,25 @@ export default function App() {
         ...built,
       };
     }
-    if (stage === 10 && currentWeekBundle.stage10Video) {
-      const built = buildStage10Export(currentWeekBundle.stage10Video, courseLabel);
+    if (stage === 10) {
+      const stage10Data =
+        currentWeekBundle.stage10Video ||
+        synthesizeStage10VersionBFromCourseData({
+          weekNumber: selectedWeek,
+          weekTopic: getWeekTopic(selectedWeek),
+          tqf: project.tqfData,
+          stage3: project.stage3Mapping,
+          stage6Slides: currentWeekBundle.stage6Slides,
+        });
+      const weekPad = String(selectedWeek).padStart(2, '0');
+      const standardBaseName = `${safeCourse}_week${weekPad}`;
+      const built = buildStage10Export(
+        { ...stage10Data, courseCode, weekNumber: selectedWeek },
+        courseLabel
+      );
       return {
-        docTitle: `${courseCode} สัปดาห์ที่ ${selectedWeek} - ชุดผลิตวิดีโอการสอนและ Storyboard`,
-        fileBaseName: `${safeCourse}_Week${selectedWeek}_Stage10_Video_Storyboard`,
+        docTitle: `${standardBaseName}_Storyboard`,
+        fileBaseName: `${standardBaseName}_Storyboard`,
         ...built,
       };
     }
@@ -1693,6 +2068,41 @@ export default function App() {
   };
 
   const handleSaveStageToDrive = async (stage: StageNumber) => {
+    if (stage === 10) {
+      setSavingDriveStage(10);
+      setDriveUploadError(null);
+      try {
+        const stage10Data =
+          currentWeekBundle.stage10Video ||
+          synthesizeStage10VersionBFromCourseData({
+            weekNumber: selectedWeek,
+            weekTopic: getWeekTopic(selectedWeek),
+            tqf: project.tqfData,
+            stage3: project.stage3Mapping,
+            stage6Slides: currentWeekBundle.stage6Slides,
+          });
+        await handleUploadStage10ToDrive({
+          mode: 'full-package',
+          effectiveData: stage10Data,
+          activeClip: stage10Data.clips[0],
+          saveAllClipsHeyGen: true,
+          includeSlideCaptures: false,
+        });
+      } catch (err) {
+        if (err instanceof GoogleDriveUploadError && err.code === 'UNAUTHENTICATED') {
+          setDriveHasToken(false);
+        }
+        setDriveUploadError(
+          err instanceof Error
+            ? err.message
+            : 'ไม่สามารถบันทึกลง Google Drive ได้ (สามารถใช้ปุ่มดาวน์โหลดสำรองลงเครื่องได้ทันที)'
+        );
+      } finally {
+        setSavingDriveStage(null);
+      }
+      return;
+    }
+
     const payload = getStageExportPayload(stage);
     if (!payload) return;
 
@@ -1778,12 +2188,16 @@ export default function App() {
 
   const handleUploadStage6ToDrive = async (req: Stage6DriveUploadRequest) => {
     const slidesData = currentWeekBundle.stage6Slides;
-    if (!req.localFile && !slidesData) {
-      throw new Error('ยังไม่มีข้อมูลสไลด์สำหรับอัปโหลด กรุณาสร้างสไลด์หรือเลือกไฟล์ .pptx จากเครื่อง');
+    if (
+      !req.localFile &&
+      !(req.localFiles && req.localFiles.length > 0) &&
+      !slidesData
+    ) {
+      throw new Error('ยังไม่มีข้อมูลสไลด์สำหรับอัปโหลด กรุณาสร้างสไลด์หรือเลือกไฟล์จากเครื่อง');
     }
 
     setDriveUploadError(null);
-    req.onProgress?.(8, 'กำลังตรวจสอบสิทธิ์การเชื่อมต่อ Google Drive...');
+    req.onProgress?.(6, 'กำลังตรวจสอบสิทธิ์การเชื่อมต่อ Google Drive...');
 
     let token = getCachedGoogleAccessToken();
     if (!token) {
@@ -1793,14 +2207,268 @@ export default function App() {
       token = signedIn.accessToken;
     }
 
+    const stage6FolderName = getStageDriveSubfolderName(6) || '04-สไลด์ประกอบการสอน';
+    req.onProgress?.(12, `กำลังเตรียมโฟลเดอร์ ${stage6FolderName} บน Google Drive...`);
+    const courseFolderName = courseCode ? `${courseCode}` : 'รายวิชาทั่วไป';
+    const { folderId, folderPath } = await ensureCourseStageDriveFolder({
+      accessToken: token,
+      rootFolderId: project.driveSettings.rootFolderId || DEFAULT_DRIVE_FOLDER_ID,
+      courseFolderName,
+      stageNumber: 6,
+    });
+
+    const safeCourse = (courseCode || 'Course').replace(/[^\wก-๙-]+/g, '_');
+    const courseFullLabel = [courseCode, courseTitle].filter(Boolean).join(' ').trim();
+    const defaultBaseName = `${safeCourse}_Week${selectedWeek}_Stage6_Slides_16x9`;
+    const newRecords: DriveSavedRecord[] = [];
+    const pushRecord = (rec: DriveSavedRecord) => {
+      newRecords.push(rec);
+    };
+
+    // MODE A: Upload arbitrary multiple local media/supporting files directly to Week media subfolder
+    if (req.mode === 'media-files' && req.localFiles && req.localFiles.length > 0) {
+      const mediaSubfolderName = `Week${selectedWeek}_สื่อประกอบสไลด์ (Media Assets)`;
+      req.onProgress?.(18, `กำลังสร้างโฟลเดอร์ย่อย ${mediaSubfolderName}...`);
+      const mediaFolderId = await ensureDriveSubfolder({
+        accessToken: token,
+        folderName: mediaSubfolderName,
+        parentFolderId: folderId,
+      });
+      const mediaFolderPath = `${folderPath} / ${mediaSubfolderName}`;
+      const uploadedLinks: Record<string, string> = {};
+
+      for (let i = 0; i < req.localFiles.length; i++) {
+        const f = req.localFiles[i];
+        const pct = 22 + Math.round(((i + 1) / req.localFiles.length) * 72);
+        req.onProgress?.(
+          Math.min(95, pct),
+          `กำลังอัปโหลดไฟล์สื่อ (${i + 1}/${req.localFiles.length}): ${f.name}...`
+        );
+        const uploaded = await uploadBinaryFileToGoogleDrive({
+          accessToken: token,
+          fileName: f.name,
+          blob: f,
+          mimeType: f.type || 'application/octet-stream',
+          folderId: mediaFolderId,
+        });
+        uploadedLinks[f.name] = uploaded.webViewLink;
+        pushRecord({
+          id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          fileId: uploaded.id,
+          name: uploaded.name,
+          webViewLink: uploaded.webViewLink,
+          folderPath: mediaFolderPath,
+          stageNumber: 6,
+          weekNumber: selectedWeek,
+          fileFormat: 'media',
+          savedAt: uploaded.uploadedAt,
+        });
+      }
+
+      req.onUploadedLinks?.(uploadedLinks);
+      setProject((prev) => ({
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        driveRecords: [...newRecords, ...prev.driveRecords],
+      }));
+      setStageStatus(6, 'saved_to_drive', selectedWeek);
+      req.onProgress?.(100, `อัปโหลดไฟล์สื่อ ${req.localFiles.length} ไฟล์เข้า Google Drive เสร็จสมบูรณ์`);
+      return;
+    }
+
+    // MODE B: Upload Media Sources & Attribution Document ONLY as Google Doc
+    if (req.mode === 'attribution-gdoc' && slidesData) {
+      req.onProgress?.(45, 'กำลังจัดทำเอกสารแหล่งที่มาของภาพ วิดีโอ และสื่อประกอบการสอน...');
+      const entries = collectStage6MediaAttribution(slidesData);
+      const htmlContent = buildStage6MediaAttributionHtml({
+        data: slidesData,
+        courseLabel: courseFullLabel,
+        entries,
+        driveFolderUrl: buildDriveFolderUrl(folderId),
+      });
+      const docName =
+        req.customFileName?.trim() ||
+        `${safeCourse}_Week${selectedWeek}_เอกสารแหล่งที่มาสื่อประกอบสไลด์`;
+
+      req.onProgress?.(82, 'กำลังบันทึกเอกสารแหล่งที่มาเป็น Google Docs เข้า Google Drive...');
+      const uploadedDoc = await uploadHtmlAsGoogleDoc({
+        accessToken: token,
+        title: docName,
+        htmlContent,
+        folderId,
+      });
+
+      pushRecord({
+        id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        fileId: uploadedDoc.id,
+        name: uploadedDoc.name,
+        webViewLink: uploadedDoc.webViewLink,
+        folderPath,
+        stageNumber: 6,
+        weekNumber: selectedWeek,
+        fileFormat: 'gdoc',
+        savedAt: uploadedDoc.uploadedAt,
+      });
+
+      setProject((prev) => ({
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        driveRecords: [...newRecords, ...prev.driveRecords],
+      }));
+      setStageStatus(6, 'saved_to_drive', selectedWeek);
+      req.onProgress?.(100, 'บันทึกเอกสารแหล่งที่มาของสื่อเป็น Google Docs สำเร็จแล้ว');
+      return;
+    }
+
+    // MODE C: Full Package Bundle Upload (All Media Assets + Attribution Google Doc + Slides PPTX/Google Slides)
+    if (req.mode === 'full-bundle' && slidesData) {
+      const uploadableAssets = buildStage6UploadableMediaItems({
+        data: slidesData,
+        localVideoFiles: req.localVideoFiles || new Map(),
+        extraLocalFiles: req.extraLocalFiles || new Map(),
+      });
+      const driveLinksByKey: Record<string, string> = {};
+      let mediaFolderUrl: string | undefined;
+
+      if (uploadableAssets.length > 0) {
+        const mediaSubfolderName = `Week${selectedWeek}_สื่อประกอบสไลด์ (Media Assets)`;
+        req.onProgress?.(18, `กำลังสร้างโฟลเดอร์ย่อย ${mediaSubfolderName}...`);
+        const mediaFolderId = await ensureDriveSubfolder({
+          accessToken: token,
+          folderName: mediaSubfolderName,
+          parentFolderId: folderId,
+        });
+        mediaFolderUrl = buildDriveFolderUrl(mediaFolderId);
+        const mediaFolderPath = `${folderPath} / ${mediaSubfolderName}`;
+
+        for (let i = 0; i < uploadableAssets.length; i++) {
+          const item = uploadableAssets[i];
+          const pct = 20 + Math.round(((i + 1) / uploadableAssets.length) * 32);
+          req.onProgress?.(
+            pct,
+            `กำลังอัปโหลดไฟล์สื่อ (${i + 1}/${uploadableAssets.length}): ${item.label}...`
+          );
+          const blob = await item.getBlob();
+          const uploadedAsset = await uploadBinaryFileToGoogleDrive({
+            accessToken: token,
+            fileName: item.fileName,
+            blob,
+            mimeType: item.mimeType || blob.type || 'application/octet-stream',
+            folderId: mediaFolderId,
+          });
+          driveLinksByKey[item.attributionKey] = uploadedAsset.webViewLink;
+          pushRecord({
+            id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            fileId: uploadedAsset.id,
+            name: uploadedAsset.name,
+            webViewLink: uploadedAsset.webViewLink,
+            folderPath: mediaFolderPath,
+            stageNumber: 6,
+            weekNumber: selectedWeek,
+            fileFormat: 'media',
+            savedAt: uploadedAsset.uploadedAt,
+          });
+        }
+        req.onUploadedLinks?.(driveLinksByKey);
+      }
+
+      // 2. Upload Media Sources & Attribution Document (with real Drive links to uploaded media!)
+      req.onProgress?.(56, 'กำลังสร้างและอัปโหลดเอกสารแหล่งที่มาของสื่อเป็น Google Docs...');
+      const entries = collectStage6MediaAttribution(slidesData, driveLinksByKey);
+      const attributionHtml = buildStage6MediaAttributionHtml({
+        data: slidesData,
+        courseLabel: courseFullLabel,
+        entries,
+        driveFolderUrl: mediaFolderUrl || buildDriveFolderUrl(folderId),
+      });
+      const attributionDocName = `${safeCourse}_Week${selectedWeek}_เอกสารแหล่งที่มาสื่อประกอบสไลด์`;
+      const uploadedDoc = await uploadHtmlAsGoogleDoc({
+        accessToken: token,
+        title: attributionDocName,
+        htmlContent: attributionHtml,
+        folderId,
+      });
+      pushRecord({
+        id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        fileId: uploadedDoc.id,
+        name: uploadedDoc.name,
+        webViewLink: uploadedDoc.webViewLink,
+        folderPath,
+        stageNumber: 6,
+        weekNumber: selectedWeek,
+        fileFormat: 'gdoc',
+        savedAt: uploadedDoc.uploadedAt,
+      });
+
+      // 3. Build & Upload Slides (.pptx or Google Slides)
+      const slideMode = req.bundleSlideFormat || 'pptx';
+      const pptxMime =
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+      const gslidesMime = 'application/vnd.google-apps.presentation';
+
+      const pptxBlob = await buildSlidesPptxBlob(
+        slidesData,
+        courseCode,
+        courseTitle,
+        (pct, statusText) => {
+          const scaled = Math.min(88, Math.round(62 + pct * 0.26));
+          req.onProgress?.(scaled, statusText);
+        }
+      );
+
+      const rawBase = req.customFileName?.trim() || defaultBaseName;
+      const targetSlideName =
+        slideMode === 'gslides'
+          ? rawBase.replace(/\.pptx$/i, '')
+          : rawBase.toLowerCase().endsWith('.pptx')
+            ? rawBase
+            : `${rawBase}.pptx`;
+
+      req.onProgress?.(
+        92,
+        slideMode === 'gslides'
+          ? 'กำลังอัปโหลดและแปลงสไลด์เป็น Google Slides...'
+          : 'กำลังอัปโหลดไฟล์สไลด์ .pptx เข้า Google Drive...'
+      );
+      const uploadedSlides = await uploadBinaryFileToGoogleDrive({
+        accessToken: token,
+        fileName: targetSlideName,
+        blob: pptxBlob,
+        mimeType: pptxMime,
+        targetMimeType: slideMode === 'gslides' ? gslidesMime : pptxMime,
+        folderId,
+      });
+      pushRecord({
+        id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        fileId: uploadedSlides.id,
+        name: uploadedSlides.name,
+        webViewLink: uploadedSlides.webViewLink,
+        folderPath,
+        stageNumber: 6,
+        weekNumber: selectedWeek,
+        fileFormat: slideMode === 'gslides' ? 'gslides' : 'pptx',
+        savedAt: uploadedSlides.uploadedAt,
+      });
+
+      setProject((prev) => ({
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        driveRecords: [...newRecords, ...prev.driveRecords],
+      }));
+      setStageStatus(6, 'saved_to_drive', selectedWeek);
+      req.onProgress?.(
+        100,
+        `อัปโหลดชุดไฟล์ทั้งหมด (${newRecords.length} ไฟล์: สไลด์ + เอกสารแหล่งที่มา + สื่อประกอบ) สำเร็จแล้ว`
+      );
+      return;
+    }
+
+    // MODE D: Standard single PPTX / Google Slides upload (existing behavior preserved)
     const pptxMime =
       'application/vnd.openxmlformats-officedocument.presentationml.presentation';
     const gslidesMime = 'application/vnd.google-apps.presentation';
 
     let uploadBlob: Blob;
-    const safeCourse = (courseCode || 'Course').replace(/[^\wก-๙-]+/g, '_');
-    const defaultBaseName = `${safeCourse}_Week${selectedWeek}_Stage6_Slides_16x9`;
-
     if (req.localFile) {
       req.onProgress?.(45, `กำลังเตรียมไฟล์ ${req.localFile.name}...`);
       uploadBlob = req.localFile;
@@ -1810,22 +2478,11 @@ export default function App() {
         courseCode,
         courseTitle,
         (pct, statusText) => {
-          const scaled = Math.min(76, Math.round(10 + pct * 0.66));
+          const scaled = Math.min(76, Math.round(15 + pct * 0.61));
           req.onProgress?.(scaled, statusText);
         }
       );
     }
-
-    const stage6FolderName = getStageDriveSubfolderName(6) || '04-สไลด์ประกอบการสอน';
-    req.onProgress?.(82, `กำลังเตรียมโฟลเดอร์รายวิชาและโฟลเดอร์ ${stage6FolderName} บน Google Drive...`);
-    const courseFolderName = courseCode ? `${courseCode}` : 'รายวิชาทั่วไป';
-
-    const { folderId, folderPath } = await ensureCourseStageDriveFolder({
-      accessToken: token,
-      rootFolderId: project.driveSettings.rootFolderId || DEFAULT_DRIVE_FOLDER_ID,
-      courseFolderName,
-      stageNumber: 6,
-    });
 
     const rawBase =
       req.customFileName?.trim() ||
@@ -1872,6 +2529,496 @@ export default function App() {
     }));
     setStageStatus(6, 'saved_to_drive', selectedWeek);
     req.onProgress?.(100, 'อัปโหลดเข้า Google Drive เสร็จสมบูรณ์');
+  };
+
+  const handleUploadStage10ToDrive = async (req: Stage10DriveUploadRequest) => {
+    req.onProgress?.(8, 'กำลังตรวจสอบการเชื่อมต่อบัญชี Google Drive (@spu.ac.th)...');
+    let token = getCachedGoogleAccessToken();
+    if (!token) {
+      const signedIn = await signInWithGoogleDrive(false);
+      setDriveAccount(signedIn.profile);
+      setDriveHasToken(true);
+      token = signedIn.accessToken;
+    }
+
+    const courseFolderName = courseCode ? `${courseCode}` : 'รายวิชาทั่วไป';
+    req.onProgress?.(14, `กำลังตรวจสอบโฟลเดอร์ ${courseFolderName} / 08-Storyboard...`);
+
+    try {
+      const { folderId, folderPath } = await ensureCourseStageDriveFolder({
+        accessToken: token,
+        rootFolderId: project.driveSettings.rootFolderId || DEFAULT_DRIVE_FOLDER_ID,
+        courseFolderName,
+        stageNumber: 10,
+      });
+
+      const resolvedCourseCode =
+        (courseCode && courseCode !== 'COURSE' ? courseCode : '') ||
+        req.effectiveData.courseCode?.trim() ||
+        'COURSE';
+      const safeCourse = resolvedCourseCode.replace(/[^a-zA-Z0-9ก-๙_-]/g, '_');
+      const weekNum = selectedWeek || req.effectiveData.weekNumber || 1;
+      const weekPad = String(weekNum).padStart(2, '0');
+      const clip = req.activeClip || req.effectiveData.clips[0];
+      const clipCode = clip?.clipCode || 'C23';
+      const standardBaseName = `${safeCourse}_week${weekPad}`;
+      const basePrefix = req.customFilePrefix?.trim() || standardBaseName;
+      const normalizedEffectiveData: Stage10VideoPackageData = {
+        ...req.effectiveData,
+        courseCode: resolvedCourseCode,
+        weekNumber: weekNum,
+      };
+
+      const newRecords: DriveSavedRecord[] = [];
+      const pushRecord = (rec: DriveSavedRecord) => {
+        newRecords.unshift(rec);
+      };
+
+      const commitRecords = () => {
+        if (newRecords.length === 0) return;
+        setProject((prev) => ({
+          ...prev,
+          updatedAt: new Date().toISOString(),
+          driveRecords: [...newRecords, ...prev.driveRecords],
+        }));
+        setStageStatus(10, 'saved_to_drive', selectedWeek);
+      };
+
+      // MODE 1: Upload Local Video / Audio / Supporting Files
+      if (req.mode === 'local-files' && req.localFiles && req.localFiles.length > 0) {
+        const assetsSubfolderName = `${basePrefix}_VideoAssets`;
+        req.onProgress?.(22, `กำลังสร้างโฟลเดอร์ย่อย ${assetsSubfolderName}...`);
+        const assetsFolderId = await ensureDriveSubfolder({
+          accessToken: token,
+          folderName: assetsSubfolderName,
+          parentFolderId: folderId,
+        });
+        const assetsFolderPath = `${folderPath} / ${assetsSubfolderName}`;
+
+        for (let i = 0; i < req.localFiles.length; i++) {
+          const file = req.localFiles[i];
+          const targetFileName = file.name.startsWith(basePrefix)
+            ? file.name
+            : `${basePrefix}_${file.name}`;
+          const pct = 26 + Math.round(((i + 1) / req.localFiles.length) * 70);
+          req.onProgress?.(
+            pct,
+            `กำลังอัปโหลดไฟล์ (${i + 1}/${req.localFiles.length}): ${targetFileName}...`
+          );
+          const uploaded = await uploadBinaryFileToGoogleDrive({
+            accessToken: token,
+            fileName: targetFileName,
+            blob: file,
+            mimeType: file.type || 'application/octet-stream',
+            folderId: assetsFolderId,
+          });
+          pushRecord({
+            id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            fileId: uploaded.id,
+            name: uploaded.name,
+            webViewLink: uploaded.webViewLink,
+            folderPath: assetsFolderPath,
+            stageNumber: 10,
+            weekNumber: selectedWeek,
+            fileFormat: 'media',
+            savedAt: uploaded.uploadedAt,
+          });
+        }
+        commitRecords();
+        req.onProgress?.(
+          100,
+          `อัปโหลดไฟล์สื่อ/วิดีโอ ${req.localFiles.length} ไฟล์เข้า Google Drive เสร็จสมบูรณ์`
+        );
+        return;
+      }
+
+      // MODE 2: Storyboard Version B Google Doc ONLY
+      if (req.mode === 'storyboard-gdoc') {
+        req.onProgress?.(45, 'กำลังจัดทำเอกสาร Storyboard Version B (พร้อมภาพแคปสไลด์)...');
+        const built = buildStage10Export(normalizedEffectiveData, courseLabel);
+        req.onProgress?.(78, 'กำลังบันทึก Storyboard Version B เป็น Google Docs...');
+        const uploaded = await uploadHtmlAsGoogleDoc({
+          accessToken: token,
+          title: `${basePrefix}_Storyboard`,
+          htmlContent: built.html,
+          folderId,
+        });
+        pushRecord({
+          id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          fileId: uploaded.id,
+          name: uploaded.name,
+          webViewLink: uploaded.webViewLink,
+          folderPath,
+          stageNumber: 10,
+          weekNumber: selectedWeek,
+          fileFormat: 'gdoc',
+          savedAt: uploaded.uploadedAt,
+        });
+        commitRecords();
+        req.onProgress?.(100, 'บันทึก Storyboard Version B เข้า Google Drive สำเร็จแล้ว');
+        return;
+      }
+
+      // MODE 3: HeyGen Expanded Google Doc ONLY
+      if (req.mode === 'heygen-gdoc' && clip) {
+        req.onProgress?.(45, 'กำลังจัดทำเอกสาร HeyGen ฉบับขยายครบทุกสไลด์...');
+        const exported = buildHeyGenExpandedExport({
+          clip,
+          courseCode: resolvedCourseCode,
+          weekNumber: weekNum,
+        });
+        req.onProgress?.(78, 'กำลังบันทึกเอกสาร HeyGen ฉบับขยายเป็น Google Docs...');
+        const uploaded = await uploadHtmlAsGoogleDoc({
+          accessToken: token,
+          title: `${basePrefix}_${clipCode}_HeyGen_ฉบับขยาย`,
+          htmlContent: exported.html,
+          folderId,
+        });
+        pushRecord({
+          id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          fileId: uploaded.id,
+          name: uploaded.name,
+          webViewLink: uploaded.webViewLink,
+          folderPath,
+          stageNumber: 10,
+          weekNumber: selectedWeek,
+          fileFormat: 'gdoc',
+          savedAt: uploaded.uploadedAt,
+        });
+        commitRecords();
+        req.onProgress?.(100, 'บันทึกเอกสาร HeyGen ฉบับขยายเข้า Google Drive สำเร็จแล้ว');
+        return;
+      }
+
+      // MODE 4A: HeyGen Full Expanded TXT ONLY
+      if (req.mode === 'heygen-full-txt' && clip) {
+        req.onProgress?.(55, 'กำลังสร้างไฟล์บทพูด HeyGen ฉบับขยาย (.txt)...');
+        const exported = buildHeyGenExpandedExport({
+          clip,
+          courseCode: resolvedCourseCode,
+          weekNumber: weekNum,
+        });
+        const txtBlob = new Blob([exported.plainText], {
+          type: 'text/plain;charset=utf-8',
+        });
+        req.onProgress?.(82, 'กำลังอัปโหลดไฟล์บทพูด HeyGen ฉบับขยาย (.txt) เข้า Google Drive...');
+        const uploaded = await uploadBinaryFileToGoogleDrive({
+          accessToken: token,
+          fileName: `${basePrefix}_${clipCode}_HeyGen_ฉบับขยาย.txt`,
+          blob: txtBlob,
+          mimeType: 'text/plain',
+          folderId,
+        });
+        pushRecord({
+          id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          fileId: uploaded.id,
+          name: uploaded.name,
+          webViewLink: uploaded.webViewLink,
+          folderPath,
+          stageNumber: 10,
+          weekNumber: selectedWeek,
+          fileFormat: 'txt',
+          savedAt: uploaded.uploadedAt,
+        });
+        commitRecords();
+        req.onProgress?.(100, 'บันทึกไฟล์บทพูด HeyGen ฉบับขยาย (.txt) เข้า Google Drive สำเร็จแล้ว');
+        return;
+      }
+
+      // MODE 4B: Pure Script TXT ONLY
+      if (req.mode === 'heygen-script-txt' && clip) {
+        req.onProgress?.(55, 'กำลังสร้างไฟล์เฉพาะบทพูดใต้ Script (.txt)...');
+        const exported = buildHeyGenExpandedExport({
+          clip,
+          courseCode: resolvedCourseCode,
+          weekNumber: weekNum,
+        });
+        const txtBlob = new Blob([exported.scriptOnlyText], {
+          type: 'text/plain;charset=utf-8',
+        });
+        req.onProgress?.(82, 'กำลังอัปโหลดไฟล์บทพูด Script (.txt) เข้า Google Drive...');
+        const uploaded = await uploadBinaryFileToGoogleDrive({
+          accessToken: token,
+          fileName: `${basePrefix}_${clipCode}_HeyGen_Script.txt`,
+          blob: txtBlob,
+          mimeType: 'text/plain',
+          folderId,
+        });
+        pushRecord({
+          id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          fileId: uploaded.id,
+          name: uploaded.name,
+          webViewLink: uploaded.webViewLink,
+          folderPath,
+          stageNumber: 10,
+          weekNumber: selectedWeek,
+          fileFormat: 'txt',
+          savedAt: uploaded.uploadedAt,
+        });
+        commitRecords();
+        req.onProgress?.(100, 'บันทึกไฟล์บทพูด Script (.txt) เข้า Google Drive สำเร็จแล้ว');
+        return;
+      }
+
+      // MODE 5: HeyGen CSV ONLY
+      if (req.mode === 'heygen-csv' && clip) {
+        req.onProgress?.(55, 'กำลังอัปโหลดตาราง HeyGen (.csv) เข้า Google Drive...');
+        const csvContent = req.heygenCsvContent || buildHeyGenCsvContent(clip);
+        const csvBlob = new Blob([csvContent], {
+          type: 'text/csv;charset=utf-8',
+        });
+        const uploaded = await uploadBinaryFileToGoogleDrive({
+          accessToken: token,
+          fileName: `${basePrefix}_${clipCode}_HeyGen.csv`,
+          blob: csvBlob,
+          mimeType: 'text/csv',
+          folderId,
+        });
+        pushRecord({
+          id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          fileId: uploaded.id,
+          name: uploaded.name,
+          webViewLink: uploaded.webViewLink,
+          folderPath,
+          stageNumber: 10,
+          weekNumber: selectedWeek,
+          fileFormat: 'csv',
+          savedAt: uploaded.uploadedAt,
+        });
+        commitRecords();
+        req.onProgress?.(100, 'บันทึกตาราง HeyGen (.csv) เข้า Google Drive สำเร็จแล้ว');
+        return;
+      }
+
+      // Helper to upload the complete 4-file HeyGen Script Suite for each clip
+      const targetClipsForHeyGen =
+        req.saveAllClipsHeyGen !== false && normalizedEffectiveData.clips.length > 0
+          ? normalizedEffectiveData.clips
+          : clip
+            ? [clip]
+            : [];
+
+      const uploadHeyGenSuiteForTargetClips = async (startPct: number, endPct: number) => {
+        if (targetClipsForHeyGen.length === 0) return;
+        const totalSteps = targetClipsForHeyGen.length * 4;
+        let doneSteps = 0;
+        const stepPct = () =>
+          Math.min(
+            endPct,
+            Math.round(startPct + (doneSteps / Math.max(1, totalSteps)) * (endPct - startPct))
+          );
+
+        for (let cIdx = 0; cIdx < targetClipsForHeyGen.length; cIdx++) {
+          const c = targetClipsForHeyGen[cIdx];
+          const cCode = c.clipCode || `C${23 + cIdx}`;
+          const clipPrefix =
+            targetClipsForHeyGen.length > 1 ? `${basePrefix}_${cCode}` : basePrefix;
+
+          const heygenExported = buildHeyGenExpandedExport({
+            clip: c,
+            courseCode: resolvedCourseCode,
+            weekNumber: weekNum,
+          });
+          const csvText = buildHeyGenCsvContent(c);
+
+          // 1. HeyGen Expanded Google Doc
+          doneSteps += 1;
+          req.onProgress?.(
+            stepPct(),
+            `กำลังบันทึกเอกสารบทพูด HeyGen ฉบับขยาย (${cCode}) เป็น Google Docs...`
+          );
+          const uploadedHeyGenDoc = await uploadHtmlAsGoogleDoc({
+            accessToken: token,
+            title: `${clipPrefix}_HeyGen_ฉบับขยาย`,
+            htmlContent: heygenExported.html,
+            folderId,
+          });
+          pushRecord({
+            id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            fileId: uploadedHeyGenDoc.id,
+            name: uploadedHeyGenDoc.name,
+            webViewLink: uploadedHeyGenDoc.webViewLink,
+            folderPath,
+            stageNumber: 10,
+            weekNumber: selectedWeek,
+            fileFormat: 'gdoc',
+            savedAt: uploadedHeyGenDoc.uploadedAt,
+          });
+
+          // 2. HeyGen Expanded Full Plain Text (.txt)
+          doneSteps += 1;
+          req.onProgress?.(
+            stepPct(),
+            `กำลังบันทึกไฟล์บทพูด HeyGen ฉบับขยาย (${cCode}) แบบ .txt...`
+          );
+          const uploadedFullTxt = await uploadBinaryFileToGoogleDrive({
+            accessToken: token,
+            fileName: `${clipPrefix}_HeyGen_ฉบับขยาย.txt`,
+            blob: new Blob([heygenExported.plainText], {
+              type: 'text/plain;charset=utf-8',
+            }),
+            mimeType: 'text/plain',
+            folderId,
+          });
+          pushRecord({
+            id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            fileId: uploadedFullTxt.id,
+            name: uploadedFullTxt.name,
+            webViewLink: uploadedFullTxt.webViewLink,
+            folderPath,
+            stageNumber: 10,
+            weekNumber: selectedWeek,
+            fileFormat: 'txt',
+            savedAt: uploadedFullTxt.uploadedAt,
+          });
+
+          // 3. Pure Script Only (.txt) for direct HeyGen import
+          doneSteps += 1;
+          req.onProgress?.(
+            stepPct(),
+            `กำลังบันทึกไฟล์เฉพาะบทพูดใต้ Script ส่ง HeyGen (${cCode}) แบบ .txt...`
+          );
+          const uploadedScriptTxt = await uploadBinaryFileToGoogleDrive({
+            accessToken: token,
+            fileName: `${clipPrefix}_HeyGen_Script.txt`,
+            blob: new Blob([heygenExported.scriptOnlyText], {
+              type: 'text/plain;charset=utf-8',
+            }),
+            mimeType: 'text/plain',
+            folderId,
+          });
+          pushRecord({
+            id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            fileId: uploadedScriptTxt.id,
+            name: uploadedScriptTxt.name,
+            webViewLink: uploadedScriptTxt.webViewLink,
+            folderPath,
+            stageNumber: 10,
+            weekNumber: selectedWeek,
+            fileFormat: 'txt',
+            savedAt: uploadedScriptTxt.uploadedAt,
+          });
+
+          // 4. HeyGen CSV Table (.csv)
+          doneSteps += 1;
+          req.onProgress?.(
+            stepPct(),
+            `กำลังบันทึกไฟล์ตารางบทพูด HeyGen (${cCode}) แบบ .csv...`
+          );
+          const uploadedCsv = await uploadBinaryFileToGoogleDrive({
+            accessToken: token,
+            fileName: `${clipPrefix}_HeyGen.csv`,
+            blob: new Blob([csvText], { type: 'text/csv;charset=utf-8' }),
+            mimeType: 'text/csv',
+            folderId,
+          });
+          pushRecord({
+            id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            fileId: uploadedCsv.id,
+            name: uploadedCsv.name,
+            webViewLink: uploadedCsv.webViewLink,
+            folderPath,
+            stageNumber: 10,
+            weekNumber: selectedWeek,
+            fileFormat: 'csv',
+            savedAt: uploadedCsv.uploadedAt,
+          });
+        }
+      };
+
+      // MODE 6: HEYGEN COMPLETE BUNDLE ONLY (Google Docs + Full TXT + Pure Script TXT + CSV)
+      if (req.mode === 'heygen-bundle') {
+        await uploadHeyGenSuiteForTargetClips(20, 96);
+        commitRecords();
+        req.onProgress?.(
+          100,
+          `บันทึกชุดบทพูด HeyGen จำนวน ${newRecords.length} ไฟล์เข้า Google Drive เสร็จสมบูรณ์`
+        );
+        return;
+      }
+
+      // MODE 7: FULL PACKAGE (Storyboard Google Doc + Complete HeyGen Suite for clips + optional PNG Slide Captures)
+      req.onProgress?.(18, 'กำลังบันทึก Storyboard Version B (พร้อมภาพแคปสไลด์) เป็น Google Docs...');
+      const storyboardBuilt = buildStage10Export(normalizedEffectiveData, courseLabel);
+      const uploadedStoryboard = await uploadHtmlAsGoogleDoc({
+        accessToken: token,
+        title: `${basePrefix}_Storyboard`,
+        htmlContent: storyboardBuilt.html,
+        folderId,
+      });
+      pushRecord({
+        id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        fileId: uploadedStoryboard.id,
+        name: uploadedStoryboard.name,
+        webViewLink: uploadedStoryboard.webViewLink,
+        folderPath,
+        stageNumber: 10,
+        weekNumber: selectedWeek,
+        fileFormat: 'gdoc',
+        savedAt: uploadedStoryboard.uploadedAt,
+      });
+
+      // Upload complete HeyGen Script Suite (Docs + Full TXT + Pure Script TXT + CSV)
+      await uploadHeyGenSuiteForTargetClips(24, req.includeSlideCaptures ? 72 : 96);
+
+      // Optional: Upload 16:9 Captured Slide PNG Screenshots into a dedicated subfolder
+      if (req.includeSlideCaptures && clip) {
+        const scenesWithCaptures = clip.storyboard.filter((sc) =>
+          Boolean(sc.slideCaptureDataUrl)
+        );
+        if (scenesWithCaptures.length > 0) {
+          const capturesSubfolderName = `${basePrefix}_SlideCaptures`;
+          req.onProgress?.(74, `กำลังสร้างโฟลเดอร์ย่อย ${capturesSubfolderName}...`);
+          const capturesFolderId = await ensureDriveSubfolder({
+            accessToken: token,
+            folderName: capturesSubfolderName,
+            parentFolderId: folderId,
+          });
+          const capturesFolderPath = `${folderPath} / ${capturesSubfolderName}`;
+
+          for (let i = 0; i < scenesWithCaptures.length; i++) {
+            const sc = scenesWithCaptures[i];
+            const scPad = String(sc.slideNumber || sc.sceneNumber || i + 1).padStart(2, '0');
+            const pct = 76 + Math.round(((i + 1) / scenesWithCaptures.length) * 22);
+            req.onProgress?.(
+              pct,
+              `กำลังอัปโหลดภาพแคปสไลด์ (${i + 1}/${scenesWithCaptures.length}): Slide ${scPad}...`
+            );
+            const res = await fetch(sc.slideCaptureDataUrl!);
+            const pngBlob = await res.blob();
+            const uploadedPng = await uploadBinaryFileToGoogleDrive({
+              accessToken: token,
+              fileName: `${basePrefix}_Slide_${scPad}.png`,
+              blob: pngBlob,
+              mimeType: pngBlob.type || 'image/png',
+              folderId: capturesFolderId,
+            });
+            pushRecord({
+              id: `drv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              fileId: uploadedPng.id,
+              name: uploadedPng.name,
+              webViewLink: uploadedPng.webViewLink,
+              folderPath: capturesFolderPath,
+              stageNumber: 10,
+              weekNumber: selectedWeek,
+              fileFormat: 'media',
+              savedAt: uploadedPng.uploadedAt,
+            });
+          }
+        }
+      }
+
+      commitRecords();
+      req.onProgress?.(
+        100,
+        `บันทึกชุดงานขั้นตอนที่ 10 + บทพูด HeyGen จำนวน ${newRecords.length} ไฟล์เข้า Google Drive เสร็จสมบูรณ์`
+      );
+    } catch (err) {
+      if (err instanceof GoogleDriveUploadError && err.code === 'UNAUTHENTICATED') {
+        setDriveHasToken(false);
+      }
+      throw err;
+    }
   };
 
   const handleDeleteDriveRecord = async (
@@ -2421,6 +3568,69 @@ export default function App() {
             </div>
           )}
 
+          {/* Horizontal Step-Progress Menu Bar */}
+          <nav
+            ref={horizontalStepperRef}
+            aria-label="ขั้นตอนการทำงาน"
+            className="bg-white border border-slate-200/80 rounded-2xl px-4 py-3.5 shadow-xs overflow-x-auto no-print"
+          >
+            <div className="flex items-center gap-2 min-w-max">
+              {STUDIO_STAGES.map((item, idx) => {
+                const unlocked = canEnterStage(item.stage);
+                const status = getStageStatus(item.stage);
+                const isActive = activeStage === item.stage;
+                const isCompleted = !isActive && (isStagePassed(status) || item.stage < activeStage);
+
+                return (
+                  <React.Fragment key={item.stage}>
+                    <button
+                      type="button"
+                      data-stage-pill={item.stage}
+                      disabled={!unlocked}
+                      onClick={() => handleGoToStage(item.stage)}
+                      title={`${item.title}${!unlocked ? ' (รอผ่านขั้นตอนก่อนหน้า)' : ''}`}
+                      className={`rounded-full pl-2.5 pr-4 py-2 flex items-center gap-2.5 transition-all select-none ${
+                        isActive
+                          ? 'bg-[#4f46e5] text-white shadow-sm ring-2 ring-[#4f46e5]/20 cursor-pointer'
+                          : isCompleted
+                            ? 'bg-[#3b9b6d] hover:bg-[#338a60] text-white cursor-pointer'
+                            : unlocked
+                              ? 'bg-[#f1f3f6] hover:bg-slate-200/80 text-slate-600 cursor-pointer'
+                              : 'bg-[#f1f3f6] text-slate-500 opacity-80 cursor-not-allowed'
+                      }`}
+                    >
+                      {isCompleted ? (
+                        <span className="w-6 h-6 rounded-full bg-white/25 flex items-center justify-center shrink-0">
+                          <span className="w-4 h-4 rounded-full bg-white flex items-center justify-center">
+                            <Check className="w-2.5 h-2.5 text-[#3b9b6d] stroke-[3]" />
+                          </span>
+                        </span>
+                      ) : isActive ? (
+                        <span className="w-6 h-6 rounded-full bg-white/20 text-white text-xs font-bold flex items-center justify-center shrink-0 tabular-nums">
+                          {item.stage}
+                        </span>
+                      ) : (
+                        <span className="w-6 h-6 rounded-full bg-[#dcdfe5] text-slate-600 text-xs font-bold flex items-center justify-center shrink-0 tabular-nums">
+                          {item.stage}
+                        </span>
+                      )}
+                      <span className="text-xs sm:text-[13px] font-semibold whitespace-nowrap tracking-tight">
+                        {item.shortTitle}
+                      </span>
+                    </button>
+
+                    {idx < STUDIO_STAGES.length - 1 && (
+                      <ArrowRight
+                        className="w-3.5 h-3.5 text-slate-300 shrink-0"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          </nav>
+
           {/* Stage Title Header */}
           <div className="space-y-1 no-print">
             <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-blue-800 tabular-nums">
@@ -2477,9 +3687,10 @@ export default function App() {
                         setProject((prev) => ({
                           ...prev,
                           selectedWeek: w,
-                          // If switching to a week where activeStage is locked, step back to highest unlocked weekly stage
+                          // If switching to a week where activeStage is locked, step back to highest unlocked weekly stage (keep Stage 9 active)
                           activeStage:
                             prev.activeStage > 5 &&
+                            prev.activeStage !== 9 &&
                             !isStagePassed(
                               (prev.weeklyData[w]?.statuses[
                                 (prev.activeStage - 1) as 5 | 6 | 7 | 8 | 9 | 10
@@ -2578,6 +3789,11 @@ export default function App() {
                     reanalyzeWeeklyMessage={tqfReanalyzeWeeklyMsg}
                     reanalyzeWeeklyError={tqfReanalyzeWeeklyError}
                     reanalyzeWeeklyNotice={tqfReanalyzeWeeklyNotice}
+                    onGenerateClos={handleGenerateTqfClos}
+                    isGeneratingClos={tqfGeneratingClos}
+                    generateClosMessage={tqfGenerateClosMsg}
+                    generateClosError={tqfGenerateClosError}
+                    generateClosNotice={tqfGenerateClosNotice}
                     onUpdateData={(updated) =>
                       setProject((prev) => ({
                         ...prev,
@@ -2696,19 +3912,71 @@ export default function App() {
                 <ComparisonView tqf={project.tqfData} syllabus={project.syllabusData} />
               )}
 
-              {!project.syllabusData && sylStatus !== 'extracting' && (
-                <div className="bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="text-xs text-slate-600 leading-relaxed">
-                    หรือหากยังไม่มีไฟล์ Course Schedule สามารถสร้างตารางเพื่อเพิ่ม ลบ และแก้ไขแผนการเรียนรายสัปดาห์ด้วยตนเองได้ทันที
+              {/* Generate Weekly Course Schedule Content from มคอ.3 Action Panel */}
+              {sylStatus !== 'extracting' && (
+                <div className="bg-white border border-emerald-200 rounded-xl p-5 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                        <Sparkles className="w-4 h-4 text-emerald-700 shrink-0" />
+                        <span>สร้างเนื้อหา Course Schedule รายสัปดาห์จากแผนการสอน มคอ.3</span>
+                      </div>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        นำข้อมูลแผนการสอนรายสัปดาห์จาก มคอ.3 (ขั้นตอนที่ 1) มาวิเคราะห์เป็นรายหัวข้อ สร้างหัวข้อเนื้อหาการสอนอย่างน้อย 3 หัวข้อต่อสัปดาห์ พร้อมทั้ง LO ที่มีความสัมพันธ์ตรงตาม CLO ของสัปดาห์นั้นตาม มคอ. โดยอัตโนมัติ
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateCourseScheduleFromTqf()}
+                        disabled={
+                          sylGeneratingFromTqf ||
+                          sylGeneratingSubtopics ||
+                          sylGeneratingObeLo ||
+                          sylGeneratingAssessments
+                        }
+                        className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+                        title="นำข้อมูลที่ได้จาก มคอ. แผนการสอนรายสัปดาห์ มาวิเคราะห์เป็นรายหัวข้อ และสร้างหัวข้อเนื้อหาการสอนอย่างน้อย 3 หัวข้อต่อสัปดาห์ พร้อมทั้ง LO โดยให้มีความสัมพันธ์ตรงตาม CLO ของสัปดาห์นั้นตาม มคอ."
+                      >
+                        {sylGeneratingFromTqf ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {sylGeneratingFromTqf
+                            ? 'กำลังสร้างเนื้อหา Course Schedule รายสัปดาห์...'
+                            : 'สร้างเนื้อหา Course Schedule รายสัปดาห์'}
+                        </span>
+                      </button>
+
+                      {!project.syllabusData && (
+                        <button
+                          type="button"
+                          onClick={handleCreateManualSyllabus}
+                          disabled={sylGeneratingFromTqf}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>สร้างตาราง Course Schedule ด้วยตนเอง</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleCreateManualSyllabus}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>สร้างตาราง Course Schedule ด้วยตนเอง</span>
-                  </button>
+
+                  {sylGeneratingFromTqf && !project.syllabusData && (
+                    <div className="px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center gap-2.5 text-xs text-emerald-950">
+                      <Loader2 className="w-4 h-4 text-emerald-700 animate-spin shrink-0" />
+                      <span>{sylFromTqfMsg}</span>
+                    </div>
+                  )}
+
+                  {!sylGeneratingFromTqf && sylFromTqfError && !project.syllabusData && (
+                    <div className="px-4 py-3 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2 text-xs text-red-800">
+                      <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                      <span>{sylFromTqfError}</span>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2751,6 +4019,14 @@ export default function App() {
                     subtopicAnalysisStageMessage={sylSubtopicMsg}
                     subtopicAnalysisError={sylSubtopicError}
                     subtopicAnalysisNotice={sylSubtopicNotice}
+                    onGenerateFromTqf={(weekIdx) =>
+                      void handleGenerateCourseScheduleFromTqf(weekIdx)
+                    }
+                    isGeneratingFromTqf={sylGeneratingFromTqf}
+                    generatingFromTqfWeekIndex={sylFromTqfWeekIdx}
+                    generateFromTqfStageMessage={sylFromTqfMsg}
+                    generateFromTqfError={sylFromTqfError}
+                    generateFromTqfNotice={sylFromTqfNotice}
                   />
                 </div>
               )}
@@ -2761,6 +4037,12 @@ export default function App() {
           {activeStage === 3 && (
             <Stage3MappingView
               data={project.stage3Mapping}
+              tqfData={project.tqfData}
+              syllabusData={project.syllabusData}
+              courseLabel={
+                [courseCode, courseTitle].filter(Boolean).join(' ').trim() ||
+                'BUS22667 กฎหมายธุรกิจและภาษีอากร'
+              }
               isGenerating={generatingStage === 3}
               stageMessage={genStageMsg}
               error={genError}
@@ -3073,11 +4355,22 @@ export default function App() {
               weekNumber={selectedWeek}
               weekTopic={getWeekTopic(selectedWeek)}
               data={currentWeekBundle.stage9Activity}
+              tqfData={project.tqfData}
+              syllabusData={project.syllabusData}
+              stage3Mapping={project.stage3Mapping}
+              courseLabel={courseLabel}
               isGenerating={generatingStage === 9}
               stageMessage={genStageMsg}
               error={genError}
               isManualEditing={manualEditStage === 9}
               onGenerate={() => void handleGenerateStage9()}
+              onSelectWeek={(w) =>
+                setProject((prev) => ({
+                  ...prev,
+                  selectedWeek: w,
+                }))
+              }
+              onPopulateAllWeeks={handlePopulateAllStage9Weeks}
               onChange={(updated) =>
                 updateWeeklyBundle(selectedWeek, (b) => ({
                   ...b,
@@ -3096,13 +4389,24 @@ export default function App() {
             <Stage10VideoView
               weekNumber={selectedWeek}
               weekTopic={getWeekTopic(selectedWeek)}
+              weekBundle={currentWeekBundle}
               data={currentWeekBundle.stage10Video}
+              tqfData={project.tqfData}
+              stage3Mapping={project.stage3Mapping}
+              stage6Slides={currentWeekBundle.stage6Slides}
+              courseLabel={courseLabel}
               stage10Status={getStageStatus(10, selectedWeek)}
               isGenerating={generatingStage === 10}
               stageMessage={genStageMsg}
               error={genError}
               isManualEditing={manualEditStage === 10}
               onGenerate={() => void handleGenerateStage10()}
+              onSelectWeek={(w) =>
+                setProject((prev) => ({
+                  ...prev,
+                  selectedWeek: w,
+                }))
+              }
               onChange={(updated) =>
                 updateWeeklyBundle(selectedWeek, (b) => ({
                   ...b,
@@ -3113,8 +4417,21 @@ export default function App() {
                   },
                 }))
               }
-              summaryDeliverables={summaryDeliverables}
               onJumpToStage={handleGoToStage}
+              onSaveDrive={() => handleSaveStageToDrive(10)}
+              driveAccount={driveAccount}
+              driveHasToken={driveHasToken}
+              driveAuthLoading={driveAuthLoading}
+              driveTargetFolderPath={`${courseCode || 'รายวิชาทั่วไป'} / ${getStageDriveSubfolderName(10) || '08-Storyboard'}`}
+              stage10DriveRecords={project.driveRecords.filter(
+                (r) =>
+                  r.stageNumber === 10 &&
+                  (r.weekNumber === undefined || r.weekNumber === selectedWeek)
+              )}
+              onDriveSignIn={handleDriveSignIn}
+              onOpenDriveSettings={() => setDriveModalOpen(true)}
+              onUploadToDrive={handleUploadStage10ToDrive}
+              onDeleteDriveRecord={handleDeleteDriveRecord}
             />
           )}
 

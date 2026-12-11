@@ -3114,6 +3114,23 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
           {/* Master All-Weeks Actions */}
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void handleGenerateAllWeeks()}
+              title={`สร้างเนื้อหาเอกสารประกอบการสอนครบทั้ง ${courseStats.totalWeeks} สัปดาห์ต่อเนื่องอัตโนมัติ`}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white bg-blue-800 rounded-lg hover:bg-blue-900 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+            >
+              {busyMode === 'all-weeks-batch' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Layers className="w-4 h-4" />
+              )}
+              <span>
+                สร้างเนื้อหาครบสัปดาห์ ({courseStats.completedWeeks}/{courseStats.totalWeeks} สัปดาห์)
+              </span>
+            </button>
+
             {onApproveAllGeneratedWeeks && courseStats.startedWeeks > 0 && (
               <button
                 type="button"
@@ -4126,6 +4143,20 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleGenerateAllWeeks()}
+                title={`สร้างเนื้อหาเอกสารประกอบการสอนครบทั้ง ${courseStats.totalWeeks} สัปดาห์ต่อเนื่องอัตโนมัติ`}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-blue-800 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+              >
+                {busyMode === 'all-weeks-batch' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Layers className="w-3.5 h-3.5" />
+                )}
+                <span>สร้างเนื้อหาครบสัปดาห์ ({courseStats.completedWeeks}/{courseStats.totalWeeks})</span>
+              </button>
               <button
                 type="button"
                 disabled={isBusy}

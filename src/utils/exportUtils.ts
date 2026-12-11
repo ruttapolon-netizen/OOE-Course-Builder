@@ -1,7 +1,10 @@
 import PptxGenJS from 'pptxgenjs';
 import {
-  formatKsecSummaryLabel,
-  getEffectiveCloLoSloKsecMatrix,
+  createBus22667Stage9TemplateData,
+  deriveStage3TemplateView,
+  formatShortKsecCode,
+  getSessionLoItems,
+  SLIDE_ROLE_LABELS,
   SLIDE_THEME_PRESETS,
   STAGE6_BODY_FONT_SIZE_PT,
   type SlideOutlineTemplateId,
@@ -13,9 +16,11 @@ import {
   type Stage8AssessmentData,
   type Stage9ActivityData,
   type Stage10VideoPackageData,
+  type VideoClip,
   type TextbookGeneratedData,
 } from '../types/studio';
 import { downloadTextFile } from './exportHelpers';
+import { getStage6LayoutLabel } from './stage6GoogleSitesExport';
 import { normalizeThaiAcademicMarkdown, normalizeThaiDigits } from './thaiTypography';
 
 function escapeHtml(text: string): string {
@@ -244,163 +249,256 @@ export function buildStage3Export(data: Stage3MappingData, courseLabel: string):
   html: string;
   markdown: string;
 } {
-  const ksecRows = (data.ksecAnalysis || [])
-    .map(
-      (k) =>
-        `<tr><td><strong>${escapeHtml(k.ksecCategory)}</strong></td><td>${k.cloItems.map(escapeHtml).join('<br/>') || '-'}</td><td>${k.loItems.map(escapeHtml).join('<br/>') || '-'}</td><td>${k.sloItems.map(escapeHtml).join('<br/>') || '-'}</td><td>${escapeHtml(k.relatedWeeks || '-')}</td></tr>`
-    )
+  const tpl = deriveStage3TemplateView(data, courseLabel);
+
+  const cloSummaryHtml = tpl.cloSummaryGroups
+    .map((group) => {
+      const loItemsHtml =
+        group.loItems.length > 0
+          ? group.loItems
+              .map(
+                (lo, idx) => `
+                  <div style="margin: 4pt 0 6pt 18pt; font-family: 'TH Sarabun New', 'Sarabun', sans-serif; font-size: 15pt; line-height: 1.35; color: #1e293b;">
+                    <div>${idx + 1}. <strong>${escapeHtml(lo.loCode)}:</strong> ${escapeHtml(lo.loDescription)}</div>
+                    <div style="margin: 2pt 0 0 18pt; color: #334155;">&#9679; ${escapeHtml(lo.sloBulletLine)}</div>
+                  </div>
+                `
+              )
+              .join('')
+          : `<div style="margin: 4pt 0 6pt 18pt; color: #64748b;">-</div>`;
+
+      return `
+        <div style="margin: 10pt 0 12pt 0;">
+          <div style="font-family: 'TH Sarabun New', 'Sarabun', sans-serif; font-size: 15.5pt; line-height: 1.35; color: #0f172a;">
+            <strong>${escapeHtml(group.cloCode)}:</strong> ${escapeHtml(group.cloDescription)}
+          </div>
+          ${loItemsHtml}
+        </div>
+      `;
+    })
     .join('');
 
-  const relationshipMatrix = getEffectiveCloLoSloKsecMatrix(data);
-  const relationshipMatrixHtmlRows = relationshipMatrix
-    .map(
-      (r) =>
-        `<tr><td><strong>${escapeHtml(r.clo)}</strong></td><td>${escapeHtml(r.lo)}</td><td>${escapeHtml(r.slo)}</td><td style="text-align:center;">${r.ksecK ? '✓' : '-'}</td><td style="text-align:center;">${r.ksecS ? '✓' : '-'}</td><td style="text-align:center;">${r.ksecE ? '✓' : '-'}</td><td style="text-align:center;">${r.ksecC ? '✓' : '-'}</td><td>${escapeHtml(formatKsecSummaryLabel(r))}</td><td>${escapeHtml(r.relatedWeek || '-')}${r.assessmentMethod ? `<br/><em>การประเมิน: ${escapeHtml(r.assessmentMethod)}</em>` : ''}</td></tr>`
-    )
+  const sessionTableRowsHtml = tpl.sessionRows
+    .map((session) => {
+      const slos =
+        session.sloItems.length > 0
+          ? session.sloItems
+          : [
+              {
+                id: `slo-${session.weekNumber}-1`,
+                code: `SLO${session.weekNumber}.1`,
+                description: session.commonCampusTopics || session.contentGroup,
+                ksec: 'K',
+              },
+            ];
+      const rowSpan = slos.length;
+      const sessionLoList = getSessionLoItems(session);
+      const loCellHtml =
+        sessionLoList.length <= 1
+          ? escapeHtml(
+              sessionLoList[0]?.description
+                ? `${sessionLoList[0].code}: ${sessionLoList[0].description}`
+                : sessionLoList[0]?.code || session.loCode
+            )
+          : sessionLoList
+              .map((l) =>
+                escapeHtml(l.description ? `${l.code}: ${l.description}` : l.code)
+              )
+              .join('<br/>');
+
+      return slos
+        .map((slo, sIdx) => {
+          const sloFullText = slo.description ? `${slo.code}: ${slo.description}` : slo.code;
+          const shortKsec = formatShortKsecCode(slo.ksec);
+          if (sIdx === 0) {
+            return `
+              <tr>
+                <td rowspan="${rowSpan}" style="text-align: center; vertical-align: middle; font-weight: normal; width: 6%;">${session.weekNumber}</td>
+                <td rowspan="${rowSpan}" style="vertical-align: middle; width: 15%;">${escapeHtml(session.contentGroup)}</td>
+                <td rowspan="${rowSpan}" style="vertical-align: middle; width: 23%;">${escapeHtml(session.commonCampusTopics)}</td>
+                <td rowspan="${rowSpan}" style="text-align: center; vertical-align: middle; width: 8%;">${escapeHtml(session.cloCodes)}</td>
+                <td rowspan="${rowSpan}" style="vertical-align: middle; width: 17%;">${loCellHtml}</td>
+                <td style="vertical-align: middle; width: 24%;">${escapeHtml(sloFullText)}</td>
+                <td style="text-align: center; vertical-align: middle; width: 7%;">${escapeHtml(shortKsec)}</td>
+              </tr>
+            `;
+          }
+          return `
+            <tr>
+              <td style="vertical-align: middle; width: 24%;">${escapeHtml(sloFullText)}</td>
+              <td style="text-align: center; vertical-align: middle; width: 7%;">${escapeHtml(shortKsec)}</td>
+            </tr>
+          `;
+        })
+        .join('');
+    })
     .join('');
 
-  const cloRows = data.clos
-    .map(
-      (c) =>
-        `<tr><td>${escapeHtml(c.code)}</td><td>${escapeHtml(c.ksecDomain || '-')}</td><td>${escapeHtml(c.description)}</td><td>${escapeHtml(c.ploMapping)}</td><td>${escapeHtml(c.weightPercentage)}</td><td>${escapeHtml(c.assessmentWeeks)}</td></tr>`
-    )
-    .join('');
-
-  const loRows = data.los
-    .map(
-      (l) =>
-        `<tr><td>${escapeHtml(l.code)}</td><td>${escapeHtml(l.domain || l.ksecCategory || '-')}</td><td>${escapeHtml(l.description)}</td><td>${escapeHtml(l.relatedCloCodes)}</td></tr>`
-    )
-    .join('');
-
-  const sloRows = data.slos
-    .map(
-      (s) =>
-        `<tr><td>สัปดาห์ที่ ${s.weekNumber}</td><td>${escapeHtml(s.code)}</td><td>${escapeHtml(s.ksecCategory || '-')}</td><td>${escapeHtml(s.bloomLevel)} (${escapeHtml(s.measurableVerb)})</td><td>${s.isAiDraft ? '<em>[ร่างโดย AI]</em> ' : ''}${escapeHtml(s.description)}</td><td>${escapeHtml(s.relatedLoCodes)}</td></tr>`
-    )
-    .join('');
-
-  const mapRows = data.mappings
-    .map(
-      (m) =>
-        `<tr><td>${escapeHtml(m.weekLabel)}</td><td><strong>${escapeHtml(m.topic)}</strong></td><td>${(m.ksecDomains || []).map(escapeHtml).join('<br/>') || '-'}</td><td>${m.cloItems.map(escapeHtml).join('<br/>')}</td><td>${m.loItems.map(escapeHtml).join('<br/>')}</td><td>${m.sloItems.map(escapeHtml).join('<br/>')}</td><td>${m.assessmentMethods.map(escapeHtml).join('<br/>')}</td></tr>`
-    )
-    .join('');
-
-  const gap = data.ksecGapAnalysis;
-  const gapHtml = gap
-    ? `
-      <p class="body-para"><strong>ความครอบคลุมด้าน E – Ethics (ด้านจริยธรรม):</strong> ${escapeHtml(gap.ethicsCoverageStatus || '-')}</p>
-      <p class="body-para"><strong>ความครอบคลุมด้าน C – Character (ด้านลักษณะบุคคล):</strong> ${escapeHtml(gap.characterCoverageStatus || '-')}</p>
-      ${gap.missingDataNotice ? `<p class="body-para"><strong>หมายเหตุข้อมูลต้นฉบับ / ร่างโดย AI:</strong> ${escapeHtml(gap.missingDataNotice)}</p>` : ''}
-      ${gap.recommendations?.length ? `<ul>${gap.recommendations.map((r) => `<li>${escapeHtml(r)}</li>`).join('')}</ul>` : ''}
-    `
-    : '';
-
-  const bodyHtml = `
-    <h2>1. ข้อมูลสรุปรายวิชา</h2>
-    <p class="body-para">${escapeHtml(data.courseSummary)}</p>
-    <h2>2. ตารางความสัมพันธ์ CLO – LO – SLO – KSEC</h2>
-    ${
-      relationshipMatrixHtmlRows
-        ? `<table><thead><tr><th>CLO (ผลลัพธ์การเรียนรู้รายวิชา)</th><th>LO (ผลลัพธ์การเรียนรู้ระดับหน่วย)</th><th>SLO (ผลลัพธ์การเรียนรู้เฉพาะ)</th><th>K</th><th>S</th><th>E</th><th>C</th><th>สรุปมิติ KSEC</th><th>สัปดาห์ที่สอน / การประเมินผล</th></tr></thead><tbody>${relationshipMatrixHtmlRows}</tbody></table>`
-        : '<p class="body-para">-</p>'
+  const html = `<!DOCTYPE html>
+<html xmlns:o="urn:schemas-microsoft-com:office:office"
+      xmlns:w="urn:schemas-microsoft-com:office:word"
+      xmlns="http://www.w3.org/TR/REC-html40" lang="th">
+<head>
+  <meta charset="utf-8" />
+  <title>ตารางความสัมพันธ์ CLO – LO – SLO – KSEC — ${escapeHtml(tpl.courseTitle)}</title>
+  <style>
+    @page WordSection1 {
+      size: 29.7cm 21.0cm;
+      mso-page-orientation: landscape;
+      margin: 1.8cm 1.8cm 1.8cm 1.8cm;
     }
-    <h2>3. ตารางวิเคราะห์ CLO, LO และ SLO ตามกรอบ KSEC (พ.ศ. 2565)</h2>
-    ${ksecRows ? `<table><thead><tr><th>KSEC</th><th>CLO</th><th>LO</th><th>SLO</th><th>แผนการสอนรายสัปดาห์</th></tr></thead><tbody>${ksecRows}</tbody></table>` : ''}
-    <h3>3.1 รายละเอียดตาราง CLO</h3>
-    <table><thead><tr><th>รหัส</th><th>ด้าน KSEC</th><th>คำอธิบาย CLO</th><th>PLO</th><th>น้ำหนักคะแนน</th><th>สัปดาห์ประเมิน</th></tr></thead><tbody>${cloRows}</tbody></table>
-    <h3>3.2 รายละเอียดตาราง LO</h3>
-    <table><thead><tr><th>รหัส</th><th>ด้าน KSEC</th><th>คำอธิบาย LO</th><th>CLO ที่เชื่อมโยง</th></tr></thead><tbody>${loRows}</tbody></table>
-    <h3>3.3 รายละเอียดตาราง SLO</h3>
-    <table><thead><tr><th>สัปดาห์</th><th>รหัส SLO</th><th>ด้าน KSEC</th><th>ระดับ Bloom</th><th>คำอธิบาย SLO ที่วัดผลได้</th><th>LO ที่เชื่อมโยง</th></tr></thead><tbody>${sloRows}</tbody></table>
-    <h2>4. ตาราง Mapping แผนการสอนรายสัปดาห์</h2>
-    <table><thead><tr><th>สัปดาห์</th><th>หัวข้อ</th><th>KSEC</th><th>CLO</th><th>LO</th><th>SLO</th><th>วิธีการวัดและประเมินผล</th></tr></thead><tbody>${mapRows}</tbody></table>
-    <h2>5. ข้อสังเกตและข้อเสนอแนะในการปรับปรุงหลักสูตร (Gap Analysis)</h2>
-    ${gapHtml}
-    ${data.summaryNote ? `<p class="body-para">${escapeHtml(data.summaryNote)}</p>` : ''}
-  `;
+    div.WordSection1 { page: WordSection1; }
+    body {
+      font-family: "TH Sarabun New", "Sarabun", sans-serif;
+      font-size: 15pt;
+      line-height: 1.35;
+      color: #1e293b;
+      margin: 0;
+    }
+    .doc-title {
+      font-size: 22pt;
+      font-weight: normal;
+      color: #334155;
+      border-bottom: 1.5pt solid #4a7ebb;
+      padding-bottom: 6pt;
+      margin: 0 0 8pt 0;
+    }
+    .course-line {
+      font-size: 15pt;
+      font-style: italic;
+      color: #5a7a9e;
+      margin: 0 0 4pt 0;
+    }
+    .stats-line {
+      font-size: 15pt;
+      color: #1e293b;
+      margin: 0 0 4pt 0;
+    }
+    .stats-accent {
+      color: #366092;
+    }
+    .note-line {
+      font-size: 14.5pt;
+      color: #334155;
+      margin: 0 0 14pt 0;
+    }
+    .section-heading {
+      font-size: 17pt;
+      font-weight: bold;
+      color: #366092;
+      margin: 14pt 0 6pt 0;
+    }
+    .sub-caption {
+      font-size: 14.5pt;
+      color: #334155;
+      margin: 0 0 10pt 0;
+    }
+    table.plan-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 8pt 0 8pt 0;
+      font-family: "TH Sarabun New", "Sarabun", sans-serif;
+      font-size: 14pt;
+      line-height: 1.3;
+    }
+    table.plan-table th {
+      background-color: #1b365d;
+      color: #ffffff;
+      font-weight: bold;
+      border: 1pt solid #1e293b;
+      padding: 6pt 6pt;
+      vertical-align: middle;
+      text-align: left;
+    }
+    table.plan-table td {
+      border: 1pt solid #334155;
+      padding: 6pt 7pt;
+      color: #0f172a;
+    }
+    .legend-line {
+      font-size: 14pt;
+      color: #334155;
+      margin-top: 6pt;
+    }
+  </style>
+</head>
+<body>
+  <div class="WordSection1">
+    <div class="doc-title">ตารางความสัมพันธ์ CLO – LO – SLO – KSEC</div>
+    <p class="course-line">${escapeHtml(tpl.courseTitle)}</p>
+    <p class="stats-line">${
+      tpl.teachingCountLabel.includes('•')
+        ? `${escapeHtml(tpl.teachingCountLabel.split('•')[0])}<span class="stats-accent">&#8226; ${escapeHtml(tpl.teachingCountLabel.split('•').slice(1).join('•').trim())}</span>`
+        : escapeHtml(tpl.teachingCountLabel)
+    }</p>
+    <p class="note-line">${escapeHtml(tpl.subtitleNote)}</p>
 
-  const mdLines = [
-    `# ตารางความสัมพันธ์ CLO – LO – SLO – KSEC และ Mapping ประจำรายวิชา — ${courseLabel}`,
+    <div class="section-heading">สรุปผลลัพธ์การเรียนรู้ระดับรายวิชา (CLO)</div>
+    <p class="sub-caption">รหัส KSEC ในวงเล็บเป็นของ SLO ข้อนั้น หาก LO รองรับหลาย CLO จะแสดงใต้ CLO ที่เกี่ยวข้องทุกข้อ</p>
+    ${cloSummaryHtml}
+
+    <div class="section-heading" style="page-break-before: always;">ตารางแผนการสอนรายครั้ง</div>
+    <table class="plan-table">
+      <thead>
+        <tr>
+          <th style="text-align: center; width: 6%;">ครั้งที่</th>
+          <th style="width: 15%;">กลุ่มเนื้อหา<br/>(คำอธิบายรายวิชาหลัก)</th>
+          <th style="width: 23%;">สิ่งที่ทั้ง 3 วิทยาเขตต้องสอนพร้อมกันในสัปดาห์นี้</th>
+          <th style="text-align: center; width: 8%;">CLO</th>
+          <th style="width: 17%;">LO</th>
+          <th style="width: 24%;">SLO</th>
+          <th style="text-align: center; width: 7%;">KSEC</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${sessionTableRowsHtml}
+      </tbody>
+    </table>
+    <p class="legend-line">K = ความรู้ | S = ทักษะ | E = จริยธรรม | C = ลักษณะบุคคล</p>
+  </div>
+</body>
+</html>`;
+
+  const mdLines: string[] = [
+    '# ตารางความสัมพันธ์ CLO – LO – SLO – KSEC',
     '',
-    '## 1. ข้อมูลสรุปรายวิชา',
-    data.courseSummary,
+    `*${tpl.courseTitle}*`,
     '',
-    '## 2. ตารางความสัมพันธ์ CLO – LO – SLO – KSEC',
-    ...(relationshipMatrix.length > 0
-      ? [
-          '| CLO | LO | SLO | K (ความรู้) | S (ทักษะ) | E (จริยธรรม) | C (ลักษณะบุคคล) | สรุปมิติ KSEC | สัปดาห์ที่สอน / การประเมินผล |',
-          '|---|---|---|:---:|:---:|:---:|:---:|---|---|',
-          ...relationshipMatrix.map(
-            (r) =>
-              `| ${r.clo.replace(/\n/g, ' ')} | ${r.lo.replace(/\n/g, ' ')} | ${r.slo.replace(/\n/g, ' ')} | ${r.ksecK ? '✓' : '-'} | ${r.ksecS ? '✓' : '-'} | ${r.ksecE ? '✓' : '-'} | ${r.ksecC ? '✓' : '-'} | ${formatKsecSummaryLabel(r)} | ${[r.relatedWeek, r.assessmentMethod].filter(Boolean).join(' · ') || '-'} |`
-          ),
-          '',
-        ]
-      : ['-']),
-    '## 3. ตารางวิเคราะห์ CLO, LO และ SLO ตามกรอบ KSEC (พ.ศ. 2565)',
-    ...(data.ksecAnalysis && data.ksecAnalysis.length > 0
-      ? [
-          '| KSEC | CLO | LO | SLO | แผนการสอนรายสัปดาห์ |',
-          '|---|---|---|---|---|',
-          ...data.ksecAnalysis.map(
-            (k) =>
-              `| ${k.ksecCategory} | ${k.cloItems.join('; ') || '-'} | ${k.loItems.join('; ') || '-'} | ${k.sloItems.join('; ') || '-'} | ${k.relatedWeeks || '-'} |`
-          ),
-          '',
-        ]
-      : []),
-    '### 3.1 ตาราง CLO',
-    '| รหัส | ด้าน KSEC | คำอธิบาย | PLO | น้ำหนัก | สัปดาห์ประเมิน |',
-    '|---|---|---|---|---|---|',
-    ...data.clos.map(
-      (c) =>
-        `| ${c.code} | ${c.ksecDomain || '-'} | ${c.description} | ${c.ploMapping} | ${c.weightPercentage} | ${c.assessmentWeeks} |`
+    tpl.teachingCountLabel,
+    '',
+    tpl.subtitleNote,
+    '',
+    '## สรุปผลลัพธ์การเรียนรู้ระดับรายวิชา (CLO)',
+    'รหัส KSEC ในวงเล็บเป็นของ SLO ข้อนั้น หาก LO รองรับหลาย CLO จะแสดงใต้ CLO ที่เกี่ยวข้องทุกข้อ',
+    '',
+    ...tpl.cloSummaryGroups.flatMap((g) => [
+      `**${g.cloCode}:** ${g.cloDescription}`,
+      ...g.loItems.flatMap((lo, idx) => [
+        `${idx + 1}. ${lo.loCode}: ${lo.loDescription}`,
+        `   - ● ${lo.sloBulletLine}`,
+      ]),
+      '',
+    ]),
+    '## ตารางแผนการสอนรายครั้ง',
+    '',
+    '| ครั้งที่ | กลุ่มเนื้อหา (คำอธิบายรายวิชาหลัก) | สิ่งที่ทั้ง 3 วิทยาเขตต้องสอนพร้อมกันในสัปดาห์นี้ | CLO | LO | SLO | KSEC |',
+    '|:---:|---|---|:---:|---|---|:---:|',
+    ...tpl.sessionRows.flatMap((s) =>
+      s.sloItems.map((slo, idx) => {
+        const sessionLoList = getSessionLoItems(s);
+        const loText = sessionLoList
+          .map((l) => (l.description ? `${l.code}: ${l.description}` : l.code))
+          .join(' / ');
+        const sloText = slo.description ? `${slo.code}: ${slo.description}` : slo.code;
+        return `| ${idx === 0 ? s.weekNumber : ''} | ${idx === 0 ? s.contentGroup : ''} | ${idx === 0 ? s.commonCampusTopics : ''} | ${idx === 0 ? s.cloCodes : ''} | ${idx === 0 ? loText : ''} | ${sloText} | ${formatShortKsecCode(slo.ksec)} |`;
+      })
     ),
     '',
-    '### 3.2 ตาราง LO',
-    '| รหัส | ด้าน KSEC | คำอธิบาย | CLO ที่เชื่อมโยง |',
-    '|---|---|---|---|',
-    ...data.los.map(
-      (l) => `| ${l.code} | ${l.domain || l.ksecCategory || '-'} | ${l.description} | ${l.relatedCloCodes} |`
-    ),
-    '',
-    '### 3.3 ตาราง SLO',
-    '| สัปดาห์ | รหัส SLO | ด้าน KSEC | ระดับ Bloom | คำอธิบาย | LO |',
-    '|---|---|---|---|---|---|',
-    ...data.slos.map(
-      (s) =>
-        `| สัปดาห์ที่ ${s.weekNumber} | ${s.code} | ${s.ksecCategory || '-'} | ${s.bloomLevel} | ${s.isAiDraft ? '[ร่างโดย AI] ' : ''}${s.description} | ${s.relatedLoCodes} |`
-    ),
-    '',
-    '## 4. ตาราง Mapping แผนการสอนรายสัปดาห์',
-    '| สัปดาห์ | หัวข้อ | KSEC | CLO | LO | SLO | วิธีการวัดและประเมินผล |',
-    '|---|---|---|---|---|---|---|',
-    ...data.mappings.map(
-      (m) =>
-        `| ${m.weekLabel} | ${m.topic} | ${(m.ksecDomains || []).join(', ') || '-'} | ${m.cloItems.join('; ')} | ${m.loItems.join('; ')} | ${m.sloItems.join('; ')} | ${m.assessmentMethods.join('; ')} |`
-    ),
-    '',
-    '## 5. ข้อสังเกตและข้อเสนอแนะในการปรับปรุงหลักสูตร (Gap Analysis)',
-    ...(gap
-      ? [
-          `- **ความครอบคลุมด้าน E – Ethics (ด้านจริยธรรม):** ${gap.ethicsCoverageStatus || '-'}`,
-          `- **ความครอบคลุมด้าน C – Character (ด้านลักษณะบุคคล):** ${gap.characterCoverageStatus || '-'}`,
-          ...(gap.missingDataNotice ? [`- **หมายเหตุข้อมูลต้นฉบับ / ร่างโดย AI:** ${gap.missingDataNotice}`] : []),
-          ...(gap.recommendations || []).map((r) => `- ${r}`),
-        ]
-      : []),
-    ...(data.summaryNote ? ['', data.summaryNote] : []),
+    'K = ความรู้ | S = ทักษะ | E = จริยธรรม | C = ลักษณะบุคคล',
   ];
 
   return {
-    html: buildThaiA4WordHtml({
-      title: 'ตารางความสัมพันธ์ CLO – LO – SLO – KSEC และ Mapping ประจำรายวิชา',
-      subtitle: 'เอกสารขั้นตอนที่ 3 · Outcome-Based Education & KSEC Alignment Matrix (พ.ศ. 2565)',
-      courseLabel,
-      bodyHtml,
-    }),
+    html,
     markdown: normalizeThaiAcademicMarkdown(mdLines.join('\n')),
   };
 }
@@ -557,30 +655,67 @@ export function buildStage6Export(data: Stage6SlidesData, courseLabel: string): 
   markdown: string;
 } {
   const rows = data.slides
-    .map(
-      (s) =>
-        `<tr>
-          <td><strong>สไลด์ที่ ${s.slideNumber}</strong><br/>${escapeHtml(s.sectionTag)}<br/>(${s.durationMinutes} นาที)</td>
-          <td><strong>${escapeHtml(s.title)}</strong><br/><ul>${s.bulletPoints.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul></td>
-          <td>${escapeHtml(s.visualCue)}<br/><em>SLO: ${escapeHtml(s.alignedSlo)}</em></td>
+    .map((s) => {
+      const roleLabel = s.slideRole ? SLIDE_ROLE_LABELS[s.slideRole] : '';
+      const layoutLabel = getStage6LayoutLabel(s.layout || 'split-left-right');
+      const aiPrompt = s.aiImagePrompt ? `<br/><strong>AI Image Prompt:</strong> ${escapeHtml(s.aiImagePrompt)}` : '';
+      const cc0Keywords = s.cc0SearchKeywords || s.imageKeywords
+        ? `<br/><strong>CC0 (Pexels/Pixabay):</strong> ${escapeHtml(s.cc0SearchKeywords || s.imageKeywords || '')}`
+        : '';
+      const subtitleHtml = s.subtitle ? `<br/><em>${escapeHtml(s.subtitle)}</em>` : '';
+      const qaTableHtml =
+        s.slideRole === 'questions' && s.tableRows && s.tableRows.length > 0
+          ? `<div style="margin-top:4pt;"><strong>คำถามและคำตอบ:</strong><ul>${s.tableRows
+              .map(
+                (r, rIdx) =>
+                  `<li><strong>Q${rIdx + 1}:</strong> ${escapeHtml(r[0] || '')}<br/><strong>A${rIdx + 1}:</strong> ${escapeHtml(r[1] || r[r.length - 1] || '')}</li>`
+              )
+              .join('')}</ul></div>`
+          : '';
+      return `<tr>
+          <td><strong>สไลด์ที่ ${s.slideNumber}</strong><br/>${escapeHtml(roleLabel || s.sectionTag)}<br/><small>${escapeHtml(layoutLabel)}</small><br/>(${s.durationMinutes} นาที)</td>
+          <td><strong>${escapeHtml(s.title)}</strong>${subtitleHtml}${qaTableHtml || `<br/><ul>${s.bulletPoints.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>`}</td>
+          <td>${escapeHtml(s.visualCue)}${aiPrompt}${cc0Keywords}<br/><em>SLO: ${escapeHtml(s.alignedSlo)}</em></td>
           <td>${escapeHtml(s.speakerNotes)}</td>
-        </tr>`
-    )
+        </tr>`;
+    })
     .join('');
 
   const bodyHtml = `
-    <p class="body-para">ชุดสไลด์ประกอบการสอนขนาด 16:9 สำหรับ ${escapeHtml(data.weekLabel)} เรื่อง ${escapeHtml(data.topicTitle)} จำนวน ${data.slides.length} แผ่น เวลาสอนรวม ${data.totalDurationMinutes} นาที</p>
-    <table><thead><tr><th>สไลด์</th><th>หัวข้อและประเด็นบนสไลด์</th><th>Visual Cue / SLO</th><th>บทพูดบรรยาย (Speaker Notes)</th></tr></thead><tbody>${rows}</tbody></table>
+    <p class="body-para">ชุดสไลด์ประกอบการสอนขนาด 16:9 (Slide Layout &amp; Design Studio) สำหรับ ${escapeHtml(data.weekLabel)} เรื่อง ${escapeHtml(data.topicTitle)} จำนวน ${data.slides.length} แผ่น เวลาสอนรวม ${data.totalDurationMinutes} นาที</p>
+    <table><thead><tr><th>สไลด์ / บทบาท / เลย์เอาต์</th><th>หัวข้อและประเด็นบนสไลด์</th><th>ภาพประกอบ · AI Prompt · CC0 / SLO</th><th>บทพูดบรรยาย (Speaker Notes)</th></tr></thead><tbody>${rows}</tbody></table>
   `;
 
   const md = [
     `# สไลด์ประกอบการสอน 16:9 — ${data.weekLabel}: ${data.topicTitle}`,
     `**รายวิชา:** ${courseLabel} | **จำนวนสไลด์:** ${data.slides.length} แผ่น | **เวลารวม:** ${data.totalDurationMinutes} นาที`,
     '',
-    ...data.slides.map(
-      (s) =>
-        `## สไลด์ที่ ${s.slideNumber}: ${s.title} (${s.sectionTag} · ${s.durationMinutes} นาที · ${s.alignedSlo})\n${s.bulletPoints.map((b) => `- ${b}`).join('\n')}\n\n**Visual Cue:** ${s.visualCue}\n\n**Speaker Notes:** ${s.speakerNotes}`
-    ),
+    ...data.slides.map((s) => {
+      const roleLabel = s.slideRole ? SLIDE_ROLE_LABELS[s.slideRole] : s.sectionTag;
+      const layoutLabel = getStage6LayoutLabel(s.layout || 'split-left-right');
+      const qaLines =
+        s.slideRole === 'questions' && s.tableRows && s.tableRows.length > 0
+          ? s.tableRows.flatMap((r, rIdx) => [
+              `- **Q${rIdx + 1}:** ${r[0] || ''}`,
+              `  - **คำตอบ (A${rIdx + 1}):** ${r[1] || r[r.length - 1] || ''}`,
+            ])
+          : s.bulletPoints.map((b) => `- ${b}`);
+      const lines = [
+        `## สไลด์ที่ ${s.slideNumber}: ${s.title} (${roleLabel} · Layout: ${layoutLabel} · ${s.durationMinutes} นาที · ${s.alignedSlo})`,
+        ...(s.subtitle ? [`*${s.subtitle}*`] : []),
+        qaLines.join('\n'),
+        '',
+        `**Visual Cue:** ${s.visualCue}`,
+      ];
+      if (s.aiImagePrompt) {
+        lines.push(`**AI Image Prompt:** ${s.aiImagePrompt}`);
+      }
+      if (s.cc0SearchKeywords || s.imageKeywords) {
+        lines.push(`**CC0 Search Keywords (Pexels / Pixabay):** ${s.cc0SearchKeywords || s.imageKeywords}`);
+      }
+      lines.push(`**Speaker Notes:** ${s.speakerNotes}`);
+      return lines.join('\n');
+    }),
   ].join('\n\n');
 
   return {
@@ -601,6 +736,10 @@ function cleanHex(hex: string | undefined, fallback: string): string {
 
 async function resolveSlideImageDataUrl(imageUrl: string | undefined): Promise<string | null> {
   if (!imageUrl) return null;
+  if (imageUrl.startsWith('data:image/svg+xml')) {
+    const { rasterizeSvgDataUrlToPng } = await import('./stage6MediaAttribution');
+    return rasterizeSvgDataUrlToPng(imageUrl, 1280, 720);
+  }
   if (imageUrl.startsWith('data:image/')) {
     return imageUrl;
   }
@@ -691,13 +830,16 @@ export async function buildSlidesPptxBlob(
     fontFamily: 'Kanit',
   };
 
+  const isPremiumDark = theme.presetId === 'premium-dark';
+  const isPastelTri = theme.presetId === 'pastel-tri';
   const PRIMARY = cleanHex(theme.primaryHex, '1E3A8A');
   const ACCENT = cleanHex(theme.accentHex, '0284C7');
   const BG = cleanHex(theme.bgHex, 'FFFFFF');
   const SURFACE = cleanHex(theme.surfaceHex, 'EFF6FF');
   const TEXT = cleanHex(theme.textHex, '0F172A');
-  const MUTED = '64748B';
-  const BORDER = 'CBD5E1';
+  const MUTED = isPremiumDark ? '94A3B8' : '64748B';
+  const BORDER = isPremiumDark ? '334155' : 'CBD5E1';
+  const CARD_BG = isPremiumDark ? SURFACE : 'FFFFFF';
   const FONT = theme.fontFamily || 'Kanit';
   const BODY_PT = data.designConfig?.bodyFontSizePt || STAGE6_BODY_FONT_SIZE_PT; // 16pt body reading text
   const DARK_NAVY = '0A2540';
@@ -705,33 +847,72 @@ export async function buildSlidesPptxBlob(
   const SLATE_LIGHT = '7C8794';
   const AMBER = 'F59E0B';
   const CYAN = '06B6D4';
+  const PASTEL_SKY = 'E0F2FE';
+  const PASTEL_MINT = 'D1FAE5';
+  const PASTEL_PINK = 'FCE7F3';
+  const PASTEL_SKY_BAR = '7DD3FC';
+  const PASTEL_MINT_BAR = '6EE7B7';
+  const PASTEL_PINK_BAR = 'F9A8D4';
 
   onProgress?.(8, 'กำลังเตรียมรูปภาพ CC0 สำหรับฝังลงไฟล์ PowerPoint (.pptx)...');
 
-  // Pre-fetch image data URLs in parallel batches of 6
+  // Pre-fetch image data URLs (primary + gallery + custom slide/deck backgrounds) in parallel batches of 6
   const imageDataMap = new Map<string, string>();
-  const slidesWithImages = data.slides.filter((s) => Boolean(s.imageUrl));
+  const galleryImageDataMap = new Map<string, string>();
+  const bgImageDataMap = new Map<string, string>();
+  const fetchTasks: Array<{ key: string; url: string; kind: 'primary' | 'gallery' | 'bg' }> = [];
+  const seenBgUrls = new Set<string>();
+
+  const deckBgUrl = data.designConfig?.backgroundImageUrl?.trim();
+  if (deckBgUrl) {
+    seenBgUrls.add(deckBgUrl);
+    fetchTasks.push({ key: deckBgUrl, url: deckBgUrl, kind: 'bg' });
+  }
+
+  for (const s of data.slides) {
+    if (s.imageUrl) {
+      fetchTasks.push({ key: s.id, url: s.imageUrl, kind: 'primary' });
+    }
+    const slideBgUrl = s.backgroundImageUrl?.trim();
+    if (slideBgUrl && !seenBgUrls.has(slideBgUrl)) {
+      seenBgUrls.add(slideBgUrl);
+      fetchTasks.push({ key: slideBgUrl, url: slideBgUrl, kind: 'bg' });
+    }
+    if (Array.isArray(s.galleryItems)) {
+      s.galleryItems.slice(0, 3).forEach((item, gIdx) => {
+        if (item?.url) {
+          fetchTasks.push({ key: `${s.id}::${gIdx}`, url: item.url, kind: 'gallery' });
+        }
+      });
+    }
+  }
   let loadedImages = 0;
 
-  for (let i = 0; i < slidesWithImages.length; i += 6) {
-    const batch = slidesWithImages.slice(i, i + 6);
+  for (let i = 0; i < fetchTasks.length; i += 6) {
+    const batch = fetchTasks.slice(i, i + 6);
     await Promise.all(
-      batch.map(async (s) => {
-        const dataUrl = await resolveSlideImageDataUrl(s.imageUrl);
+      batch.map(async (task) => {
+        const dataUrl = await resolveSlideImageDataUrl(task.url);
         if (dataUrl) {
-          imageDataMap.set(s.id, dataUrl);
+          if (task.kind === 'gallery') {
+            galleryImageDataMap.set(task.key, dataUrl);
+          } else if (task.kind === 'bg') {
+            bgImageDataMap.set(task.key, dataUrl);
+          } else {
+            imageDataMap.set(task.key, dataUrl);
+          }
         }
         loadedImages += 1;
-        const pct = 10 + Math.round((loadedImages / Math.max(1, slidesWithImages.length)) * 55);
+        const pct = 10 + Math.round((loadedImages / Math.max(1, fetchTasks.length)) * 55);
         onProgress?.(
           pct,
-          `กำลังเตรียมและฝังรูปภาพประกอบ (${loadedImages}/${slidesWithImages.length} รูป)...`
+          `กำลังเตรียมและฝังรูปภาพประกอบและพื้นหลัง (${loadedImages}/${fetchTasks.length} รูป)...`
         );
       })
     );
   }
 
-  onProgress?.(72, 'กำลังประกอบโครงสร้างสไลด์ 16:9 (เนื้อหาอ่าน 16 pt), ตาราง และ Speaker Notes...');
+  onProgress?.(72, 'กำลังประกอบโครงสร้างสไลด์ 16:9 (10 เลย์เอาต์), ตาราง และ Speaker Notes...');
 
   const pptx = new PptxGenJS();
   pptx.layout = 'LAYOUT_16x9';
@@ -820,6 +1001,39 @@ export async function buildSlidesPptxBlob(
         fontFace: FONT,
         fontSize: 9.5,
         color: darkBg ? 'E2E8F0' : SLATE_DARK,
+        align: 'right',
+        bold: true,
+      });
+      return;
+    }
+
+    if (isPastelTri || templateId === 'google-sites-blueprint') {
+      if (isPastelTri) {
+        slide.addShape(pptx.ShapeType.rect, { x: 0.5, y: 5.13, w: 3.0, h: 0.06, fill: { color: PASTEL_SKY_BAR } });
+        slide.addShape(pptx.ShapeType.rect, { x: 3.5, y: 5.13, w: 3.0, h: 0.06, fill: { color: PASTEL_MINT_BAR } });
+        slide.addShape(pptx.ShapeType.rect, { x: 6.5, y: 5.13, w: 3.0, h: 0.06, fill: { color: PASTEL_PINK_BAR } });
+      }
+      const roleTag = s.slideRole ? SLIDE_ROLE_LABELS[s.slideRole] : s.sectionTag;
+      slide.addText(
+        normalizeThaiDigits(`${roleTag || data.weekLabel}  ·  ${footerLabel}`),
+        {
+          x: 0.5,
+          y: 5.23,
+          w: 7.8,
+          h: 0.25,
+          fontFace: FONT,
+          fontSize: 9,
+          color: darkBg ? 'CBD5E1' : MUTED,
+        }
+      );
+      slide.addText(numStr, {
+        x: 8.4,
+        y: 5.23,
+        w: 1.1,
+        h: 0.25,
+        fontFace: FONT,
+        fontSize: 9.5,
+        color: darkBg ? 'E2E8F0' : PRIMARY,
         align: 'right',
         bold: true,
       });
@@ -927,7 +1141,942 @@ export async function buildSlidesPptxBlob(
       `${s.phase || s.sectionTag}  ·  ${s.alignedSlo || data.weekLabel}  ·  ${s.durationMinutes} นาที`
     );
 
-    if (layout === 'title') {
+    const roleText = s.slideRole ? SLIDE_ROLE_LABELS[s.slideRole] : s.sectionTag || s.phase;
+
+    // Apply custom slide/deck background image + readability scrim underneath slide elements
+    const resolvedBgUrl = (s.backgroundImageUrl ?? deckBgUrl ?? '').trim();
+    const resolvedBgData = resolvedBgUrl ? bgImageDataMap.get(resolvedBgUrl) : undefined;
+    if (resolvedBgData) {
+      slide.addImage({
+        data: resolvedBgData,
+        x: 0,
+        y: 0,
+        w: 10,
+        h: 5.625,
+        sizing: { type: 'cover', w: 10, h: 5.625 },
+      });
+      const bgOp = Math.min(
+        95,
+        Math.max(0, s.backgroundOverlayOpacity ?? data.designConfig?.backgroundOverlayOpacity ?? 72)
+      );
+      const bgTone =
+        s.backgroundOverlayTone ??
+        data.designConfig?.backgroundOverlayTone ??
+        (isPremiumDark ? 'dark' : 'light');
+      if (bgOp > 0) {
+        slide.addShape(pptx.ShapeType.rect, {
+          x: 0,
+          y: 0,
+          w: 10,
+          h: 5.625,
+          fill: {
+            color: bgTone === 'dark' ? '0F172A' : 'FFFFFF',
+            transparency: Math.max(5, Math.min(98, 100 - bgOp)),
+          },
+          line: { transparency: 100 },
+        });
+      }
+    }
+
+    if (layout === 'title-hero') {
+      // 1. TITLE HERO (สไลด์หน้าปก)
+      slide.background = { color: BG };
+      slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 10, h: 0.1, fill: { color: PRIMARY } });
+      slide.addShape(pptx.ShapeType.roundRect, {
+        x: 0.55,
+        y: 0.42,
+        w: 3.9,
+        h: 0.38,
+        fill: { color: isPastelTri ? PASTEL_SKY : SURFACE },
+        line: { color: isPastelTri ? 'BAE6FD' : BORDER, width: 0.75 },
+      });
+      slide.addText(
+        normalizeThaiDigits(`${roleText}  ·  ${s.alignedSlo || data.weekLabel}`),
+        {
+          x: 0.65,
+          y: 0.45,
+          w: 3.7,
+          h: 0.32,
+          fontFace: FONT,
+          fontSize: 10.5,
+          color: isPremiumDark ? ACCENT : PRIMARY,
+          bold: true,
+          valign: 'middle',
+        }
+      );
+
+      const heroTextW = 5.1;
+      slide.addText(normalizeThaiDigits(s.title), {
+        x: 0.55,
+        y: 0.96,
+        w: heroTextW,
+        h: 1.48,
+        fontFace: FONT,
+        fontSize: idx === 0 ? 30 : 26,
+        color: isPremiumDark ? 'FFFFFF' : PRIMARY,
+        bold: true,
+        valign: 'top',
+      });
+
+      const heroSubtitle = s.subtitle || `${courseCode ? `${courseCode} ` : ''}${courseTitle || data.topicTitle}`.trim();
+      if (heroSubtitle) {
+        slide.addText(normalizeThaiDigits(heroSubtitle), {
+          x: 0.55,
+          y: 2.5,
+          w: heroTextW,
+          h: 0.72,
+          fontFace: FONT,
+          fontSize: 15,
+          color: MUTED,
+          valign: 'top',
+        });
+      }
+
+      if (s.bulletPoints.length > 0) {
+        const heroBullets = s.bulletPoints.slice(0, 3).map((bp) => ({
+          text: normalizeThaiDigits(bp),
+          options: { bullet: true, paraSpaceAfter: 6, color: TEXT },
+        }));
+        slide.addText(heroBullets, {
+          x: 0.55,
+          y: 3.3,
+          w: heroTextW,
+          h: 1.65,
+          fontFace: FONT,
+          fontSize: Math.min(BODY_PT, 14.5),
+          valign: 'top',
+        });
+      }
+
+      // Right Hero Image Panel
+      slide.addShape(pptx.ShapeType.roundRect, {
+        x: 5.9,
+        y: 0.52,
+        w: 3.55,
+        h: 4.38,
+        fill: { color: isPastelTri ? PASTEL_SKY : SURFACE },
+        line: { color: isPastelTri ? 'BAE6FD' : BORDER, width: 1 },
+      });
+      if (imgData) {
+        slide.addImage({
+          data: imgData,
+          x: 6.0,
+          y: 0.62,
+          w: 3.35,
+          h: 3.76,
+          sizing: { type: 'cover', w: 3.35, h: 3.76 },
+        });
+        slide.addText(
+          normalizeThaiDigits([s.imageCaption, s.imageCredit].filter(Boolean).join(' · ') || 'ภาพประกอบ CC0'),
+          {
+            x: 6.02,
+            y: 4.44,
+            w: 3.3,
+            h: 0.34,
+            fontFace: FONT,
+            fontSize: 8.5,
+            color: MUTED,
+            align: 'center',
+          }
+        );
+      } else {
+        slide.addText(normalizeThaiDigits(s.visualCue || 'พื้นที่ภาพหน้าปก 16:9'), {
+          x: 6.1,
+          y: 1.2,
+          w: 3.15,
+          h: 3.0,
+          fontFace: FONT,
+          fontSize: 13.5,
+          color: MUTED,
+          align: 'center',
+          valign: 'middle',
+        });
+      }
+
+      addTemplateFooter(slide, s, isPremiumDark);
+    } else if (layout === 'four-col-grid') {
+      // 4. 4-COLUMN GRID (ตาราง 4 ช่อง)
+      slide.background = { color: BG };
+      addStandardHeader(slide, s, normalizeThaiDigits(`${roleText}  ·  ${s.alignedSlo || data.weekLabel}  ·  ${s.durationMinutes} นาที`));
+
+      const cells = s.bulletPoints.slice(0, 4);
+      while (cells.length < 4) {
+        cells.push(`มิติที่ ${cells.length + 1}: สรุปประเด็นสำคัญ`);
+      }
+      const gap = 0.18;
+      const cellW = (9.0 - gap * 3) / 4;
+      const cellBgs = isPastelTri
+        ? [PASTEL_SKY, PASTEL_MINT, PASTEL_PINK, PASTEL_SKY]
+        : [CARD_BG, CARD_BG, CARD_BG, CARD_BG];
+      const cellAccents = isPastelTri
+        ? ['0284C7', '059669', 'DB2777', '2563EB']
+        : [PRIMARY, ACCENT, PRIMARY, ACCENT];
+
+      cells.forEach((rawCell, cIdx) => {
+        const cx = 0.5 + cIdx * (cellW + gap);
+        const parsed = parseCardText(rawCell, `มิติที่ ${cIdx + 1}`);
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: cx,
+          y: 1.2,
+          w: cellW,
+          h: 3.74,
+          fill: { color: cellBgs[cIdx] },
+          line: { color: BORDER, width: 1 },
+        });
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: cx + 0.14,
+          y: 1.38,
+          w: 0.48,
+          h: 0.34,
+          fill: { color: cellAccents[cIdx] },
+        });
+        slide.addText(`0${cIdx + 1}`, {
+          x: cx + 0.14,
+          y: 1.38,
+          w: 0.48,
+          h: 0.34,
+          fontFace: FONT,
+          fontSize: 11,
+          color: 'FFFFFF',
+          bold: true,
+          align: 'center',
+          valign: 'middle',
+        });
+        slide.addText(parsed.heading, {
+          x: cx + 0.14,
+          y: 1.84,
+          w: cellW - 0.28,
+          h: 0.54,
+          fontFace: FONT,
+          fontSize: 13.5,
+          color: isPremiumDark ? 'FFFFFF' : PRIMARY,
+          bold: true,
+          valign: 'top',
+        });
+        slide.addText(parsed.body, {
+          x: cx + 0.14,
+          y: 2.44,
+          w: cellW - 0.28,
+          h: 2.34,
+          fontFace: FONT,
+          fontSize: 12.5,
+          color: TEXT,
+          valign: 'top',
+        });
+      });
+
+      addTemplateFooter(slide, s, isPremiumDark);
+    } else if (layout === 'quote-takeaway') {
+      // 9. QUOTE / KEY TAKEAWAY (คำคมหรือข้อสรุปสำคัญ)
+      slide.background = { color: BG };
+      slide.addText(
+        normalizeThaiDigits(`${roleText}  ·  ${s.alignedSlo || data.weekLabel}`),
+        {
+          x: 0.8,
+          y: 0.46,
+          w: 8.4,
+          h: 0.32,
+          fontFace: FONT,
+          fontSize: 11,
+          color: ACCENT,
+          bold: true,
+          align: 'center',
+        }
+      );
+
+      slide.addShape(pptx.ShapeType.roundRect, {
+        x: 0.85,
+        y: 0.96,
+        w: 8.3,
+        h: 3.76,
+        fill: { color: isPastelTri ? PASTEL_SKY : SURFACE },
+        line: { color: isPastelTri ? 'BAE6FD' : BORDER, width: 1.25 },
+      });
+      slide.addShape(pptx.ShapeType.rect, {
+        x: 0.85,
+        y: 0.96,
+        w: 0.14,
+        h: 3.76,
+        fill: { color: PRIMARY },
+      });
+      slide.addText('“', {
+        x: 1.15,
+        y: 1.02,
+        w: 0.8,
+        h: 0.8,
+        fontFace: FONT,
+        fontSize: 54,
+        color: ACCENT,
+        bold: true,
+      });
+
+      const quoteMain = s.quoteText || s.bulletPoints[0] || s.title;
+      slide.addText(normalizeThaiDigits(quoteMain), {
+        x: 1.35,
+        y: 1.62,
+        w: 7.35,
+        h: 1.85,
+        fontFace: FONT,
+        fontSize: 22,
+        color: isPremiumDark ? 'FFFFFF' : PRIMARY,
+        bold: true,
+        align: 'center',
+        valign: 'middle',
+      });
+
+      const quoteAttribution = s.quoteAuthor || s.subtitle || `${s.title} · ${data.weekLabel}`;
+      slide.addText(normalizeThaiDigits(`— ${quoteAttribution}`), {
+        x: 1.35,
+        y: 3.68,
+        w: 7.35,
+        h: 0.44,
+        fontFace: FONT,
+        fontSize: 13.5,
+        color: MUTED,
+        bold: true,
+        align: 'center',
+        valign: 'middle',
+      });
+
+      if (s.bulletPoints.length > 1) {
+        slide.addText(normalizeThaiDigits(s.bulletPoints.slice(1, 3).join('  ·  ')), {
+          x: 1.35,
+          y: 4.18,
+          w: 7.35,
+          h: 0.4,
+          fontFace: FONT,
+          fontSize: 11.5,
+          color: TEXT,
+          align: 'center',
+        });
+      }
+
+      addTemplateFooter(slide, s, isPremiumDark);
+    } else if (layout === 'visual-top-bottom') {
+      // 10. VISUAL TOP + TEXT BOTTOM (ภาพกว้างด้านบน - สรุปด้านล่าง)
+      slide.background = { color: BG };
+      addStandardHeader(slide, s, normalizeThaiDigits(`${roleText}  ·  ${s.alignedSlo || data.weekLabel}  ·  ${s.durationMinutes} นาที`));
+
+      // Top wide landscape image area
+      slide.addShape(pptx.ShapeType.roundRect, {
+        x: 0.5,
+        y: 1.08,
+        w: 9.0,
+        h: 2.24,
+        fill: { color: isPastelTri ? PASTEL_SKY : SURFACE },
+        line: { color: BORDER, width: 1 },
+      });
+      if (imgData) {
+        slide.addImage({
+          data: imgData,
+          x: 0.58,
+          y: 1.16,
+          w: 8.84,
+          h: 1.82,
+          sizing: { type: 'cover', w: 8.84, h: 1.82 },
+        });
+        slide.addText(
+          normalizeThaiDigits([s.imageCaption, s.imageCredit].filter(Boolean).join(' · ') || 'ภาพกว้างประกอบหัวข้อ (CC0)'),
+          {
+            x: 0.64,
+            y: 3.01,
+            w: 8.72,
+            h: 0.24,
+            fontFace: FONT,
+            fontSize: 8.5,
+            color: MUTED,
+            align: 'right',
+          }
+        );
+      } else {
+        slide.addText(normalizeThaiDigits(s.visualCue || 'ภาพกว้างแนวนอน (Landscape Visual 16:9)'), {
+          x: 0.8,
+          y: 1.4,
+          w: 8.4,
+          h: 1.6,
+          fontFace: FONT,
+          fontSize: 14,
+          color: MUTED,
+          align: 'center',
+          valign: 'middle',
+        });
+      }
+
+      // Bottom 3 concise summary cards
+      const bottomCards = s.bulletPoints.slice(0, 3);
+      while (bottomCards.length < 3) {
+        bottomCards.push(`สรุปประเด็นที่ ${bottomCards.length + 1}`);
+      }
+      const gap = 0.22;
+      const bW = (9.0 - gap * 2) / 3;
+      const bBgs = isPastelTri ? [PASTEL_SKY, PASTEL_MINT, PASTEL_PINK] : [CARD_BG, CARD_BG, CARD_BG];
+      bottomCards.forEach((bp, bIdx) => {
+        const bx = 0.5 + bIdx * (bW + gap);
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: bx,
+          y: 3.46,
+          w: bW,
+          h: 1.52,
+          fill: { color: bBgs[bIdx] },
+          line: { color: BORDER, width: 0.85 },
+        });
+        slide.addText(`0${bIdx + 1}`, {
+          x: bx + 0.14,
+          y: 3.55,
+          w: 0.42,
+          h: 0.26,
+          fontFace: FONT,
+          fontSize: 10,
+          color: ACCENT,
+          bold: true,
+        });
+        slide.addText(normalizeThaiDigits(bp), {
+          x: bx + 0.14,
+          y: 3.82,
+          w: bW - 0.28,
+          h: 1.08,
+          fontFace: FONT,
+          fontSize: 12.5,
+          color: TEXT,
+          valign: 'top',
+        });
+      });
+
+      addTemplateFooter(slide, s, isPremiumDark);
+    } else if (layout === 'hero-3cards') {
+      // GOOGLE SITES BLUEPRINT: HERO + 3 CARDS
+      slide.background = { color: BG };
+      const heroFill = isPastelTri ? PASTEL_SKY : SURFACE;
+      const heroBorder = isPastelTri ? 'BAE6FD' : BORDER;
+
+      slide.addShape(pptx.ShapeType.roundRect, {
+        x: 0.5,
+        y: 0.32,
+        w: 9.0,
+        h: 1.98,
+        fill: { color: heroFill },
+        line: { color: heroBorder, width: 1 },
+      });
+
+      const heroTextW = imgData ? 5.65 : 8.5;
+      slide.addText(
+        normalizeThaiDigits(`${roleText}  ·  ${s.alignedSlo || data.weekLabel}  ·  ${s.durationMinutes} นาที`),
+        {
+          x: 0.72,
+          y: 0.44,
+          w: heroTextW,
+          h: 0.26,
+          fontFace: FONT,
+          fontSize: 10,
+          color: ACCENT,
+          bold: true,
+        }
+      );
+      slide.addText(normalizeThaiDigits(s.title), {
+        x: 0.72,
+        y: 0.74,
+        w: heroTextW,
+        h: 0.92,
+        fontFace: FONT,
+        fontSize: idx === 0 ? 24 : 21,
+        color: PRIMARY,
+        bold: true,
+        valign: 'top',
+      });
+      if (s.imageCaption || s.visualCue) {
+        slide.addText(normalizeThaiDigits(s.imageCaption || s.visualCue), {
+          x: 0.72,
+          y: 1.72,
+          w: heroTextW,
+          h: 0.44,
+          fontFace: FONT,
+          fontSize: 11,
+          color: MUTED,
+          valign: 'top',
+        });
+      }
+
+      if (imgData) {
+        slide.addImage({
+          data: imgData,
+          x: 6.56,
+          y: 0.44,
+          w: 2.76,
+          h: 1.74,
+          sizing: { type: 'cover', w: 2.76, h: 1.74 },
+        });
+      }
+
+      const cardBgs = isPastelTri ? [PASTEL_SKY, PASTEL_MINT, PASTEL_PINK] : [SURFACE, SURFACE, SURFACE];
+      const cardBorders = isPastelTri ? ['BAE6FD', 'A7F3D0', 'FBCFE8'] : [BORDER, BORDER, BORDER];
+      const cardAccents = isPastelTri ? ['0284C7', '059669', 'DB2777'] : [PRIMARY, ACCENT, PRIMARY];
+      const rawCards = s.bulletPoints.length > 0 ? s.bulletPoints.slice(0, 3) : [s.visualCue || 'ประเด็นสำคัญที่ 1', 'ประเด็นสำคัญที่ 2', 'ประเด็นสำคัญที่ 3'];
+      while (rawCards.length < 3) {
+        rawCards.push(`ประเด็นสำคัญที่ ${rawCards.length + 1}`);
+      }
+
+      rawCards.forEach((cardText, cIdx) => {
+        const cx = 0.5 + cIdx * 3.08;
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: cx,
+          y: 2.48,
+          w: 2.84,
+          h: 2.48,
+          fill: { color: cardBgs[cIdx] },
+          line: { color: cardBorders[cIdx], width: 1 },
+        });
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: cx + 0.16,
+          y: 2.64,
+          w: 0.52,
+          h: 0.34,
+          fill: { color: cardAccents[cIdx] },
+        });
+        slide.addText(`0${cIdx + 1}`, {
+          x: cx + 0.16,
+          y: 2.64,
+          w: 0.52,
+          h: 0.34,
+          fontFace: FONT,
+          fontSize: 11,
+          color: 'FFFFFF',
+          bold: true,
+          align: 'center',
+          valign: 'middle',
+        });
+        slide.addText(normalizeThaiDigits(cardText), {
+          x: cx + 0.16,
+          y: 3.1,
+          w: 2.52,
+          h: 1.72,
+          fontFace: FONT,
+          fontSize: Math.min(BODY_PT, 14),
+          color: TEXT,
+          valign: 'top',
+        });
+      });
+
+      addTemplateFooter(slide, s, isPremiumDark);
+    } else if (layout === 'split-left-right') {
+      // GOOGLE SITES BLUEPRINT: SPLIT LEFT / RIGHT (SWAPPABLE)
+      slide.background = { color: BG };
+      addStandardHeader(slide, s, normalizeThaiDigits(`${roleText}  ·  ${s.alignedSlo || data.weekLabel}  ·  ${s.durationMinutes} นาที`));
+
+      const imageOnRight = s.splitDirection === 'image-right';
+      const mediaX = imageOnRight ? 5.15 : 0.5;
+      const textX = imageOnRight ? 0.5 : 5.05;
+      const mediaW = 4.35;
+      const textW = 4.45;
+
+      // Media Column
+      slide.addShape(pptx.ShapeType.roundRect, {
+        x: mediaX,
+        y: 1.14,
+        w: mediaW,
+        h: 3.84,
+        fill: { color: isPastelTri ? PASTEL_SKY : SURFACE },
+        line: { color: isPastelTri ? 'BAE6FD' : BORDER, width: 1 },
+      });
+      if (imgData) {
+        slide.addImage({
+          data: imgData,
+          x: mediaX + 0.1,
+          y: 1.24,
+          w: mediaW - 0.2,
+          h: 3.24,
+          sizing: { type: 'cover', w: mediaW - 0.2, h: 3.24 },
+        });
+        slide.addText(
+          normalizeThaiDigits([s.imageCaption, s.imageCredit].filter(Boolean).join(' · ') || 'ภาพประกอบ CC0'),
+          {
+            x: mediaX + 0.12,
+            y: 4.56,
+            w: mediaW - 0.24,
+            h: 0.34,
+            fontFace: FONT,
+            fontSize: 9,
+            color: MUTED,
+            align: 'center',
+          }
+        );
+      } else {
+        slide.addText('ภาพประกอบ / AI Image Prompt', {
+          x: mediaX + 0.22,
+          y: 1.36,
+          w: mediaW - 0.44,
+          h: 0.34,
+          fontFace: FONT,
+          fontSize: 12,
+          color: PRIMARY,
+          bold: true,
+        });
+        slide.addText(
+          normalizeThaiDigits(s.aiImagePrompt || s.visualCue || 'ภาพประกอบสอดคล้องกับเนื้อหาหน้านี้'),
+          {
+            x: mediaX + 0.22,
+            y: 1.78,
+            w: mediaW - 0.44,
+            h: 2.15,
+            fontFace: FONT,
+            fontSize: 12.5,
+            color: TEXT,
+            valign: 'top',
+          }
+        );
+        if (s.cc0SearchKeywords || s.imageKeywords) {
+          slide.addText(
+            normalizeThaiDigits(`CC0 (Pexels/Pixabay): ${s.cc0SearchKeywords || s.imageKeywords}`),
+            {
+              x: mediaX + 0.22,
+              y: 4.05,
+              w: mediaW - 0.44,
+              h: 0.78,
+              fontFace: FONT,
+              fontSize: 10,
+              color: MUTED,
+              valign: 'top',
+            }
+          );
+        }
+      }
+
+      // Text Column
+      slide.addShape(pptx.ShapeType.roundRect, {
+        x: textX,
+        y: 1.14,
+        w: textW,
+        h: 3.84,
+        fill: { color: isPastelTri ? 'FFFFFF' : BG },
+        line: { color: isPastelTri ? 'A7F3D0' : BORDER, width: 1 },
+      });
+      const bulletRows = (s.bulletPoints.slice(0, 5).length > 0 ? s.bulletPoints.slice(0, 5) : [s.title]).map((bp) => ({
+        text: normalizeThaiDigits(bp),
+        options: { bullet: true, paraSpaceAfter: 9, color: TEXT },
+      }));
+      slide.addText(bulletRows, {
+        x: textX + 0.2,
+        y: 1.32,
+        w: textW - 0.4,
+        h: 3.48,
+        fontFace: FONT,
+        fontSize: Math.min(BODY_PT, 15),
+        valign: 'top',
+      });
+
+      addTemplateFooter(slide, s, isPremiumDark);
+    } else if (layout === 'timeline-steps') {
+      // GOOGLE SITES BLUEPRINT: TIMELINE / STEP-BY-STEP
+      slide.background = { color: BG };
+      addStandardHeader(slide, s, normalizeThaiDigits(`${roleText}  ·  ${s.alignedSlo || data.weekLabel}  ·  ${s.durationMinutes} นาที`));
+
+      const steps = s.bulletPoints.slice(0, 4);
+      while (steps.length < 3) {
+        steps.push(`ขั้นตอนที่ ${steps.length + 1}`);
+      }
+      const stepCount = steps.length;
+      const gap = 0.22;
+      const totalW = 9.0;
+      const cardW = (totalW - gap * (stepCount - 1)) / stepCount;
+
+      // Connecting line behind badges
+      slide.addShape(pptx.ShapeType.rect, {
+        x: 0.85,
+        y: 1.56,
+        w: 8.3,
+        h: 0.06,
+        fill: { color: isPastelTri ? PASTEL_MINT_BAR : ACCENT },
+      });
+
+      const stepFills = isPastelTri ? [PASTEL_SKY, PASTEL_MINT, PASTEL_PINK, PASTEL_SKY] : [SURFACE, SURFACE, SURFACE, SURFACE];
+      const stepBadges = isPastelTri ? ['0284C7', '059669', 'DB2777', '0284C7'] : [PRIMARY, ACCENT, PRIMARY, ACCENT];
+
+      steps.forEach((stepText, sIdx) => {
+        const sx = 0.5 + sIdx * (cardW + gap);
+        slide.addShape(pptx.ShapeType.ellipse, {
+          x: sx + cardW / 2 - 0.28,
+          y: 1.3,
+          w: 0.56,
+          h: 0.56,
+          fill: { color: stepBadges[sIdx % stepBadges.length] },
+        });
+        slide.addText(String(sIdx + 1), {
+          x: sx + cardW / 2 - 0.28,
+          y: 1.3,
+          w: 0.56,
+          h: 0.56,
+          fontFace: FONT,
+          fontSize: 13,
+          color: 'FFFFFF',
+          bold: true,
+          align: 'center',
+          valign: 'middle',
+        });
+
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: sx,
+          y: 2.04,
+          w: cardW,
+          h: 2.9,
+          fill: { color: stepFills[sIdx % stepFills.length] },
+          line: { color: BORDER, width: 0.75 },
+        });
+        slide.addText(`ขั้นตอนที่ ${sIdx + 1}`, {
+          x: sx + 0.14,
+          y: 2.18,
+          w: cardW - 0.28,
+          h: 0.3,
+          fontFace: FONT,
+          fontSize: 11.5,
+          color: stepBadges[sIdx % stepBadges.length],
+          bold: true,
+        });
+        slide.addText(normalizeThaiDigits(stepText), {
+          x: sx + 0.14,
+          y: 2.54,
+          w: cardW - 0.28,
+          h: 2.26,
+          fontFace: FONT,
+          fontSize: Math.min(BODY_PT, 13.5),
+          color: TEXT,
+          valign: 'top',
+        });
+      });
+
+      addTemplateFooter(slide, s, isPremiumDark);
+    } else if (layout === 'grid-gallery') {
+      // 7. IMAGE GALLERY + CAPTION (แกลเลอรีภาพประกอบ 2–3 ภาพพร้อมคำบรรยาย)
+      slide.background = { color: BG };
+      addStandardHeader(slide, s, normalizeThaiDigits(`${roleText}  ·  ${s.alignedSlo || data.weekLabel}  ·  ${s.durationMinutes} นาที`));
+
+      const gallerySlots = [0, 1, 2].map((gIdx) => {
+        const gItem = s.galleryItems?.[gIdx];
+        const gImg =
+          galleryImageDataMap.get(`${s.id}::${gIdx}`) ||
+          (gIdx === 0 ? imgData : undefined);
+        const caption =
+          gItem?.caption ||
+          (gIdx === 0
+            ? s.imageCaption || s.bulletPoints[0] || 'ภาพประกอบที่ 1'
+            : s.bulletPoints[gIdx] || `คำบรรยายภาพที่ ${gIdx + 1}`);
+        return { img: gImg, caption };
+      });
+      const hasMultiGallery =
+        Boolean(s.galleryItems && s.galleryItems.some((item) => Boolean(item?.url || item?.caption))) ||
+        gallerySlots.filter((g) => Boolean(g.img)).length >= 2;
+
+      if (hasMultiGallery) {
+        const gap = 0.22;
+        const cardW = (9.0 - gap * 2) / 3;
+        const cardBgs = isPastelTri ? [PASTEL_SKY, PASTEL_MINT, PASTEL_PINK] : [CARD_BG, CARD_BG, CARD_BG];
+        gallerySlots.forEach((slot, gIdx) => {
+          const gx = 0.5 + gIdx * (cardW + gap);
+          slide.addShape(pptx.ShapeType.roundRect, {
+            x: gx,
+            y: 1.14,
+            w: cardW,
+            h: 3.1,
+            fill: { color: cardBgs[gIdx] },
+            line: { color: BORDER, width: 0.85 },
+          });
+          if (slot.img) {
+            slide.addImage({
+              data: slot.img,
+              x: gx + 0.08,
+              y: 1.22,
+              w: cardW - 0.16,
+              h: 2.02,
+              sizing: { type: 'cover', w: cardW - 0.16, h: 2.02 },
+            });
+          } else {
+            slide.addShape(pptx.ShapeType.roundRect, {
+              x: gx + 0.08,
+              y: 1.22,
+              w: cardW - 0.16,
+              h: 2.02,
+              fill: { color: SURFACE },
+              line: { color: BORDER, width: 0.6 },
+            });
+            slide.addText(`ภาพประกอบ ${gIdx + 1}`, {
+              x: gx + 0.12,
+              y: 1.85,
+              w: cardW - 0.24,
+              h: 0.7,
+              fontFace: FONT,
+              fontSize: 12,
+              color: MUTED,
+              align: 'center',
+              valign: 'middle',
+            });
+          }
+          slide.addText(normalizeThaiDigits(slot.caption), {
+            x: gx + 0.12,
+            y: 3.32,
+            w: cardW - 0.24,
+            h: 0.84,
+            fontFace: FONT,
+            fontSize: 11.5,
+            color: TEXT,
+            valign: 'top',
+          });
+        });
+
+        // Bottom caption strip
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: 0.5,
+          y: 4.38,
+          w: 9.0,
+          h: 0.62,
+          fill: { color: SURFACE },
+          line: { color: BORDER, width: 0.75 },
+        });
+        slide.addText(
+          normalizeThaiDigits(s.subtitle || s.bulletPoints.slice(0, 2).join('  ·  ') || s.visualCue || s.title),
+          {
+            x: 0.68,
+            y: 4.46,
+            w: 8.64,
+            h: 0.46,
+            fontFace: FONT,
+            fontSize: 11.5,
+            color: TEXT,
+            valign: 'middle',
+          }
+        );
+      } else {
+        // Legacy fallback: main image + prompt/CC0 tiles + bottom summary
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: 0.5,
+          y: 1.12,
+          w: 4.55,
+          h: 2.38,
+          fill: { color: isPastelTri ? PASTEL_SKY : SURFACE },
+          line: { color: BORDER, width: 0.75 },
+        });
+        if (imgData) {
+          slide.addImage({
+            data: imgData,
+            x: 0.58,
+            y: 1.2,
+            w: 4.39,
+            h: 1.92,
+            sizing: { type: 'cover', w: 4.39, h: 1.92 },
+          });
+          slide.addText(normalizeThaiDigits(s.imageCaption || s.imageCredit || 'ภาพประกอบหลัก (CC0)'), {
+            x: 0.62,
+            y: 3.16,
+            w: 4.3,
+            h: 0.28,
+            fontFace: FONT,
+            fontSize: 9,
+            color: MUTED,
+          });
+        } else {
+          slide.addText(normalizeThaiDigits(s.visualCue || 'พื้นที่ภาพประกอบหลัก 16:9'), {
+            x: 0.7,
+            y: 1.35,
+            w: 4.15,
+            h: 1.9,
+            fontFace: FONT,
+            fontSize: 13,
+            color: PRIMARY,
+            valign: 'middle',
+            align: 'center',
+          });
+        }
+
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: 5.25,
+          y: 1.12,
+          w: 4.25,
+          h: 1.12,
+          fill: { color: isPastelTri ? PASTEL_MINT : SURFACE },
+          line: { color: BORDER, width: 0.75 },
+        });
+        slide.addText('AI Image Prompt', {
+          x: 5.4,
+          y: 1.2,
+          w: 3.95,
+          h: 0.26,
+          fontFace: FONT,
+          fontSize: 10.5,
+          color: PRIMARY,
+          bold: true,
+        });
+        slide.addText(normalizeThaiDigits(s.aiImagePrompt || s.visualCue || 'Clean educational flat illustration'), {
+          x: 5.4,
+          y: 1.48,
+          w: 3.95,
+          h: 0.68,
+          fontFace: FONT,
+          fontSize: 10,
+          color: TEXT,
+          valign: 'top',
+        });
+
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: 5.25,
+          y: 2.38,
+          w: 4.25,
+          h: 1.12,
+          fill: { color: isPastelTri ? PASTEL_PINK : SURFACE },
+          line: { color: BORDER, width: 0.75 },
+        });
+        slide.addText('CC0 Keywords (Pexels / Pixabay)', {
+          x: 5.4,
+          y: 2.46,
+          w: 3.95,
+          h: 0.26,
+          fontFace: FONT,
+          fontSize: 10.5,
+          color: ACCENT,
+          bold: true,
+        });
+        slide.addText(normalizeThaiDigits(s.cc0SearchKeywords || s.imageKeywords || 'education, modern classroom, infographic'), {
+          x: 5.4,
+          y: 2.74,
+          w: 3.95,
+          h: 0.68,
+          fontFace: FONT,
+          fontSize: 10.5,
+          color: TEXT,
+          valign: 'top',
+        });
+
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: 0.5,
+          y: 3.66,
+          w: 9.0,
+          h: 1.34,
+          fill: { color: isPastelTri ? 'FFFFFF' : SURFACE },
+          line: { color: isPastelTri ? 'BAE6FD' : BORDER, width: 1 },
+        });
+        slide.addText('สรุปสาระสำคัญประกอบภาพ (Summary)', {
+          x: 0.68,
+          y: 3.74,
+          w: 8.64,
+          h: 0.28,
+          fontFace: FONT,
+          fontSize: 11.5,
+          color: PRIMARY,
+          bold: true,
+        });
+        const summaryRows = (s.bulletPoints.slice(0, 3).length > 0 ? s.bulletPoints.slice(0, 3) : [s.title]).map((bp) => ({
+          text: normalizeThaiDigits(bp),
+          options: { bullet: true, paraSpaceAfter: 4, color: TEXT },
+        }));
+        slide.addText(summaryRows, {
+          x: 0.68,
+          y: 4.04,
+          w: 8.64,
+          h: 0.9,
+          fontFace: FONT,
+          fontSize: 12.5,
+          valign: 'top',
+        });
+      }
+
+      addTemplateFooter(slide, s, isPremiumDark);
+    } else if (layout === 'title') {
       // TITLE / COVER / CLOSING SLIDE
       if (templateId === 'academic-obe') {
         // White clean cover with top-left course pill + amber/blue framed right photo
@@ -1753,51 +2902,80 @@ export async function buildSlidesPptxBlob(
 
       addTemplateFooter(slide, s, false);
     } else if (layout === 'big-stat') {
-      // BIG STAT / QUOTE FOCAL LAYOUT (headings unchanged, body = 16pt)
+      // 6. BIG NUMBER / STAT FOCUS (supports 1 or 2 highlight stats)
       slide.background = { color: BG };
       addStandardHeader(slide, s, phaseLabel);
 
       const isAcademic = templateId === 'academic-obe';
-      // Big Stat Highlight Box
-      slide.addShape(pptx.ShapeType.roundRect, {
-        x: 0.5,
-        y: 1.15,
-        w: 4.2,
-        h: isAcademic ? 3.85 : 1.78,
-        fill: { color: isAcademic ? SURFACE : PRIMARY },
-        line: isAcademic ? { color: 'BAE6FD', width: 1 } : undefined,
-      });
-      slide.addText(normalizeThaiDigits(s.bigStatValue || '100%'), {
-        x: 0.7,
-        y: isAcademic ? 1.85 : 1.26,
-        w: 3.8,
-        h: 0.95,
-        fontFace: FONT,
-        fontSize: 38,
-        color: isAcademic ? PRIMARY : 'FFFFFF',
-        bold: true,
-        align: 'center',
-      });
-      slide.addText(normalizeThaiDigits(s.bigStatLabel || s.sectionTag), {
-        x: 0.7,
-        y: isAcademic ? 2.9 : 2.24,
-        w: 3.8,
-        h: 0.7,
-        fontFace: FONT,
-        fontSize: 13,
-        color: isAcademic ? TEXT : 'E0F2FE',
-        bold: isAcademic,
-        align: 'center',
-      });
+      const hasSecondStat = Boolean(s.bigStatValue2?.trim());
 
-      if (isAcademic) {
-        // Right rounded explanation card (like PDF 1 p.5)
+      if (hasSecondStat) {
+        // Two stacked big-stat cards on the left + explanation card on the right
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: 0.5,
+          y: 1.15,
+          w: 4.2,
+          h: 1.82,
+          fill: { color: isPastelTri ? PASTEL_SKY : PRIMARY },
+        });
+        slide.addText(normalizeThaiDigits(s.bigStatValue || '100%'), {
+          x: 0.7,
+          y: 1.28,
+          w: 3.8,
+          h: 0.88,
+          fontFace: FONT,
+          fontSize: 36,
+          color: isPastelTri ? PRIMARY : 'FFFFFF',
+          bold: true,
+          align: 'center',
+        });
+        slide.addText(normalizeThaiDigits(s.bigStatLabel || s.sectionTag), {
+          x: 0.7,
+          y: 2.22,
+          w: 3.8,
+          h: 0.6,
+          fontFace: FONT,
+          fontSize: 12.5,
+          color: isPastelTri ? TEXT : 'E0F2FE',
+          align: 'center',
+        });
+
+        slide.addShape(pptx.ShapeType.roundRect, {
+          x: 0.5,
+          y: 3.16,
+          w: 4.2,
+          h: 1.82,
+          fill: { color: isPastelTri ? PASTEL_MINT : SURFACE },
+          line: { color: BORDER, width: 1 },
+        });
+        slide.addText(normalizeThaiDigits(s.bigStatValue2 || ''), {
+          x: 0.7,
+          y: 3.28,
+          w: 3.8,
+          h: 0.88,
+          fontFace: FONT,
+          fontSize: 34,
+          color: isPremiumDark ? ACCENT : PRIMARY,
+          bold: true,
+          align: 'center',
+        });
+        slide.addText(normalizeThaiDigits(s.bigStatLabel2 || 'ตัวชี้วัดรอง'), {
+          x: 0.7,
+          y: 4.22,
+          w: 3.8,
+          h: 0.6,
+          fontFace: FONT,
+          fontSize: 12.5,
+          color: TEXT,
+          align: 'center',
+        });
+
         slide.addShape(pptx.ShapeType.roundRect, {
           x: 5.0,
           y: 1.15,
           w: 4.5,
-          h: 3.85,
-          fill: { color: 'FFFFFF' },
+          h: 3.84,
+          fill: { color: CARD_BG },
           line: { color: BORDER, width: 1 },
         });
         const bulletRows = s.bulletPoints.slice(0, 4).map((bp) => ({
@@ -1806,101 +2984,166 @@ export async function buildSlidesPptxBlob(
         }));
         slide.addText(bulletRows.length > 0 ? bulletRows : [{ text: normalizeThaiDigits(s.visualCue) }], {
           x: 5.25,
-          y: 1.42,
+          y: 1.4,
           w: 4.0,
           h: 3.35,
           fontFace: FONT,
-          fontSize: BODY_PT,
+          fontSize: Math.min(BODY_PT, 15),
           valign: 'top',
         });
       } else {
-        // Supporting bullets below big stat (16pt)
-        const bulletRows = s.bulletPoints.slice(0, 4).map((bp) => ({
-          text: normalizeThaiDigits(bp),
-          options: { bullet: true, paraSpaceAfter: 6, color: TEXT },
-        }));
-        slide.addText(bulletRows, {
+        // Single Big Stat Highlight Box
+        slide.addShape(pptx.ShapeType.roundRect, {
           x: 0.5,
-          y: 3.05,
+          y: 1.15,
           w: 4.2,
-          h: 2.02,
+          h: isAcademic ? 3.85 : 1.78,
+          fill: { color: isAcademic ? SURFACE : PRIMARY },
+          line: isAcademic ? { color: 'BAE6FD', width: 1 } : undefined,
+        });
+        slide.addText(normalizeThaiDigits(s.bigStatValue || '100%'), {
+          x: 0.7,
+          y: isAcademic ? 1.85 : 1.26,
+          w: 3.8,
+          h: 0.95,
           fontFace: FONT,
-          fontSize: BODY_PT,
-          valign: 'top',
+          fontSize: 38,
+          color: isAcademic ? PRIMARY : 'FFFFFF',
+          bold: true,
+          align: 'center',
+        });
+        slide.addText(normalizeThaiDigits(s.bigStatLabel || s.sectionTag), {
+          x: 0.7,
+          y: isAcademic ? 2.9 : 2.24,
+          w: 3.8,
+          h: 0.7,
+          fontFace: FONT,
+          fontSize: 13,
+          color: isAcademic ? TEXT : 'E0F2FE',
+          bold: isAcademic,
+          align: 'center',
         });
 
-        // Right Image or Visual Card
-        if (imgData) {
+        if (isAcademic) {
           slide.addShape(pptx.ShapeType.roundRect, {
             x: 5.0,
             y: 1.15,
             w: 4.5,
-            h: 3.88,
-            fill: { color: SURFACE },
-            line: { color: BORDER, width: 0.75 },
-          });
-          slide.addImage({
-            data: imgData,
-            x: 5.08,
-            y: 1.23,
-            w: 4.34,
-            h: 3.36,
-            sizing: { type: 'cover', w: 4.34, h: 3.36 },
-          });
-          slide.addText(
-            normalizeThaiDigits([s.imageCaption, s.imageCredit].filter(Boolean).join(' · ')),
-            {
-              x: 5.12,
-              y: 4.64,
-              w: 4.26,
-              h: 0.32,
-              fontFace: FONT,
-              fontSize: 8.5,
-              color: MUTED,
-              align: 'right',
-            }
-          );
-        } else {
-          slide.addShape(pptx.ShapeType.roundRect, {
-            x: 5.0,
-            y: 1.15,
-            w: 4.5,
-            h: 3.88,
-            fill: { color: SURFACE },
+            h: 3.85,
+            fill: { color: CARD_BG },
             line: { color: BORDER, width: 1 },
           });
-          slide.addText(normalizeThaiDigits(s.visualCue), {
+          const bulletRows = s.bulletPoints.slice(0, 4).map((bp) => ({
+            text: normalizeThaiDigits(bp),
+            options: { bullet: true, paraSpaceAfter: 8, color: TEXT },
+          }));
+          slide.addText(bulletRows.length > 0 ? bulletRows : [{ text: normalizeThaiDigits(s.visualCue) }], {
             x: 5.25,
-            y: 1.4,
+            y: 1.42,
             w: 4.0,
             h: 3.35,
             fontFace: FONT,
             fontSize: BODY_PT,
-            color: TEXT,
-            valign: 'middle',
-            align: 'center',
+            valign: 'top',
           });
+        } else {
+          const bulletRows = s.bulletPoints.slice(0, 4).map((bp) => ({
+            text: normalizeThaiDigits(bp),
+            options: { bullet: true, paraSpaceAfter: 6, color: TEXT },
+          }));
+          slide.addText(bulletRows, {
+            x: 0.5,
+            y: 3.05,
+            w: 4.2,
+            h: 2.02,
+            fontFace: FONT,
+            fontSize: BODY_PT,
+            valign: 'top',
+          });
+
+          if (imgData) {
+            slide.addShape(pptx.ShapeType.roundRect, {
+              x: 5.0,
+              y: 1.15,
+              w: 4.5,
+              h: 3.88,
+              fill: { color: SURFACE },
+              line: { color: BORDER, width: 0.75 },
+            });
+            slide.addImage({
+              data: imgData,
+              x: 5.08,
+              y: 1.23,
+              w: 4.34,
+              h: 3.36,
+              sizing: { type: 'cover', w: 4.34, h: 3.36 },
+            });
+            slide.addText(
+              normalizeThaiDigits([s.imageCaption, s.imageCredit].filter(Boolean).join(' · ')),
+              {
+                x: 5.12,
+                y: 4.64,
+                w: 4.26,
+                h: 0.32,
+                fontFace: FONT,
+                fontSize: 8.5,
+                color: MUTED,
+                align: 'right',
+              }
+            );
+          } else {
+            slide.addShape(pptx.ShapeType.roundRect, {
+              x: 5.0,
+              y: 1.15,
+              w: 4.5,
+              h: 3.88,
+              fill: { color: SURFACE },
+              line: { color: BORDER, width: 1 },
+            });
+            slide.addText(normalizeThaiDigits(s.visualCue), {
+              x: 5.25,
+              y: 1.4,
+              w: 4.0,
+              h: 3.35,
+              fontFace: FONT,
+              fontSize: BODY_PT,
+              color: TEXT,
+              valign: 'middle',
+              align: 'center',
+            });
+          }
         }
       }
 
-      addTemplateFooter(slide, s, false);
+      addTemplateFooter(slide, s, isPremiumDark);
     } else if (layout === 'comparison-table') {
-      // COMPARISON TABLE LAYOUT (headers unchanged, reading body text = 16pt)
+      // 8. COMPARISON TABLE LAYOUT (2-column Pros/Cons or structured table)
       slide.background = { color: BG };
       addStandardHeader(slide, s, phaseLabel);
 
+      const isQaSlide = s.slideRole === 'questions';
       const headers =
         s.tableHeaders && s.tableHeaders.length >= 2
           ? s.tableHeaders
-          : ['ประเด็นเปรียบเทียบ', 'แนวทางที่ 1', 'แนวทางที่ 2'];
+          : isQaSlide
+            ? ['คำถามท้ายบท (Questions)', 'คำตอบ / เฉลย (Answers)']
+            : ['ประเด็นเปรียบเทียบ', 'ข้อดี / หลังปรับปรุง', 'ข้อจำกัด / ก่อนปรับปรุง'];
       const rawRows =
         s.tableRows && s.tableRows.length > 0
           ? s.tableRows
-          : s.bulletPoints.slice(0, 4).map((bp, rIdx) => [
-              `ประเด็นที่ ${rIdx + 1}`,
-              bp,
-              'ประยุกต์ใช้ในงานจริง',
-            ]);
+          : isQaSlide
+            ? s.bulletPoints.slice(0, 3).map((bp, rIdx) => {
+                const parts = bp.split(/—\s*คำตอบ[:：]?|\|\s*คำตอบ[:：]?/i);
+                return [
+                  (parts[0] || `ข้อที่ ${rIdx + 1}: ${bp}`).trim(),
+                  (parts[1] || 'แนวคำตอบตามประเด็นหลักของบทเรียน').trim(),
+                ];
+              })
+            : s.bulletPoints.slice(0, 4).map((bp, rIdx) => [
+                `ประเด็นที่ ${rIdx + 1}`,
+                bp,
+                'ประยุกต์ใช้ในงานจริง',
+              ]);
 
       const tableRows: PptxGenJS.TableRow[] = [
         headers.map((h) => ({
@@ -1916,13 +3159,17 @@ export async function buildSlidesPptxBlob(
         })),
         ...rawRows.slice(0, 4).map((row, rIdx) =>
           headers.map((_, cIdx) => ({
-            text: normalizeThaiDigits(row[cIdx] || '—'),
+            text: normalizeThaiDigits(
+              isQaSlide
+                ? `${cIdx === 0 ? `Q${rIdx + 1}: ` : `A${rIdx + 1}: `}${row[cIdx] || '—'}`
+                : row[cIdx] || '—'
+            ),
             options: {
               color: TEXT,
-              fill: { color: rIdx % 2 === 0 ? 'FFFFFF' : SURFACE },
+              fill: { color: rIdx % 2 === 0 ? CARD_BG : SURFACE },
               fontFace: FONT,
-              fontSize: BODY_PT,
-              bold: cIdx === 0,
+              fontSize: Math.min(BODY_PT, 13.5),
+              bold: cIdx === 0 && !isQaSlide,
               margin: 4,
             },
           }))
@@ -1937,7 +3184,7 @@ export async function buildSlidesPptxBlob(
         valign: 'middle',
       });
 
-      if (s.bulletPoints.length > 0) {
+      if (!isQaSlide && s.bulletPoints.length > 0) {
         slide.addText(
           normalizeThaiDigits(`สรุปสำคัญ: ${s.bulletPoints.slice(0, 2).join('  |  ')}`),
           {
@@ -1946,14 +3193,14 @@ export async function buildSlidesPptxBlob(
             w: 9.0,
             h: 0.58,
             fontFace: FONT,
-            fontSize: BODY_PT,
-            color: PRIMARY,
+            fontSize: Math.min(BODY_PT, 14.5),
+            color: isPremiumDark ? ACCENT : PRIMARY,
             bold: true,
           }
         );
       }
 
-      addTemplateFooter(slide, s, false);
+      addTemplateFooter(slide, s, isPremiumDark);
     } else {
       // TWO-COLUMN (DEFAULT): 16pt BODY TEXT + CC0 PHOTO (Corporate Gray flips image left / text right)
       slide.background = { color: BG };
@@ -2081,8 +3328,14 @@ export async function buildSlidesPptxBlob(
       addTemplateFooter(slide, s, false);
     }
 
-    if (s.speakerNotes) {
-      slide.addNotes(normalizeThaiDigits(s.speakerNotes));
+    const extraNotes: string[] = [];
+    if (s.speakerNotes) extraNotes.push(s.speakerNotes);
+    if (s.aiImagePrompt) extraNotes.push(`AI Image Prompt: ${s.aiImagePrompt}`);
+    if (s.cc0SearchKeywords || s.imageKeywords) {
+      extraNotes.push(`CC0 Search Keywords (Pexels/Pixabay): ${s.cc0SearchKeywords || s.imageKeywords}`);
+    }
+    if (extraNotes.length > 0) {
+      slide.addNotes(normalizeThaiDigits(extraNotes.join('\n\n')));
     }
   }
 
@@ -2221,57 +3474,163 @@ export function buildStage9Export(data: Stage9ActivityData, courseLabel: string)
   html: string;
   markdown: string;
 } {
-  const rubricRows = data.rubric
+  const fallback = createBus22667Stage9TemplateData(data.weekNumber || 2);
+  const formative = data.formativeTask || fallback.formativeTask!;
+  const summative = data.summativeTask || fallback.summativeTask!;
+  const diagramNodes =
+    formative.diagramNodes && formative.diagramNodes.length > 0
+      ? formative.diagramNodes
+      : fallback.formativeTask!.diagramNodes!;
+  const compTable =
+    summative.comparisonTable && summative.comparisonTable.rows.length > 0
+      ? summative.comparisonTable
+      : fallback.summativeTask!.comparisonTable!;
+
+  const weekPad = String(data.weekNumber || 2).padStart(2, '0');
+  const headerTitle = data.documentHeaderTitle || 'กิจกรรมการเรียนรู้';
+  const weekSubtitle = data.documentWeekSubtitle || `สัปดาห์ ${weekPad}: ${data.topicTitle}`;
+  const copyNote = data.documentCopyNote || 'สำเนาเฉพาะส่วนจากชุดเอกสารรายสัปดาห์';
+  const sourceSection = data.documentSourceSection || 'เปิดเอกสารต้นฉบับ: Section 4';
+
+  const diagramCellsHtml = diagramNodes
     .map(
-      (r) =>
-        `<tr>
-          <td><strong>${escapeHtml(r.criterion)}</strong><br/>${escapeHtml(r.sloCode)} (${r.weightPoints} คะแนน)</td>
-          <td>${escapeHtml(r.excellent)}</td>
-          <td>${escapeHtml(r.good)}</td>
-          <td>${escapeHtml(r.fair)}</td>
-          <td>${escapeHtml(r.needsImprovement)}</td>
-        </tr>`
+      (node) => `
+      <td style="width:${Math.floor(100 / Math.max(1, diagramNodes.length))}%;background:#f8fafc;border:1.5pt solid #3b82f6;padding:8pt;vertical-align:top;">
+        <div style="font-weight:bold;color:#1d4ed8;font-size:13pt;">ขั้นตอนที่ ${escapeHtml(node.stepNumber)}: ${escapeHtml(node.title)}</div>
+        <div style="font-weight:bold;color:#334155;font-size:12pt;margin-top:2pt;">${escapeHtml(node.subtitle)}</div>
+        <div style="color:#0f172a;font-size:12pt;margin-top:4pt;">${escapeHtml(node.detail)}</div>
+      </td>`
+    )
+    .join('');
+
+  const compHeaderHtml = compTable.headers
+    .map((h) => `<th style="background:#0f172a;color:#ffffff;font-weight:bold;">${escapeHtml(h)}</th>`)
+    .join('');
+
+  const compRowsHtml = compTable.rows
+    .map(
+      (row) =>
+        `<tr>${row
+          .map(
+            (cell, cIdx) =>
+              `<td style="${cIdx === 0 ? 'font-weight:bold;background:#f8fafc;' : ''}">${escapeHtml(cell)}</td>`
+          )
+          .join('')}</tr>`
     )
     .join('');
 
   const bodyHtml = `
-    <p class="meta">รูปแบบ: ${escapeHtml(data.activityType)} · การจัดกลุ่ม: ${escapeHtml(data.groupMode)} · ระยะเวลา: ${data.durationMinutes} นาที · SLO: ${escapeHtml(data.alignedSloCodes.join(', '))}</p>
-    <h2>โจทย์ / สถานการณ์กิจกรรม</h2>
-    <p class="body-para">${escapeHtml(data.scenarioOrPrompt)}</p>
-    <h2>ขั้นตอนดำเนินกิจกรรม</h2>
-    <ol>${data.stepByStepInstructions.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ol>
-    <h2>ใบงานแม่แบบ (Worksheet Template)</h2>
-    ${markdownToSimpleHtml(data.worksheetTemplateMarkdown)}
-    <h2>เกณฑ์การให้คะแนน (Scoring Rubric)</h2>
-    <table><thead><tr><th>เกณฑ์ / SLO / คะแนน</th><th>ดีเยี่ยม (4)</th><th>ดี (3)</th><th>พอใช้ (2)</th><th>ควรปรับปรุง (1)</th></tr></thead><tbody>${rubricRows}</tbody></table>
+    <p style="margin:0 0 2pt 0;text-indent:0;">${escapeHtml(copyNote)}</p>
+    <p style="margin:0 0 14pt 0;text-indent:0;color:#1d4ed8;text-decoration:underline;">${escapeHtml(sourceSection)}</p>
+
+    <h2>Formative | ${escapeHtml(formative.title)}</h2>
+    <p style="margin:0 0 4pt 0;text-indent:0;">
+      น้ำหนักกิจกรรมทดลอง: <strong>${escapeHtml(formative.trialWeight)}</strong> |
+      Bloom: <strong>${escapeHtml(formative.bloomLevel)}</strong> |
+      ระดับ: <strong>${escapeHtml(formative.difficultyLevel)}</strong> |
+      รูปแบบ: <strong>${escapeHtml(formative.formatType)}</strong> |
+      <strong>${escapeHtml(formative.sloCode)}</strong>
+    </p>
+    <p style="margin:0 0 4pt 0;text-indent:0;"><strong>ชิ้นงาน:</strong> ${escapeHtml(formative.deliverableText)}</p>
+    <p style="margin:0 0 6pt 0;text-indent:0;"><strong>เกณฑ์:</strong> ${escapeHtml(formative.criterionTitle || 'ความถูกต้องของประเด็นและหลักฐาน')}</p>
+    <p style="margin:0 0 2pt 0;text-indent:0;"><strong>4</strong> ${escapeHtml(formative.scale4)}</p>
+    <p style="margin:0 0 2pt 0;text-indent:0;"><strong>3</strong> ${escapeHtml(formative.scale3)}</p>
+    <p style="margin:0 0 2pt 0;text-indent:0;"><strong>2</strong> ${escapeHtml(formative.scale2)}</p>
+    <p style="margin:0 0 10pt 0;text-indent:0;"><strong>1</strong> ${escapeHtml(formative.scale1)}</p>
+
+    <h3>แผนผังสั้น (Visual Diagram — ${escapeHtml(formative.sloCode)})</h3>
+    <table>
+      <tbody>
+        <tr>${diagramCellsHtml}</tr>
+      </tbody>
+    </table>
+
+    <h3>ตารางเกณฑ์การประเมิน Formative (${escapeHtml(formative.sloCode)})</h3>
+    <table>
+      <thead>
+        <tr><th style="width:18%;">ระดับคะแนน</th><th>คำอธิบายเกณฑ์การประเมิน (${escapeHtml(formative.criterionTitle || 'ความถูกต้องของประเด็นและหลักฐาน')})</th></tr>
+      </thead>
+      <tbody>
+        <tr><td style="text-align:center;font-weight:bold;">4</td><td>${escapeHtml(formative.scale4)}</td></tr>
+        <tr><td style="text-align:center;font-weight:bold;">3</td><td>${escapeHtml(formative.scale3)}</td></tr>
+        <tr><td style="text-align:center;font-weight:bold;">2</td><td>${escapeHtml(formative.scale2)}</td></tr>
+        <tr><td style="text-align:center;font-weight:bold;">1</td><td>${escapeHtml(formative.scale1)}</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Summative | ${escapeHtml(summative.title)}</h2>
+    <p style="margin:0 0 4pt 0;text-indent:0;">
+      น้ำหนักกิจกรรมทดลอง: <strong>${escapeHtml(summative.trialWeight)}</strong> |
+      Bloom: <strong>${escapeHtml(summative.bloomLevel)}</strong> |
+      ระดับ: <strong>${escapeHtml(summative.difficultyLevel)}</strong> |
+      รูปแบบ: <strong>${escapeHtml(summative.formatType)}</strong> |
+      <strong>${escapeHtml(summative.sloCode)}</strong>
+    </p>
+    <p style="margin:0 0 4pt 0;text-indent:0;"><strong>ชิ้นงาน:</strong> ${escapeHtml(summative.deliverableText)}</p>
+    ${summative.weightDisclaimer ? `<p style="margin:0 0 6pt 0;text-indent:0;">${escapeHtml(summative.weightDisclaimer)}</p>` : ''}
+    <p style="margin:0 0 2pt 0;text-indent:0;"><strong>4</strong> ${escapeHtml(summative.scale4)}</p>
+    <p style="margin:0 0 2pt 0;text-indent:0;"><strong>3</strong> ${escapeHtml(summative.scale3)}</p>
+    <p style="margin:0 0 2pt 0;text-indent:0;"><strong>2</strong> ${escapeHtml(summative.scale2)}</p>
+    <p style="margin:0 0 10pt 0;text-indent:0;"><strong>1</strong> ${escapeHtml(summative.scale1)}</p>
+
+    <h3>${escapeHtml(compTable.caption || 'ตารางเปรียบเทียบทางเลือก (Summative Deliverable)')}</h3>
+    <table>
+      <thead><tr>${compHeaderHtml}</tr></thead>
+      <tbody>${compRowsHtml}</tbody>
+    </table>
+    ${compTable.summaryRecommendation ? `<p style="margin:6pt 0 10pt 0;text-indent:0;"><strong>สรุปข้อเสนอแนะ:</strong> ${escapeHtml(compTable.summaryRecommendation)}</p>` : ''}
+
+    <h3>ตารางเกณฑ์การประเมิน Summative (${escapeHtml(summative.sloCode)})</h3>
+    <table>
+      <thead>
+        <tr><th style="width:18%;">ระดับคะแนน</th><th>คำอธิบายเกณฑ์การประเมิน</th></tr>
+      </thead>
+      <tbody>
+        <tr><td style="text-align:center;font-weight:bold;">4</td><td>${escapeHtml(summative.scale4)}</td></tr>
+        <tr><td style="text-align:center;font-weight:bold;">3</td><td>${escapeHtml(summative.scale3)}</td></tr>
+        <tr><td style="text-align:center;font-weight:bold;">2</td><td>${escapeHtml(summative.scale2)}</td></tr>
+        <tr><td style="text-align:center;font-weight:bold;">1</td><td>${escapeHtml(summative.scale1)}</td></tr>
+      </tbody>
+    </table>
   `;
 
   const md = [
-    `# กิจกรรมรายสัปดาห์ — ${data.activityTitle} (${data.weekLabel})`,
-    `**รายวิชา:** ${courseLabel} | **รูปแบบ:** ${data.activityType} | **กลุ่ม:** ${data.groupMode} | **เวลา:** ${data.durationMinutes} นาที`,
+    `# ${headerTitle}`,
+    `## ${weekSubtitle}`,
+    copyNote,
+    sourceSection,
     '',
-    '## โจทย์กิจกรรม',
-    data.scenarioOrPrompt,
+    `## Formative | ${formative.title}`,
+    `น้ำหนักกิจกรรมทดลอง: ${formative.trialWeight} | Bloom: ${formative.bloomLevel} | ระดับ: ${formative.difficultyLevel} | รูปแบบ: ${formative.formatType} | ${formative.sloCode}`,
+    `ชิ้นงาน: ${formative.deliverableText}`,
+    `เกณฑ์: ${formative.criterionTitle || 'ความถูกต้องของประเด็นและหลักฐาน'}`,
+    `4 ${formative.scale4}`,
+    `3 ${formative.scale3}`,
+    `2 ${formative.scale2}`,
+    `1 ${formative.scale1}`,
     '',
-    '## ขั้นตอนการดำเนินกิจกรรม',
-    ...data.stepByStepInstructions.map((s, i) => `${i + 1}. ${s}`),
+    '### แผนผังสั้น (Formative Visual Diagram)',
+    ...diagramNodes.map((n) => `- **[${n.stepNumber}] ${n.title} (${n.subtitle}):** ${n.detail}`),
     '',
-    '## ใบงานแม่แบบ (Worksheet Template)',
-    data.worksheetTemplateMarkdown,
+    `## Summative | ${summative.title}`,
+    `น้ำหนักกิจกรรมทดลอง: ${summative.trialWeight} | Bloom: ${summative.bloomLevel} | ระดับ: ${summative.difficultyLevel} | รูปแบบ: ${summative.formatType} | ${summative.sloCode}`,
+    `ชิ้นงาน: ${summative.deliverableText}`,
+    summative.weightDisclaimer || '',
+    `4 ${summative.scale4}`,
+    `3 ${summative.scale3}`,
+    `2 ${summative.scale2}`,
+    `1 ${summative.scale1}`,
     '',
-    '## เกณฑ์การให้คะแนน (Scoring Rubric)',
-    '| เกณฑ์ (SLO / คะแนน) | ดีเยี่ยม | ดี | พอใช้ | ควรปรับปรุง |',
-    '|---|---|---|---|---|',
-    ...data.rubric.map(
-      (r) =>
-        `| ${r.criterion} (${r.sloCode}, ${r.weightPoints} คะแนน) | ${r.excellent} | ${r.good} | ${r.fair} | ${r.needsImprovement} |`
-    ),
+    `### ${compTable.caption}`,
+    `| ${compTable.headers.join(' | ')} |`,
+    `| ${compTable.headers.map(() => '---').join(' | ')} |`,
+    ...compTable.rows.map((r) => `| ${r.join(' | ')} |`),
   ].join('\n');
 
   return {
     html: buildThaiA4WordHtml({
-      title: `กิจกรรม Active Learning และใบงาน — ${data.weekLabel}`,
-      subtitle: data.activityTitle,
+      title: headerTitle,
+      subtitle: weekSubtitle,
       courseLabel,
       bodyHtml,
     }),
@@ -2283,54 +3642,347 @@ export function buildStage10Export(data: Stage10VideoPackageData, courseLabel: s
   html: string;
   markdown: string;
 } {
+  const weekPad = String(data.weekNumber || 1).padStart(2, '0');
+  const labelToken = (courseLabel || '').trim().split(/\s+/)[0] || '';
+  const courseCode =
+    (labelToken && labelToken !== 'COURSE' ? labelToken : '') ||
+    data.courseCode?.trim() ||
+    labelToken ||
+    'COURSE';
+  const safeCourse = courseCode.replace(/[^a-zA-Z0-9ก-๙_-]/g, '_');
+  const standardBaseName = `${safeCourse}_week${weekPad}`;
+
   const clipsHtml = data.clips
-    .map(
-      (clip) => `
-      <h2>คลิปที่ ${clip.clipNumber}: ${escapeHtml(clip.title)} (${clip.targetDurationMinutes} นาที · ${escapeHtml(clip.alignedSlo)})</h2>
-      <p class="meta">คำแนะนำ AI Avatar / น้ำเสียง: ${escapeHtml(clip.avatarPromptNote)}</p>
-      <h3>บทพูดบรรยาย (Narration Script)</h3>
-      ${markdownToSimpleHtml(clip.narrationScript)}
-      <h3>Storyboard & Cut Scenes</h3>
-      <table>
-        <thead><tr><th>ซีน / เวลา</th><th>มุมภาพ</th><th>ภาพ / สไลด์ / B-Roll</th><th>On-screen Text</th><th>ช่วงบทพูด</th></tr></thead>
-        <tbody>
-          ${clip.storyboard
-            .map(
-              (sc) =>
-                `<tr><td>ซีน ${sc.sceneNumber}<br/>${escapeHtml(sc.timecode)}</td><td>${escapeHtml(sc.shotType)}</td><td>${escapeHtml(sc.visualDescription)}</td><td>${escapeHtml(sc.onScreenText)}</td><td>${escapeHtml(sc.narrationExcerpt)}</td></tr>`
-            )
-            .join('')}
-        </tbody>
-      </table>`
-    )
+    .map((clip, cIdx) => {
+      const clipCode = clip.clipCode || `C${25 + cIdx}`;
+      const setCode = clip.setCode || `B${25 + cIdx}`;
+      const totalScenes = clip.storyboard.length;
+      const sceneRange = `Scene 01–${String(Math.max(1, totalScenes)).padStart(2, '0')}`;
+
+      const rowsHtml = clip.storyboard
+        .map((sc, sIdx) => {
+          const scNum = sc.sceneNumber || sIdx + 1;
+          const scPad = String(scNum).padStart(2, '0');
+          const sceneCode = sc.sceneCode || `W${weekPad}-${clipCode}-S${scPad}`;
+          const onScreenHtml = (sc.onScreenText || '')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .map((l) => `<div>${escapeHtml(l)}</div>`)
+            .join('');
+
+          return `
+            <tr>
+              <td style="width:18%;vertical-align:top;">
+                <div><strong>ภาพ ${scNum} / Scene ${scPad}</strong></div>
+                <div style="color:#475569;font-size:13pt;">${escapeHtml(sceneCode)}</div>
+                ${
+                  sc.slideCaptureDataUrl
+                    ? `<div style="margin-top:4pt;">
+                        <img src="${sc.slideCaptureDataUrl}" width="210" height="118" style="width:210px;height:118px;border:1pt solid #94a3b8;display:block;" alt="Slide ${scPad}" />
+                      </div>`
+                    : `<div style="margin-top:4pt;padding:4pt;border:1pt solid #cbd5e1;background:#f8fafc;font-size:12pt;">
+                        <div style="background:#1e3a5f;color:#ffffff;padding:2pt 4pt;font-weight:bold;">
+                          [${scPad}] ${escapeHtml((sc.sceneTitle || `Scene ${scPad}`).slice(0, 32))}
+                        </div>
+                        <div style="padding:3pt 2pt;color:#334155;">
+                          ${escapeHtml(courseCode)} / W${weekPad} ${escapeHtml(clipCode)} / ภาพร่างประกอบการผลิต
+                        </div>
+                      </div>`
+                }
+              </td>
+              <td style="width:15%;vertical-align:top;">
+                <div><strong>เรื่อง</strong></div>
+                <div style="margin-bottom:4pt;">${escapeHtml(sc.sceneTitle || `สไลด์ที่ ${scNum}`)}</div>
+                <div><strong>สาระหลัก</strong></div>
+                <div style="margin-bottom:4pt;">${escapeHtml(sc.coreEssence || sc.sceneTitle || '')}</div>
+                <div><strong>${escapeHtml(sc.sloCode || clip.alignedSlo || `SLO ${weekPad}.3`)}</strong></div>
+              </td>
+              <td style="width:13%;vertical-align:top;">
+                <div><strong>${escapeHtml(sc.mediaTypeLabel || 'ภาพเปรียบเทียบ')}</strong></div>
+                <div>${escapeHtml(sc.setCodeAndTotalTime || `ชุด ${setCode} รวม ${clip.plannedTimeDisplay || '04:31'}`)}</div>
+                <div>${escapeHtml(sc.sceneRangeLabel || sceneRange)}</div>
+                <div style="font-size:16pt;font-weight:bold;color:#1e3a5f;margin-top:3pt;">${escapeHtml(sc.timecode)}</div>
+                <div style="color:#475569;">ช่วงเวลาแผน</div>
+                <div style="margin-top:3pt;">Pause ${(sc.pauseSeconds ?? 1.0).toFixed(1)} วินาที</div>
+                ${sc.titleBumperNote ? `<div>${escapeHtml(sc.titleBumperNote)}</div>` : ''}
+              </td>
+              <td style="width:35%;vertical-align:top;">
+                <div><strong>เสียงบรรยาย</strong></div>
+                <div style="margin-bottom:6pt;">${escapeHtml(sc.narrationExcerpt)}</div>
+                <div><strong>ข้อความบนภาพ</strong></div>
+                <div style="margin-bottom:6pt;">${onScreenHtml}</div>
+                <div><strong>สื่อและโน้ตทีมผลิต</strong></div>
+                <div>${escapeHtml(sc.visualDescription)}</div>
+              </td>
+              <td style="width:20%;vertical-align:top;">
+                <div><strong>จุดตรวจ</strong></div>
+                <div>${escapeHtml(sc.checkpointNote || '')}</div>
+                ${sc.checkpointBadge ? `<div style="margin-bottom:4pt;"><strong>${escapeHtml(sc.checkpointBadge)}</strong></div>` : ''}
+                <div><strong>กำกับเสียง</strong></div>
+                <div style="margin-bottom:4pt;">${escapeHtml(sc.voiceDirection || '')}</div>
+                <div><strong>จุดหยุด</strong></div>
+                <div style="margin-bottom:4pt;">${escapeHtml(sc.pauseCueNote || '')}</div>
+                <div style="color:#475569;">ผู้ตรวจ / ข้อสังเกตเพิ่มเติม</div>
+                <div>${escapeHtml(sc.reviewerNote || '........................................')}</div>
+              </td>
+            </tr>
+          `;
+        })
+        .join('\n');
+
+      return `
+        <div style="border-bottom:1.5pt solid #1e3a5f;padding-bottom:3pt;margin:14pt 0 8pt 0;color:#475569;font-size:14pt;">
+          <strong>${escapeHtml(standardBaseName)}</strong> &nbsp;&nbsp; คลิป ${escapeHtml(clipCode)} &nbsp;&nbsp; Storyboard Version B
+        </div>
+        <h2 style="color:#1e3a5f;border:none;margin:4pt 0 2pt 0;padding:0;">สัปดาห์ ${weekPad} &nbsp; คลิป ${escapeHtml(clipCode)}</h2>
+        <h3 style="color:#1e3a5f;margin:0 0 6pt 0;">${escapeHtml(clip.title)}</h3>
+        <p style="margin:0 0 3pt 0;text-indent:0;">
+          <strong>${escapeHtml(clip.alignedSlo)}</strong> &nbsp; ${escapeHtml(clip.alignedSloDescription || '')}
+        </p>
+        <p style="margin:0 0 3pt 0;text-indent:0;">
+          ${escapeHtml(clip.learningEvidence || 'หลักฐานการเรียนรู้: ตารางถ่วงน้ำหนักก่อนและหลังเปลี่ยนเงื่อนไข ระบุเหตุผลและผู้รับความเสี่ยง')}
+        </p>
+        <p style="margin:0 0 3pt 0;text-indent:0;">
+          <strong>เวลาแผน ${escapeHtml(clip.plannedTimeDisplay || '04:31')} นาที</strong> &nbsp;
+          คำนวณจาก ${clip.wordCount || 511} คำที่ ${clip.wordsPerMinute || 120} คำต่อนาที + Pause ${clip.totalPauseSeconds ?? 5.5} วินาที + ไตเติล ${clip.titleBumperSeconds ?? 10} วินาที (ต้น 5 / ท้าย 5) เวลารวมของชุด ${escapeHtml(setCode)} นับครั้งเดียว ยังไม่ใช่เวลาจากวิดีโอจริง
+        </p>
+        <p style="margin:0 0 8pt 0;text-indent:0;">
+          <strong>อ้างอิง</strong> &nbsp; ${escapeHtml(clip.sourceReference || `บทพูดต้นฉบับ ${clipCode} / ต้นทาง: เนื้อหาการเรียนรู้สัปดาห์ ${weekPad} (กรณีสมมติ)`)}
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th style="background:#1e3a5f;color:#ffffff;">ลำดับภาพและรหัสฉาก</th>
+              <th style="background:#1e3a5f;color:#ffffff;">เรื่อง สาระหลัก และ LO</th>
+              <th style="background:#1e3a5f;color:#ffffff;">Version B ประเภทสื่อและเวลา</th>
+              <th style="background:#1e3a5f;color:#ffffff;">Version B เนื้อหา</th>
+              <th style="background:#1e3a5f;color:#ffffff;">ข้อสังเกต/ข้อเสนอแนะ</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rowsHtml}
+          </tbody>
+        </table>
+      `;
+    })
     .join('\n');
 
   const bodyHtml = `
-    <p class="body-para">${escapeHtml(data.productionOverview)}</p>
     ${clipsHtml}
-    ${data.postProductionNotes ? `<h2>ข้อแนะนำหลังการถ่ายทำ (Post-Production)</h2><p class="body-para">${escapeHtml(data.postProductionNotes)}</p>` : ''}
+    ${data.postProductionNotes ? `<h2>หมายเหตุการผลิตและส่งต่อ HeyGen</h2><p class="body-para">${escapeHtml(data.postProductionNotes)}</p>` : ''}
   `;
 
   const md = [
-    `# ชุดผลิตวิดีโอการสอน Micro-learning — ${data.weekLabel}: ${data.topicTitle}`,
-    `**รายวิชา:** ${courseLabel} | **จำนวนคลิป:** ${data.clips.length} คลิป | **เวลารวม:** ${data.totalDurationMinutes} นาที`,
-    '',
-    data.productionOverview,
-    ...data.clips.map(
-      (c) =>
-        `\n## คลิปที่ ${c.clipNumber}: ${c.title} (${c.targetDurationMinutes} นาที · ${c.alignedSlo})\n**คำแนะนำผู้บรรยาย/AI Avatar:** ${c.avatarPromptNote}\n\n### บทพูดบรรยาย\n${c.narrationScript}\n\n### Storyboard\n| ซีน | เวลา | มุมภาพ | รายละเอียดภาพ | On-screen Text |\n|---|---|---|---|---|\n${c.storyboard.map((sc) => `| ${sc.sceneNumber} | ${sc.timecode} | ${sc.shotType} | ${sc.visualDescription} | ${sc.onScreenText} |`).join('\n')}`
-    ),
+    `# ${standardBaseName} Storyboard Version B — ${data.topicTitle}`,
+    ...data.clips.map((c, cIdx) => {
+      const clipCode = c.clipCode || `C${25 + cIdx}`;
+      const setCode = c.setCode || `B${25 + cIdx}`;
+      return [
+        `\n## สัปดาห์ ${weekPad} คลิป ${clipCode}: ${c.title}`,
+        `**${c.alignedSlo}** ${c.alignedSloDescription || ''}`,
+        `${c.learningEvidence || ''}`,
+        `**เวลาแผน ${c.plannedTimeDisplay || '04:31'} นาที** คำนวณจาก ${c.wordCount || 511} คำที่ 120 คำต่อนาที + Pause ${c.totalPauseSeconds ?? 5.5} วินาที + ไตเติล 10 วินาที (ชุด ${setCode})`,
+        `**อ้างอิง** ${c.sourceReference || ''}`,
+        '',
+        `| ลำดับภาพและรหัสฉาก | เรื่อง สาระหลัก และ LO | Version B ประเภทสื่อและเวลา | Version B เนื้อหา | ข้อสังเกต/ข้อเสนอแนะ |`,
+        `|---|---|---|---|---|`,
+        ...c.storyboard.map((sc) => {
+          const scPad = String(sc.sceneNumber).padStart(2, '0');
+          return `| ภาพ ${sc.sceneNumber} / Scene ${scPad} (${sc.sceneCode || ''}) | **เรื่อง:** ${sc.sceneTitle || ''} <br/> **สาระหลัก:** ${sc.coreEssence || ''} <br/> **${sc.sloCode || c.alignedSlo}** | **${sc.mediaTypeLabel || ''}** <br/> ${sc.timecode} (Pause ${sc.pauseSeconds ?? 1}s) | **เสียงบรรยาย:** ${sc.narrationExcerpt} <br/> **ข้อความบนภาพ:** ${(sc.onScreenText || '').replace(/\n/g, ' / ')} <br/> **สื่อ:** ${sc.visualDescription} | **จุดตรวจ:** ${sc.checkpointNote || ''} ${sc.checkpointBadge || ''} <br/> **กำกับเสียง:** ${sc.voiceDirection || ''} <br/> **จุดหยุด:** ${sc.pauseCueNote || ''} |`;
+        }),
+      ].join('\n');
+    }),
   ].join('\n');
 
   return {
     html: buildThaiA4WordHtml({
-      title: `ชุดผลิตวิดีโอการสอนและ Storyboard — ${data.weekLabel}`,
-      subtitle: `${data.topicTitle} (${data.clips.length} คลิป Micro-learning)`,
+      title: `${standardBaseName}_Storyboard`,
+      subtitle: `${data.topicTitle} (ครบทุกสไลด์ พร้อมบทพูดส่ง HeyGen)`,
       courseLabel,
       bodyHtml,
     }),
     markdown: normalizeThaiAcademicMarkdown(md),
   };
+}
+
+export function buildHeyGenExpandedExport(params: {
+  clip: VideoClip;
+  courseCode: string;
+  weekNumber: number;
+}): {
+  html: string;
+  plainText: string;
+  scriptOnlyText: string;
+} {
+  const { clip, courseCode, weekNumber } = params;
+  const weekPad = String(weekNumber || 1).padStart(2, '0');
+  const safeCourse = (courseCode || 'COURSE').trim().replace(/[^a-zA-Z0-9ก-๙_-]/g, '_');
+  const standardBaseName = `${safeCourse}_week${weekPad}`;
+  const clipNumDisplay =
+    clip.teachingClipNumber || (clip.clipCode || 'C23').replace(/\D+/g, '') || '23';
+  const estRange =
+    clip.estimatedTimeRangeDisplay ||
+    `3:41–${(clip.plannedTimeDisplay || '04:27').replace(/^0/, '')}`;
+  const wordCount = clip.wordCount || 502;
+  const totalPause = clip.totalPauseSeconds ?? 5.5;
+  const titleBumper = clip.titleBumperSeconds ?? 10;
+  const sloLine = `${clip.alignedSlo || `SLO ${weekPad}.3`} — ${
+    clip.alignedSloDescription ||
+    'แยกค่าเริ่มต้น ค่าใช้จ่ายประจำ ความพร้อมด้านบัญชี และภาระงานกำกับดูแล'
+  }`;
+  const evidenceLine =
+    clip.learningEvidence ||
+    'หลักฐานการเรียนรู้: ตารางต้นทุนสองทางเลือกในหกเดือน แยกสมมติฐานจากตัวเลขที่ยืนยันได้';
+  const timingLine = `ประมาณ ${estRange} นาที | บทพูด ${wordCount} คำ | Pause ${totalPause} วินาที | ช่วงบนเผื่อไตเติล ${titleBumper} วินาที ยังไม่ใช่เวลาจากไฟล์จริง`;
+  const sourceOrigin =
+    clip.sourceOriginLabel || `ต้นทาง: เนื้อหาการเรียนรู้สัปดาห์ ${weekPad} (กรณีสมมติ)`;
+  const externalRef =
+    clip.externalReferenceLabel ||
+    'กรมพัฒนาธุรกิจการค้า: หน้าที่ด้านบัญชีและเอกสารของกิจการ';
+  const importInstruction =
+    clip.heygenImportInstruction ||
+    'นำเข้าเฉพาะบทพูดใต้ Script ใช้ Panda Voice Director และปุ่ม Pause แยกกัน เพดานคลิป 5:00 นาที';
+  const verifyInstruction = clip.heygenVerifyInstruction || 'ต้องตรวจจากไฟล์จริงก่อนใช้';
+
+  const scenesHtml = clip.storyboard
+    .map((sc, idx) => {
+      const scNum = sc.sceneNumber || idx + 1;
+      const scTitle = sc.sceneTitle || `สไลด์ที่ ${scNum}`;
+      const badge = sc.checkpointBadge || `[ฉากที่ ${scNum}]`;
+      const voiceDir =
+        sc.voiceDirection ||
+        'Speak clearly at a natural 120 WPM conversational pace.';
+      const pauseNote =
+        sc.pauseCueNote || `เว้น ${(sc.pauseSeconds ?? 1.0).toFixed(1)} วินาที หลังจบประเด็นหลัก`;
+      const scriptParagraphs = (sc.narrationExcerpt || '')
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map(
+          (line) =>
+            `<p style="margin:0 0 3pt 0;text-indent:0;text-align:left;line-height:1.35;">${escapeHtml(line)}</p>`
+        )
+        .join('\n');
+
+      return `
+        <div style="margin-top:16pt;margin-bottom:12pt;page-break-inside:avoid;">
+          <h2 style="font-size:18pt;font-weight:bold;color:#0f172a;border:none;margin:0 0 6pt 0;padding:0;">
+            ฉาก ${scNum} | ${escapeHtml(scTitle)}
+          </h2>
+          <p style="margin:0 0 3pt 0;text-indent:0;">แท็กกำกับ: ${escapeHtml(badge)}</p>
+          <p style="margin:0 0 3pt 0;text-indent:0;">Voice Director: ${escapeHtml(voiceDir)}</p>
+          <p style="margin:0 0 10pt 0;text-indent:0;">Pause: ${escapeHtml(pauseNote)}</p>
+          <h3 style="font-size:16pt;font-weight:bold;color:#0f172a;margin:8pt 0 4pt 0;">
+            Script | บทพูด
+          </h3>
+          ${scriptParagraphs}
+        </div>
+      `;
+    })
+    .join('\n');
+
+  const bodyHtml = `
+    <p style="font-size:16pt;color:#64748b;margin:0 0 10pt 0;text-indent:0;">
+      ${escapeHtml(standardBaseName)} | สัปดาห์ ${weekPad} | คลิปสอน ${escapeHtml(clipNumDisplay)}
+    </p>
+    <p style="margin:0 0 3pt 0;text-indent:0;">${escapeHtml(sloLine)}</p>
+    <p style="margin:0 0 3pt 0;text-indent:0;">${escapeHtml(evidenceLine)}</p>
+    <p style="margin:0 0 3pt 0;text-indent:0;">${escapeHtml(timingLine)}</p>
+    <p style="margin:0 0 3pt 0;text-indent:0;color:#1d4ed8;text-decoration:underline;">${escapeHtml(sourceOrigin)}</p>
+    <p style="margin:0 0 4pt 0;text-indent:0;color:#1d4ed8;text-decoration:underline;">${escapeHtml(externalRef)}</p>
+    <p style="margin:0 0 2pt 0;text-indent:0;font-weight:bold;">${escapeHtml(importInstruction)}</p>
+    <p style="margin:0 0 14pt 0;text-indent:0;">${escapeHtml(verifyInstruction)}</p>
+    ${scenesHtml}
+  `;
+
+  const plainText = [
+    `${standardBaseName} — ${clip.title}`,
+    `${standardBaseName} | สัปดาห์ ${weekPad} | คลิปสอน ${clipNumDisplay}`,
+    '',
+    sloLine,
+    evidenceLine,
+    timingLine,
+    sourceOrigin,
+    externalRef,
+    importInstruction,
+    verifyInstruction,
+    '',
+    ...clip.storyboard.flatMap((sc, idx) => {
+      const scNum = sc.sceneNumber || idx + 1;
+      const scTitle = sc.sceneTitle || `สไลด์ที่ ${scNum}`;
+      const badge = sc.checkpointBadge || `[ฉากที่ ${scNum}]`;
+      const voiceDir =
+        sc.voiceDirection ||
+        'Speak clearly at a natural 120 WPM conversational pace.';
+      const pauseNote =
+        sc.pauseCueNote || `เว้น ${(sc.pauseSeconds ?? 1.0).toFixed(1)} วินาที หลังจบประเด็นหลัก`;
+      return [
+        `ฉาก ${scNum} | ${scTitle}`,
+        '',
+        `แท็กกำกับ: ${badge}`,
+        `Voice Director: ${voiceDir}`,
+        `Pause: ${pauseNote}`,
+        '',
+        `Script | บทพูด`,
+        '',
+        (sc.narrationExcerpt || '').trim(),
+        '',
+      ];
+    }),
+  ].join('\n');
+
+  const scriptOnlyText = clip.storyboard
+    .map((sc, idx) => {
+      const scNum = sc.sceneNumber || idx + 1;
+      return `=== ฉาก ${scNum} | ${sc.sceneTitle || `สไลด์ที่ ${scNum}`} ===\n${(sc.narrationExcerpt || '').trim()}`;
+    })
+    .join('\n\n');
+
+  return {
+    html: buildThaiA4WordHtml({
+      title: `${standardBaseName} — ${clip.title}`,
+      bodyHtml,
+    }),
+    plainText,
+    scriptOnlyText,
+  };
+}
+
+export function buildHeyGenCsvContent(clip: VideoClip): string {
+  const escapeCsv = (val: string | number | undefined) => {
+    const str = String(val ?? '').replace(/"/g, '""');
+    return `"${str}"`;
+  };
+  const headers = [
+    'ฉากที่ (Scene)',
+    'สไลด์แผ่นที่ (Slide)',
+    'รหัสฉาก (Scene_Code)',
+    'ชื่อฉาก (Scene_Title)',
+    'แท็กกำกับ (Tag)',
+    'Panda_Voice_Director',
+    'Pause_Note',
+    'Pause_Seconds',
+    'Script_บทพูดส่ง_HeyGen',
+    'ข้อความบนสไลด์ (On_Screen_Text)',
+  ];
+  const rows = clip.storyboard.map((sc) =>
+    [
+      `ฉาก ${sc.sceneNumber}`,
+      sc.slideNumber || sc.sceneNumber,
+      sc.sceneCode || '',
+      sc.sceneTitle || '',
+      sc.checkpointBadge || '',
+      sc.voiceDirection || '',
+      sc.pauseCueNote || '',
+      sc.pauseSeconds ?? 1.0,
+      sc.narrationExcerpt || '',
+      (sc.onScreenText || '').replace(/\n/g, ' | '),
+    ]
+      .map(escapeCsv)
+      .join(',')
+  );
+  return '\uFEFF' + [headers.join(','), ...rows].join('\r\n');
 }
 
 export function downloadStageMarkdown(markdown: string, filename: string) {
