@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Eye, FileText, Loader2, RefreshCw, Trash2, Upload } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Eye, FileText, Loader2, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
 import type { ExtractionStatus, UploadedDocMeta } from '../types/document';
 import { formatFileSize } from '../utils/exportHelpers';
 
@@ -19,6 +19,9 @@ interface UploadCardProps {
   onClear: () => void;
   onViewOriginal: () => void;
   onFocusResult: () => void;
+  onReset?: () => void;
+  resetLabel?: string;
+  primaryAction?: React.ReactNode;
 }
 
 export const UploadCard: React.FC<UploadCardProps> = ({
@@ -37,6 +40,9 @@ export const UploadCard: React.FC<UploadCardProps> = ({
   onClear,
   onViewOriginal,
   onFocusResult,
+  onReset,
+  resetLabel = 'เริ่มใหม่',
+  primaryAction,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -73,24 +79,38 @@ export const UploadCard: React.FC<UploadCardProps> = ({
           <p className="mt-1 text-sm text-slate-600 leading-relaxed">{subtitle}</p>
         </div>
 
-        {status === 'completed' && (
-          <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 shrink-0 whitespace-nowrap">
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>ดึงข้อมูลสำเร็จ</span>
-          </div>
-        )}
-        {status === 'extracting' && (
-          <div className="flex items-center gap-1.5 text-xs font-medium text-amber-700 shrink-0 whitespace-nowrap">
-            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-            <span>กำลังสกัดข้อมูล</span>
-          </div>
-        )}
-        {status === 'error' && (
-          <div className="flex items-center gap-1.5 text-xs font-medium text-red-700 shrink-0 whitespace-nowrap">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>เกิดข้อผิดพลาด</span>
-          </div>
-        )}
+        <div className="flex items-center gap-2.5 shrink-0">
+          {status === 'completed' && (
+            <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 shrink-0 whitespace-nowrap">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>ดึงข้อมูลสำเร็จ</span>
+            </div>
+          )}
+          {status === 'extracting' && (
+            <div className="flex items-center gap-1.5 text-xs font-medium text-amber-700 shrink-0 whitespace-nowrap">
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              <span>กำลังสกัดข้อมูล</span>
+            </div>
+          )}
+          {status === 'error' && (
+            <div className="flex items-center gap-1.5 text-xs font-medium text-red-700 shrink-0 whitespace-nowrap">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>เกิดข้อผิดพลาด</span>
+            </div>
+          )}
+          {onReset && (
+            <button
+              type="button"
+              onClick={onReset}
+              disabled={status === 'extracting'}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-red-700 bg-white border border-slate-300 hover:border-red-300 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              title="ล้างข้อมูลเพื่อเริ่มต้นรายวิชาใหม่"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>{resetLabel}</span>
+            </button>
+          )}
+        </div>
       </div>
 
       <input
@@ -232,6 +252,8 @@ export const UploadCard: React.FC<UploadCardProps> = ({
           </div>
         </div>
       )}
+
+      {primaryAction && <div className="pt-1">{primaryAction}</div>}
     </div>
   );
 };

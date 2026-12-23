@@ -632,7 +632,7 @@ export const DriveSettingsModal: React.FC<DriveSettingsModalProps> = ({
                   <button
                     type="button"
                     disabled={isAuthenticating}
-                    onClick={() => void onSignIn(true)}
+                    onClick={() => void onSignIn(hasAccessToken)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-800 hover:bg-blue-900 rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-60"
                   >
                     {isAuthenticating ? (

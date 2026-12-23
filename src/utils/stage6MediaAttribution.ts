@@ -174,8 +174,14 @@ function getSourceTypeLabel(
   if (lowerCredit.includes('ai generated') || lowerUrl.startsWith('data:image/svg+xml')) {
     return 'สร้างด้วย AI (Gemini Vector Studio)';
   }
-  if (lowerCredit.includes('cc0') || lowerUrl.includes('wikimedia') || lowerUrl.includes('pexels') || lowerUrl.includes('pixabay') || lowerUrl.includes('openverse')) {
-    return 'คลังภาพลิขสิทธิ์ฟรี (CC0)';
+  if (
+    lowerCredit.includes('cc0') ||
+    lowerCredit.includes('pexels') ||
+    lowerCredit.includes('pixabay') ||
+    lowerUrl.includes('pexels') ||
+    lowerUrl.includes('pixabay')
+  ) {
+    return 'คลังภาพ Pixabay / Pexels (Free License)';
   }
   if (lowerUrl.startsWith('data:') || lowerUrl.startsWith('blob:')) {
     return 'ไฟล์อัปโหลดจากเครื่องผู้สอน';
@@ -369,6 +375,33 @@ export function collectStage6MediaAttribution(
           sourceReference: formatSourceReference(gUrl, item.sourceUrl, undefined, item.fileName),
           driveWebViewLink: lookupDriveLink(key),
           previewUrl: gUrl,
+          fileName: item.fileName,
+        });
+      });
+    }
+
+    // 2c-bis. Per-card contextual images (used inside sparse-text card layouts)
+    if (Array.isArray(s.cardImages)) {
+      s.cardImages.slice(0, 4).forEach((item, cIdx) => {
+        const cUrl = item?.url?.trim();
+        if (!cUrl) return;
+        const key = `${s.id}::card-${cIdx}`;
+        const srcLabel = getSourceTypeLabel(item.sourceType, cUrl, item.credit);
+        entries.push({
+          index: seq++,
+          id: key,
+          slideLabel,
+          slideNumber: s.slideNumber,
+          slideTitle: s.title,
+          assetCategory: `ภาพประกอบในการ์ด (การ์ดที่ ${cIdx + 1})`,
+          mediaKind: 'image',
+          titleOrCaption: item.caption || item.fileName || `ภาพประกอบการ์ดที่ ${cIdx + 1}`,
+          sourceTypeLabel: srcLabel,
+          creditOrAuthor: item.credit || 'ผู้สอน / คลังภาพ',
+          license: inferLicenseLabel(item.license, srcLabel, item.credit),
+          sourceReference: formatSourceReference(cUrl, item.sourceUrl, undefined, item.fileName),
+          driveWebViewLink: lookupDriveLink(key),
+          previewUrl: cUrl,
           fileName: item.fileName,
         });
       });
@@ -733,96 +766,119 @@ export interface Stage6DriveMediaUploadItem {
   label: string;
 }
 
+async function resolveAnyImageToBlob(url: string): Promise<Blob> {
+  if (url.startsWith('data:image/svg+xml')) {
+    const pngDataUrl = await rasterizeSvgDataUrlToPng(url);
+    return dataUrlToBlob(pngDataUrl).blob;
+  }
+  if (url.startsWith('data:image/')) {
+    return dataUrlToBlob(url).blob;
+  }
+  if (url.startsWith('http://') || url.startsWith('https://')) {
+    const res = await fetch(`/api/studio/stage6-image-proxy?url=${encodeURIComponent(url)}`, {
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      throw new Error(`ไม่สามารถดึงไฟล์ภาพต้นฉบับได้ (HTTP ${res.status})`);
+    }
+    const json = (await res.json()) as { dataUrl?: string };
+    if (!json.dataUrl || !json.dataUrl.startsWith('data:image/')) {
+      throw new Error('ข้อมูลภาพที่ได้รับไม่สมบูรณ์');
+    }
+    return dataUrlToBlob(json.dataUrl).blob;
+  }
+  throw new Error('รองรับเฉพาะไฟล์ภาพแบบ Data URL หรือ HTTPS');
+}
+
+function inferImageExtAndMime(url: string, fallbackName?: string): { ext: string; mime: string } {
+  const lower = `${url} ${fallbackName || ''}`.toLowerCase();
+  if (lower.includes('image/jpeg') || /\.(?:jpe?g)(?:\?|$)/.test(lower)) {
+    return { ext: 'jpg', mime: 'image/jpeg' };
+  }
+  if (lower.includes('image/webp') || /\.webp(?:\?|$)/.test(lower)) {
+    return { ext: 'webp', mime: 'image/webp' };
+  }
+  return { ext: 'png', mime: 'image/png' };
+}
+
 export function buildStage6UploadableMediaItems(params: {
   data: Stage6SlidesData;
   localVideoFiles: Map<string, File>;
   extraLocalFiles: Map<string, File>;
+  includeRemoteStockImages?: boolean;
 }): Stage6DriveMediaUploadItem[] {
-  const { data, localVideoFiles, extraLocalFiles } = params;
+  const { data, localVideoFiles, extraLocalFiles, includeRemoteStockImages = true } = params;
   const items: Stage6DriveMediaUploadItem[] = [];
-  const safeWeek = `Week${data.weekNumber}`;
+  const safeWeek = `Week${String(data.weekNumber).padStart(2, '0')}`;
 
-  // Deck background data URL
+  const isCollectableImageUrl = (url?: string): url is string => {
+    const u = (url || '').trim();
+    if (!u) return false;
+    if (u.startsWith('data:image/')) return true;
+    return includeRemoteStockImages && (u.startsWith('https://') || u.startsWith('http://'));
+  };
+
+  // Deck background image (data URL or remote stock)
   const deckBg = data.designConfig?.backgroundImageUrl?.trim();
-  if (deckBg && deckBg.startsWith('data:image/')) {
+  if (isCollectableImageUrl(deckBg)) {
     const rawName = data.designConfig?.backgroundImageFileName;
+    const { ext, mime } = inferImageExtAndMime(deckBg, rawName);
     items.push({
       attributionKey: 'deck-bg',
-      fileName:
-        rawName ||
-        `${safeWeek}_Deck_Background.${deckBg.startsWith('data:image/svg') ? 'png' : 'png'}`,
-      mimeType: deckBg.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png',
+      fileName: rawName || `${safeWeek}_Deck_Background.${ext}`,
+      mimeType: mime,
       label: 'ภาพพื้นหลังหลักชุดสไลด์',
-      getBlob: async () => {
-        const finalUrl = deckBg.startsWith('data:image/svg+xml')
-          ? await rasterizeSvgDataUrlToPng(deckBg)
-          : deckBg;
-        return dataUrlToBlob(finalUrl).blob;
-      },
+      getBlob: async () => resolveAnyImageToBlob(deckBg),
     });
   }
 
   for (const s of data.slides || []) {
+    if (s.slideRole === 'image-sources') continue;
     const prefix = `${safeWeek}_Slide${String(s.slideNumber).padStart(2, '0')}`;
 
     // Slide-specific background
     const sBg = s.backgroundImageUrl?.trim();
-    if (sBg && sBg.startsWith('data:image/')) {
+    if (isCollectableImageUrl(sBg)) {
+      const { ext, mime } = inferImageExtAndMime(sBg, s.backgroundImageFileName);
       items.push({
         attributionKey: `${s.id}::bg`,
-        fileName:
-          s.backgroundImageFileName ||
-          `${prefix}_Background.${sBg.startsWith('data:image/jpeg') ? 'jpg' : 'png'}`,
-        mimeType: sBg.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png',
+        fileName: s.backgroundImageFileName || `${prefix}_Background.${ext}`,
+        mimeType: mime,
         label: `พื้นหลังสไลด์ที่ ${s.slideNumber}`,
-        getBlob: async () => {
-          const finalUrl = sBg.startsWith('data:image/svg+xml')
-            ? await rasterizeSvgDataUrlToPng(sBg)
-            : sBg;
-          return dataUrlToBlob(finalUrl).blob;
-        },
+        getBlob: async () => resolveAnyImageToBlob(sBg),
       });
     }
 
-    // Slide primary illustration (uploaded or AI-generated)
+    // Slide primary illustration (Pixabay/Pexels stock, uploaded, or AI-generated)
     const sImg = s.imageUrl?.trim();
-    if (sImg && sImg.startsWith('data:image/')) {
+    if (isCollectableImageUrl(sImg)) {
       const isAi = s.imageSourceType === 'ai-generated' || sImg.startsWith('data:image/svg+xml');
+      const isStock = sImg.startsWith('http://') || sImg.startsWith('https://');
+      const { ext, mime } = inferImageExtAndMime(sImg, s.imageFileName);
+      const sourceTag = isAi ? 'AI_Illustration' : isStock ? 'Stock_Photo' : 'Uploaded_Image';
       items.push({
         attributionKey: `${s.id}::img`,
-        fileName:
-          s.imageFileName ||
-          `${prefix}_${isAi ? 'AI_Illustration' : 'Image'}.${sImg.startsWith('data:image/jpeg') ? 'jpg' : 'png'}`,
-        mimeType: sImg.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png',
-        label: `${isAi ? 'ภาพ AI' : 'ภาพประกอบ'} สไลด์ที่ ${s.slideNumber}`,
-        getBlob: async () => {
-          const finalUrl = sImg.startsWith('data:image/svg+xml')
-            ? await rasterizeSvgDataUrlToPng(sImg)
-            : sImg;
-          return dataUrlToBlob(finalUrl).blob;
-        },
+        fileName: s.imageFileName || `${prefix}_${sourceTag}.${ext}`,
+        mimeType: mime,
+        label: `ภาพประกอบสไลด์ที่ ${s.slideNumber}`,
+        getBlob: async () => resolveAnyImageToBlob(sImg),
       });
     }
 
-    // Gallery slot uploaded/AI images
+    // Gallery images (Pixabay/Pexels stock, uploaded, or AI)
     if (Array.isArray(s.galleryItems)) {
       s.galleryItems.slice(0, 3).forEach((g, gIdx) => {
         const gUrl = g?.url?.trim();
-        if (!gUrl || !gUrl.startsWith('data:image/')) return;
+        if (!isCollectableImageUrl(gUrl)) return;
         if (gIdx === 0 && gUrl === sImg) return;
+        const { ext, mime } = inferImageExtAndMime(gUrl, g.fileName);
         items.push({
           attributionKey: `${s.id}::gallery-${gIdx}`,
-          fileName:
-            g.fileName ||
-            `${prefix}_Gallery${gIdx + 1}.${gUrl.startsWith('data:image/jpeg') ? 'jpg' : 'png'}`,
-          mimeType: gUrl.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png',
+          fileName: g.fileName || `${prefix}_Gallery${gIdx + 1}.${ext}`,
+          mimeType: mime,
           label: `ภาพแกลเลอรี ${gIdx + 1} สไลด์ที่ ${s.slideNumber}`,
-          getBlob: async () => {
-            const finalUrl = gUrl.startsWith('data:image/svg+xml')
-              ? await rasterizeSvgDataUrlToPng(gUrl)
-              : gUrl;
-            return dataUrlToBlob(finalUrl).blob;
-          },
+          getBlob: async () => resolveAnyImageToBlob(gUrl),
         });
       });
     }

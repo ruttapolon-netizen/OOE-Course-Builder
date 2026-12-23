@@ -2,6 +2,7 @@ import { ThinkingLevel } from '@google/genai';
 import {
   generateWithResilientFallback,
   getGeminiClient,
+  STAGE6_SLIDE_MODEL_CASCADE,
 } from './geminiClient.ts';
 
 export type Stage6AiImageStyle =
@@ -57,7 +58,8 @@ STRICT SVG REQUIREMENTS:
 4. Use clean sans-serif font stack: font-family="'Kanit', 'Noto Sans Thai', 'Segoe UI', Arial, sans-serif".
 5. Use ONLY Arabic numerals (0-9). Never use Thai digits.
 6. Ensure every <text> stays comfortably inside its container and inside 0..960 x 0..540 with ZERO overlapping labels. Keep text concise (short headings/keywords, max 3–6 words per node).
-7. Make the visual genuinely rich, polished, and tailored to the exact lesson topic — use custom vector icons (paths, circles, rects, polygons), connecting lines, badges, and balanced visual composition.`;
+7. Make the visual genuinely rich, polished, and tailored to the exact lesson topic — use custom vector icons (paths, circles, rects, polygons), connecting lines, badges, and balanced visual composition.
+8. Whenever depicting people, students, or professionals, make them relatable to Thai/Asian university learners. NEVER include EU flags, foreign political emblems, or unrelated organization logos (such as C40).`;
 
 function sanitizeGeneratedSvg(raw: string): string {
   if (!raw) return '';
@@ -135,6 +137,8 @@ ${
     stageLabel: 'กำลังสร้างภาพประกอบจาก AI (Gemini Vector Studio)...',
     logTag: 'stage6-ai-image',
     preferredThinkingLevel: ThinkingLevel.LOW,
+    attemptTimeoutMs: 70_000,
+    modelCascade: STAGE6_SLIDE_MODEL_CASCADE,
     parseResponse: (response) => {
       const cleaned = sanitizeGeneratedSvg(response.text || '');
       if (!cleaned) {

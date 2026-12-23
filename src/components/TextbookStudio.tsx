@@ -14,6 +14,7 @@ import {
   Eye,
   FileText,
   FolderOpen,
+  GitBranch,
   Globe,
   Image as ImageIcon,
   Layers,
@@ -26,6 +27,7 @@ import {
   Printer,
   RefreshCw,
   Save,
+  ShieldCheck,
   Square,
   Trash2,
   Upload,
@@ -58,24 +60,48 @@ import {
   ensureCourseStageDriveFolder,
   exportGoogleDocAsBlob,
   extractDriveFolderId,
+  formatDriveWeekFolderName,
   getCachedGoogleAccessToken,
+  getGoogleWorkspaceAuthSnapshot,
   getStageDriveSubfolderName,
   normalizeDriveFolderInput,
   signInWithGoogleDrive,
   signOutGoogleDrive,
   subscribeGoogleWorkspaceAuth,
-  uploadHtmlAsGoogleDoc,
+  uploadDocxAsGoogleDoc,
   type GoogleAccountProfile,
 } from '../utils/googleDriveDocs';
+import { rasterizeIllustrationToPng } from '../utils/stage5IllustrationPng';
+import {
+  buildStage5DocxBlob,
+  type Stage5DocxBuildInput,
+  type Stage5DocxSectionInput,
+} from '../utils/stage5DocxBuilder';
+import { exportStage5HtmlToPdf } from '../utils/stage5PdfExport';
 import { fetchApiJson, pollApiJob } from '../utils/apiClient';
 import { parseUploadedProjectJson, type ParsedUploadedProject } from '../utils/projectFile';
 import { normalizeThaiAcademicMarkdown } from '../utils/thaiTypography';
 import { sanitizeStage5ExportText } from '../utils/exportUtils';
+import {
+  analyzeCrossWeekObeRecurrence,
+  auditStage5BeforeExport,
+  buildStage5AutoTocEntries,
+  buildStage5LoSloRelationshipTableMarkdown,
+  extractStage5TeachingPlanMarkdown,
+  formatStage5FigureLabel,
+  sanitizeStage5LearnerMarkdown,
+  stripCloTagsFromHeading,
+  verifyStage5ExportedBlob,
+  type Stage5PostExportVerificationResult,
+} from '../utils/stage5DocumentAudit';
 import { AcademicMarkdown, type FigureRegenerateRequest } from './AcademicMarkdown';
+import { InstructorReviewPanel } from './InstructorReviewPanel';
+import { computeDocumentContentHash } from '../utils/instructorReviewCore';
 
 import type {
   Stage3MappingData,
   Stage4CourseOutlineData,
+  Stage6SlidesData,
 } from '../types/studio';
 
 interface TextbookStudioProps {
@@ -101,6 +127,7 @@ interface TextbookStudioProps {
     folderPath: string;
     savedAt: string;
     mode: 'all' | 'active';
+    weekNumber?: number;
   }) => void;
   stage5DriveRecords?: Array<{
     fileId: string;
@@ -112,14 +139,17 @@ interface TextbookStudioProps {
   onDriveDocDeleted?: (fileId: string) => void;
   onApproveAllGeneratedWeeks?: () => void;
   approvedWeeksCount?: number;
+  stage6Slides?: Stage6SlidesData | null;
+  onUpdateStage6Slides?: (updated: Stage6SlidesData) => void;
 }
 
 interface PendingDriveUpload {
-  mode: 'all' | 'active' | 'merged-parts';
+  mode: 'all' | 'active' | 'merged-parts' | 'all-completed-weeks';
   title: string;
   folderId: string;
   saveToMyDriveRoot: boolean;
   summaryText: string;
+  completedWeekNumbers?: number[];
 }
 
 interface PendingProjectImport {
@@ -263,46 +293,13 @@ function isSubtopicComplete(record: SubtopicTextbookRecord | undefined): boolean
   );
 }
 
-async function svgMarkupToPngDataUrl(svgMarkup: string, width = 1200, height = 660): Promise<string> {
-  return new Promise((resolve) => {
-    try {
-      const normalized = svgMarkup.includes('xmlns=')
-        ? svgMarkup
-        : svgMarkup.replace(/<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
-      const blob = new Blob([normalized], { type: 'image/svg+xml;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const img = new Image();
-      img.onload = () => {
-        try {
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            URL.revokeObjectURL(url);
-            resolve(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`);
-            return;
-          }
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, width, height);
-          ctx.drawImage(img, 0, 0, width, height);
-          const png = canvas.toDataURL('image/png');
-          URL.revokeObjectURL(url);
-          resolve(png);
-        } catch {
-          URL.revokeObjectURL(url);
-          resolve(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`);
-        }
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(url);
-        resolve(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`);
-      };
-      img.src = url;
-    } catch {
-      resolve(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`);
-    }
-  });
+async function svgMarkupToPngDataUrl(
+  svgMarkup: string,
+  fallbackTitle?: string,
+  fallbackCaption?: string
+): Promise<string> {
+  const png = await rasterizeIllustrationToPng(svgMarkup, fallbackTitle, fallbackCaption);
+  return png.dataUrl;
 }
 
 function escapeHtml(text: string): string {
@@ -323,11 +320,21 @@ function inlineMdToHtml(text: string): string {
 
 async function markdownWithIllustrationsToWordHtml(
   markdown: string,
-  illustrations: TextbookIllustration[] = []
+  illustrations: TextbookIllustration[] = [],
+  options?: {
+    groundingSources?: TextbookSection['groundingSources'];
+    keepPreChapterAdmin?: boolean;
+  }
 ): Promise<string> {
-  const normalizedMarkdown = normalizeThaiAcademicMarkdown(sanitizeStage5ExportText(markdown));
+  const normalizedMarkdown = sanitizeStage5LearnerMarkdown(sanitizeStage5ExportText(markdown), {
+    groundingSources: options?.groundingSources,
+    preserveFigureMarkers: true,
+    stripPreChapterAdmin: !options?.keepPreChapterAdmin,
+    keepAlignmentNoteLines: Boolean(options?.keepPreChapterAdmin),
+  });
   const lines = normalizedMarkdown.replace(/\r\n/g, '\n').split('\n');
   const htmlParts: string[] = [];
+  const usedIllustrationIndices = new Set<number>();
   let i = 0;
   let figureIdx = 0;
 
@@ -345,17 +352,31 @@ async function markdownWithIllustrationsToWordHtml(
     }
 
     const unquotedTrimmed = trimmed.replace(/^>\s*/, '').trim();
+    if (
+      /^\*{0,2}(?:คำบรรยาย(?:ใต้)?ภาพ|คำอธิบาย(?:ใต้)?ภาพ|รายละเอียด(?:ประกอบ)?ภาพ|สาระสำคัญของภาพประกอบ)[^:：]*[:：]/i.test(
+        unquotedTrimmed
+      ) ||
+      /^\*{0,2}คำค้นหาภาพ\s*CC0/i.test(unquotedTrimmed) ||
+      /^\*{0,2}(?:AI\s*Image\s*Prompt|Prompt\s*สำหรับสร้างภาพ)/i.test(unquotedTrimmed)
+    ) {
+      i++;
+      continue;
+    }
+
+    const cleanFigMarker = trimmed.match(/^\[\[FIGURE:([^|\]]+)(?:\|([^\]]*))?\]\]$/i);
     const newFigMatch = unquotedTrimmed.match(/^\*{0,2}\[ตำแหน่งวางภาพที่\s*([^\]]+)\]\*{0,2}$/);
     const legacyFigMatch = trimmed.match(/^\[แทรกภาพที่\s*([^\]]+)\]$/);
 
-    if (newFigMatch || legacyFigMatch) {
+    if (cleanFigMarker || newFigMatch || legacyFigMatch) {
       let parsedId = `${figureIdx + 1}`;
       let parsedTitle = '';
       let caption = '';
-      let cc0Keywords = '';
-      let aiImagePrompt = '';
 
-      if (newFigMatch) {
+      if (cleanFigMarker) {
+        parsedId = cleanFigMarker[1].trim() || `${figureIdx + 1}`;
+        parsedTitle = (cleanFigMarker[2] || '').trim();
+        i++;
+      } else if (newFigMatch) {
         const inside = newFigMatch[1].trim();
         const idMatch = inside.match(/^(\d+(?:\.\d+)?)\s*[:：-]?\s*(.*)$/);
         parsedId = idMatch ? idMatch[1] : `${figureIdx + 1}`;
@@ -364,7 +385,21 @@ async function markdownWithIllustrationsToWordHtml(
         let cursor = i + 1;
         while (cursor < lines.length) {
           const rawNext = lines[cursor].trim();
-          if (!rawNext) break;
+          if (!rawNext) {
+            let peek = cursor + 1;
+            while (peek < lines.length && !lines[peek].trim()) peek++;
+            const peekClean = peek < lines.length ? lines[peek].trim().replace(/^>\s*/, '').trim() : '';
+            if (
+              peekClean &&
+              (/^\*{0,2}คำบรรยาย(?:ใต้)?ภาพ/i.test(peekClean) ||
+                /คำค้นหาภาพ\s*CC0|คำค้นหา\s*CC0/i.test(peekClean) ||
+                /AI\s*Image\s*Prompt|Prompt\s*สำหรับสร้างภาพ/i.test(peekClean))
+            ) {
+              cursor = peek;
+              continue;
+            }
+            break;
+          }
           const nextClean = rawNext.replace(/^>\s*/, '').trim();
           if (/^\*{0,2}\[ตำแหน่งวางภาพที่/.test(nextClean)) break;
           if (/^\*{0,2}คำบรรยาย(?:ใต้)?ภาพ/i.test(nextClean)) {
@@ -373,17 +408,10 @@ async function markdownWithIllustrationsToWordHtml(
               .replace(/^\*+|\*+$/g, '')
               .trim();
             cursor++;
-          } else if (/คำค้นหาภาพ\s*CC0|คำค้นหา\s*CC0/i.test(nextClean)) {
-            const kwMatch = nextClean.match(/["“`]([^"”`]+)["”`]/);
-            cc0Keywords = kwMatch
-              ? kwMatch[1].replace(/^["“]|["”]$/g, '').trim()
-              : nextClean.replace(/^[^:：]*[:：]\*{0,2}\s*/, '').replace(/[`*"“”]/g, '').trim();
-            cursor++;
-          } else if (/AI\s*Image\s*Prompt|Prompt\s*สำหรับสร้างภาพ/i.test(nextClean)) {
-            const prMatch = nextClean.match(/["“`]([^"”`]+)["”`]/);
-            aiImagePrompt = prMatch
-              ? prMatch[1].replace(/^["“]|["”]$/g, '').trim()
-              : nextClean.replace(/^[^:：]*[:：]\*{0,2}\s*/, '').replace(/[`*"“”]/g, '').trim();
+          } else if (
+            /คำค้นหาภาพ\s*CC0|คำค้นหา\s*CC0/i.test(nextClean) ||
+            /AI\s*Image\s*Prompt|Prompt\s*สำหรับสร้างภาพ/i.test(nextClean)
+          ) {
             cursor++;
           } else {
             break;
@@ -411,36 +439,35 @@ async function markdownWithIllustrationsToWordHtml(
         }
       }
 
-      const matched = illustrations.find((ill) => ill.figureId === parsedId) || illustrations[figureIdx];
+      const normalizedParsedId = parsedId.trim();
+      let matchedIndex = illustrations.findIndex(
+        (ill, idx) =>
+          !usedIllustrationIndices.has(idx) &&
+          (ill.figureId || '').trim() === normalizedParsedId
+      );
+      if (matchedIndex === -1 && figureIdx < illustrations.length && !usedIllustrationIndices.has(figureIdx)) {
+        matchedIndex = figureIdx;
+      }
+      if (matchedIndex === -1) {
+        matchedIndex = illustrations.findIndex((_, idx) => !usedIllustrationIndices.has(idx));
+      }
+      const matched = matchedIndex >= 0 ? illustrations[matchedIndex] : undefined;
+      if (matchedIndex >= 0) {
+        usedIllustrationIndices.add(matchedIndex);
+      }
       figureIdx++;
-      const finalCaption = caption || matched?.caption || parsedTitle;
-      const finalCc0 = cc0Keywords || matched?.cc0Keywords || '';
-      const finalAiPrompt = aiImagePrompt || matched?.aiImagePrompt || '';
-
-      const metaLines = [
-        `<figcaption style="margin-top:6pt; font-family:'Kanit', sans-serif; font-size:12pt; text-align:left;"><strong>ตำแหน่งวางภาพที่ ${escapeHtml(parsedId)}: ${escapeHtml(parsedTitle)}</strong><br/><em>คำบรรยายใต้ภาพ:</em> ${escapeHtml(finalCaption)}</figcaption>`,
-        finalCc0
-          ? `<div style="margin-top:3pt; font-family:'Kanit', sans-serif; font-size:12pt; color:#475569; text-align:left;"><em>คำค้นหาภาพ CC0 (Wikimedia Commons / Rawpixel / PxHere):</em> "${escapeHtml(finalCc0)}"</div>`
-          : '',
-        finalAiPrompt
-          ? `<div style="margin-top:2pt; font-family:'Kanit', sans-serif; font-size:12pt; color:#475569; text-align:left;"><em>AI Image Prompt:</em> "${escapeHtml(finalAiPrompt)}"</div>`
-          : '',
-      ]
-        .filter(Boolean)
-        .join('');
+      const figureLabel = formatStage5FigureLabel(parsedId, parsedTitle || matched?.title || '');
 
       if (matched?.svgMarkup) {
-        const pngDataUrl = await svgMarkupToPngDataUrl(matched.svgMarkup);
-        htmlParts.push(
-          `<figure style="border:1px solid #cbd5e1; padding:8pt; margin:10pt 0; text-align:center; page-break-inside:avoid;">` +
-            `<img src="${pngDataUrl}" width="560" style="width:155mm; height:auto; display:block; margin:0 auto;" alt="${escapeHtml(finalCaption)}" />` +
-            metaLines +
-            `</figure>`
+        const pngDataUrl = await svgMarkupToPngDataUrl(
+          matched.svgMarkup,
+          matched.title || parsedTitle,
+          ''
         );
-      } else {
         htmlParts.push(
-          `<figure style="border:1px dashed #64748b; padding:8pt; margin:10pt 0;">` +
-            metaLines +
+          `<figure style="margin:12pt 0; text-align:center; page-break-inside:avoid;">` +
+            `<img src="${pngDataUrl}" width="560" style="width:155mm; height:auto; display:block; margin:0 auto;" alt="${escapeHtml(figureLabel)}" />` +
+            `<figcaption style="margin-top:8pt; text-align:center; font-family:'Kanit', sans-serif; font-size:14pt; font-weight:600; color:#1e293b; text-indent:0;">${escapeHtml(figureLabel)}</figcaption>` +
             `</figure>`
         );
       }
@@ -450,7 +477,7 @@ async function markdownWithIllustrationsToWordHtml(
     const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
     if (hMatch) {
       const level = Math.min(4, Math.max(1, hMatch[1].length));
-      htmlParts.push(`<h${level}>${inlineMdToHtml(hMatch[2])}</h${level}>`);
+      htmlParts.push(`<h${level}>${inlineMdToHtml(stripCloTagsFromHeading(hMatch[2]))}</h${level}>`);
       i++;
       continue;
     }
@@ -543,7 +570,7 @@ async function markdownWithIllustrationsToWordHtml(
     while (
       i < lines.length &&
       lines[i].trim() !== '' &&
-      !/^(#{1,4}\s+|[-*•]\s+|\d+[.)]\s+|>\s?|```|---|\*\*\*|\[แทรกภาพที่|\*{0,2}\[ตำแหน่งวางภาพที่)/.test(
+      !/^(#{1,4}\s+|[-*•]\s+|\d+[.)]\s+|>\s?|```|---|\*\*\*|\[\[FIGURE:|\[แทรกภาพที่|\*{0,2}\[ตำแหน่งวางภาพที่)/.test(
         lines[i].trim()
       ) &&
       !(
@@ -556,6 +583,24 @@ async function markdownWithIllustrationsToWordHtml(
       i++;
     }
     htmlParts.push(`<p class="body-para">${inlineMdToHtml(para.join(' '))}</p>`);
+  }
+
+  // Append any generated illustrations that were not referenced by an inline placeholder tag
+  for (let idx = 0; idx < illustrations.length; idx++) {
+    if (usedIllustrationIndices.has(idx)) continue;
+    const ill = illustrations[idx];
+    if (!ill?.svgMarkup) continue;
+    const figId = ill.figureId || `${idx + 1}`;
+    const figTitle = ill.title || '';
+    const figureLabel = formatStage5FigureLabel(figId, figTitle);
+    const pngDataUrl = await svgMarkupToPngDataUrl(ill.svgMarkup, figTitle, '');
+
+    htmlParts.push(
+      `<figure style="margin:12pt 0; text-align:center; page-break-inside:avoid;">` +
+        `<img src="${pngDataUrl}" width="560" style="width:155mm; height:auto; display:block; margin:0 auto;" alt="${escapeHtml(figureLabel)}" />` +
+        `<figcaption style="margin-top:8pt; text-align:center; font-family:'Kanit', sans-serif; font-size:14pt; font-weight:600; color:#1e293b; text-indent:0;">${escapeHtml(figureLabel)}</figcaption>` +
+        `</figure>`
+    );
   }
 
   return htmlParts.join('\n');
@@ -594,15 +639,15 @@ div.WordSection1 {
 }
 body {
   font-family: "Kanit", sans-serif;
-  font-size: 12pt;
-  line-height: 1.4;
+  font-size: 14pt;
+  line-height: 1.5;
   color: #0f172a;
   margin: 0;
   padding: 0;
 }
 h1 {
   font-family: "Kanit", sans-serif;
-  font-size: 14pt;
+  font-size: 18pt;
   font-weight: bold;
   line-height: 1.35;
   color: #0f172a;
@@ -617,7 +662,7 @@ h1 {
 }
 h2 {
   font-family: "Kanit", sans-serif;
-  font-size: 14pt;
+  font-size: 16pt;
   font-weight: bold;
   line-height: 1.35;
   color: #0f172a;
@@ -629,9 +674,9 @@ h2 {
 }
 h3 {
   font-family: "Kanit", sans-serif;
-  font-size: 12pt;
+  font-size: 15pt;
   font-weight: bold;
-  line-height: 1.4;
+  line-height: 1.45;
   color: #0f172a;
   text-align: left;
   text-indent: 0;
@@ -641,9 +686,9 @@ h3 {
 }
 h4 {
   font-family: "Kanit", sans-serif;
-  font-size: 12pt;
+  font-size: 15pt;
   font-weight: bold;
-  line-height: 1.4;
+  line-height: 1.45;
   color: #1e293b;
   text-align: left;
   text-indent: 0;
@@ -653,14 +698,14 @@ h4 {
 }
 p, p.body-para {
   font-family: "Kanit", sans-serif;
-  font-size: 12pt;
+  font-size: 14pt;
   font-weight: normal;
-  line-height: 1.4;
+  line-height: 1.5;
   text-align: justify;
   text-justify: inter-character;
   text-indent: 1.25cm;
   margin-top: 0;
-  margin-bottom: 6pt;
+  margin-bottom: 7pt;
   mso-pagination: widow-orphan;
 }
 p.no-indent, header p, .doc-cover p, blockquote p, th p, td p, figcaption p {
@@ -672,39 +717,39 @@ p.no-indent, header p, .doc-cover p, blockquote p, th p, td p, figcaption p {
 }
 ul, ol {
   font-family: "Kanit", sans-serif;
-  font-size: 12pt;
-  line-height: 1.4;
+  font-size: 14pt;
+  line-height: 1.5;
   margin-top: 0;
-  margin-bottom: 6pt;
+  margin-bottom: 7pt;
   padding-left: 1.25cm;
   text-align: left;
   text-indent: 0;
 }
 li {
   font-family: "Kanit", sans-serif;
-  font-size: 12pt;
-  line-height: 1.4;
+  font-size: 14pt;
+  line-height: 1.5;
   text-align: left;
   text-indent: 0;
-  margin-bottom: 3pt;
+  margin-bottom: 4pt;
 }
 table {
   border-collapse: collapse;
   width: 100%;
   margin: 10pt 0;
   font-family: "Kanit", sans-serif;
-  font-size: 12pt;
-  line-height: 1.35;
+  font-size: 13pt;
+  line-height: 1.45;
 }
 th, td {
   border: 1px solid #64748b;
-  padding: 5pt 7pt;
+  padding: 5.5pt 7.5pt;
   vertical-align: top;
   text-align: left;
   text-indent: 0;
   font-family: "Kanit", sans-serif;
-  font-size: 12pt;
-  line-height: 1.35;
+  font-size: 13pt;
+  line-height: 1.45;
 }
 th {
   background-color: #f1f5f9;
@@ -713,18 +758,19 @@ th {
 figure {
   border: 1px solid #cbd5e1;
   background: #ffffff;
-  padding: 8pt 10pt;
+  padding: 10pt 12pt;
   margin: 12pt 0;
   text-align: center;
   page-break-inside: avoid;
 }
 figcaption {
   font-family: "Kanit", sans-serif;
-  font-size: 12pt;
-  line-height: 1.35;
-  color: #334155;
-  margin-top: 6pt;
-  text-align: left;
+  font-size: 14pt;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #1e293b;
+  margin-top: 8pt;
+  text-align: center;
   text-indent: 0;
 }
 blockquote {
@@ -733,7 +779,7 @@ blockquote {
   padding: 8pt 10pt;
   margin: 8pt 0;
   font-family: "Kanit", sans-serif;
-  font-size: 12pt;
+  font-size: 14pt;
   text-align: left;
   text-indent: 0;
 }
@@ -787,7 +833,10 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
   onDriveDocDeleted,
   onApproveAllGeneratedWeeks,
   approvedWeeksCount = 0,
+  stage6Slides = null,
+  onUpdateStage6Slides,
 }) => {
+  const [instructorReviewTriggerCount, setInstructorReviewTriggerCount] = useState(0);
   const weeksList = useMemo(() => {
     if (syllabus.weeklySchedule.length > 0) {
       return syllabus.weeklySchedule.map((w, idx) => {
@@ -861,7 +910,6 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
   const stage5DriveSubfolderName =
     getStageDriveSubfolderName(5) || '03-สร้างเอกสารประกอบการสอนประจำสัปดาห์';
-  const stage5DriveFolderPath = `${courseFolderName} / ${stage5DriveSubfolderName}`;
 
   const courseDisplay = useMemo(() => {
     const code = syllabus.courseInfo.courseCode || tqf.generalInfo.courseCode;
@@ -961,6 +1009,8 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
   const [weekRecords, setWeekRecords] = useState<Record<number, WeekTextbookRecord>>(buildInitialWeekRecords);
   const [selectedWeekIndex, setSelectedWeekIndex] = useState<number>(initialWeekIdx);
+  const stage5WeekFolderName = formatDriveWeekFolderName(selectedWeekIndex + 1);
+  const stage5DriveFolderPath = `${courseFolderName} / ${stage5DriveSubfolderName} / ${stage5WeekFolderName}`;
   const [activeSubtopicIndex, setActiveSubtopicIndex] = useState<number>(
     generatedTextbook?.activeSubtopicIndex ?? initialConfig?.activeSubtopicIndex ?? 0
   );
@@ -1055,9 +1105,13 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copiedAll, setCopiedAll] = useState(false);
 
-  // Google Drive -> Google Docs state (client-side OAuth, in-memory token only)
-  const [googleUser, setGoogleUser] = useState<GoogleAccountProfile | null>(null);
-  const [hasGoogleToken, setHasGoogleToken] = useState<boolean>(Boolean(getCachedGoogleAccessToken()));
+  // Google Drive -> Google Docs state (shared in-memory OAuth session across all stages)
+  const [googleUser, setGoogleUser] = useState<GoogleAccountProfile | null>(
+    () => getGoogleWorkspaceAuthSnapshot().profile
+  );
+  const [hasGoogleToken, setHasGoogleToken] = useState<boolean>(
+    () => getGoogleWorkspaceAuthSnapshot().hasAccessToken
+  );
   const [isSigningInGoogle, setIsSigningInGoogle] = useState<boolean>(false);
   const [driveFolderInput, setDriveFolderInput] = useState<string>(
     normalizeDriveFolderInput(
@@ -1120,6 +1174,11 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
   // Confirm regenerate inline (no window.confirm)
   const [confirmRegenSubtopicIdx, setConfirmRegenSubtopicIdx] = useState<number | null>(null);
+  const [confirmRegenWeek, setConfirmRegenWeek] = useState(false);
+  const [confirmRegenActiveDoc, setConfirmRegenActiveDoc] = useState(false);
+  const [regenSelectedWeeksModalOpen, setRegenSelectedWeeksModalOpen] = useState(false);
+  const [regenSelectedWeekIndices, setRegenSelectedWeekIndices] = useState<number[]>([]);
+  const [confirmRegenAllWeeksModalOpen, setConfirmRegenAllWeeksModalOpen] = useState(false);
 
   // Inline Edit Mode for a subtopic
   const [editDraft, setEditDraft] = useState<SubtopicEditDraft | null>(null);
@@ -1136,6 +1195,9 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
   const gdocsResultRef = useRef<HTMLDivElement | null>(null);
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
   const [measuredDomPages, setMeasuredDomPages] = useState<number>(0);
+  const [showTeachingPlanPreview, setShowTeachingPlanPreview] = useState<boolean>(false);
+  const [lastExportVerification, setLastExportVerification] =
+    useState<Stage5PostExportVerificationResult | null>(null);
 
   useEffect(() => {
     const unsubscribe = subscribeGoogleWorkspaceAuth((profile, tokenAvailable) => {
@@ -1232,6 +1294,38 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     };
   }, [weeksList, weekRecords]);
 
+  // All weeks whose subtopics are 100% completed — ready to batch-save into week01, week02, ... on Google Drive
+  const completedWeeksForDrive = useMemo(() => {
+    return weeksList
+      .map((w) => {
+        const wRec = weekRecords[w.index];
+        const subs = wRec?.subtopics || w.subtopics;
+        if (!wRec || subs.length === 0) return null;
+        const subRecords: SubtopicTextbookRecord[] = [];
+        for (let sIdx = 0; sIdx < subs.length; sIdx++) {
+          const sRec = wRec.subtopicRecords?.[sIdx];
+          if (!isSubtopicComplete(sRec)) return null;
+          if (sRec) subRecords.push(sRec);
+        }
+        const weekNumber = w.index + 1;
+        const totalPages = subRecords.reduce((sum, r) => sum + estimateA4PagesFromRecord(r), 0);
+        const totalImages = subRecords.reduce(
+          (sum, r) => sum + r.sections.reduce((acc, sec) => acc + (sec.illustrations?.length || 0), 0),
+          0
+        );
+        return {
+          weekMeta: w,
+          weekRec: wRec,
+          weekNumber,
+          weekFolderName: formatDriveWeekFolderName(weekNumber),
+          subRecords,
+          totalPages,
+          totalImages,
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+  }, [weeksList, weekRecords]);
+
   useEffect(() => {
     if (!a4Ref.current || (!blueprint && sections.length === 0)) {
       setMeasuredDomPages(0);
@@ -1257,6 +1351,11 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     const focus = wk?.subtopicRecords?.[focusSubIdx];
     const resolvedObe = nextObeAnalysis !== undefined ? nextObeAnalysis : obeAnalysis;
     const resolvedDocs = nextDocs !== undefined ? nextDocs : uploadedGoogleDocs;
+    const focusSections = focus?.sections ?? [];
+    const focusBpMd = focus?.blueprint?.blueprintMarkdown ?? '';
+    const resolvedDocHash =
+      focus?.documentContentHash ||
+      computeDocumentContentHash({ blueprintMarkdown: focusBpMd, sections: focusSections });
     onGenerateSuccess({
       title: focus?.blueprint?.title || `ตำราประกอบการสอน ${courseDisplay}`,
       subtitle: focus?.blueprint?.subtitle || `${courseDisplay} · ${wk?.weekLabel || ''}`,
@@ -1266,7 +1365,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       generatedAt: new Date().toISOString(),
       config: focus?.config,
       blueprint: focus?.blueprint ?? undefined,
-      sections: focus?.sections ?? [],
+      sections: focusSections,
       subtopicRecords: wk?.subtopicRecords || {},
       weekRecords: nextWeekRecords,
       obeAnalysis: resolvedObe ?? undefined,
@@ -1282,60 +1381,136 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       },
       uploadedGoogleDocs: resolvedDocs,
       fullMarkdown: buildAllWeeksMarkdown(nextWeekRecords),
+      documentVersion: focus?.documentVersion ?? generatedTextbook?.documentVersion ?? 1,
+      documentContentHash: resolvedDocHash,
+      lockedSectionNumbers: focus?.lockedSectionNumbers ?? generatedTextbook?.lockedSectionNumbers,
+      userEditedSectionNumbers:
+        focus?.userEditedSectionNumbers ?? generatedTextbook?.userEditedSectionNumbers,
+      lastManualEditAt: focus?.lastManualEditAt ?? generatedTextbook?.lastManualEditAt,
+      versionHistory: focus?.versionHistory ?? generatedTextbook?.versionHistory,
+      instructorReviewHistory:
+        focus?.instructorReviewHistory ?? generatedTextbook?.instructorReviewHistory,
+      latestReviewAt: focus?.latestReviewAt ?? generatedTextbook?.latestReviewAt,
+      latestReviewDocVersion:
+        focus?.latestReviewDocVersion ?? generatedTextbook?.latestReviewDocVersion,
     });
   };
 
-  // Build immediate deterministic 5-column OBE rows from TQF + Syllabus, upgraded automatically when AI OBE analysis runs
+  // Build immediate deterministic 5-column OBE rows with strict CLO (MKO.3) vs LO/SLO (Course Syllabus) separation
   const defaultObeWeeklyRows: WeeklyObeAnalysisRow[] = useMemo(() => {
+    const exactTqfClos = (tqf.aimsAndObjectives.clos || []).filter(
+      (c) => Boolean((c.code || '').trim() || (c.description || '').trim())
+    );
     const cloLookup = new Map<string, string>();
-    (tqf.aimsAndObjectives.clos || []).forEach((c) => {
-      const code = (c.code || '').trim();
-      if (code) cloLookup.set(code.toLowerCase(), `${code}: ${c.description}`);
+    exactTqfClos.forEach((c, idx) => {
+      const code = (c.code || `CLO ${idx + 1}`).trim();
+      cloLookup.set(code.toLowerCase(), `${code}: ${c.description}`);
+      const numMatch = code.match(/\d+/);
+      if (numMatch) {
+        cloLookup.set(`clo ${numMatch[0]}`, `${code}: ${c.description}`);
+        cloLookup.set(`clo${numMatch[0]}`, `${code}: ${c.description}`);
+      }
     });
-
-    const allLoPool: string[] = [
-      ...(tqf.aimsAndObjectives.courseAims || []).map((a, i) => `LO ${i + 1} (หมวด 2): ${a}`),
-      ...(tqf.learningOutcomesDevelopment?.domains || []).flatMap((d) =>
-        (d.outcomes || []).slice(0, 1).map((o) => `LO (${d.domainName}): ${o}`)
-      ),
-    ];
 
     const tqfAssessments = tqf.teachingAndAssessmentPlan.assessmentPlan || [];
 
     return weeksList.map((w, idx) => {
       const weekNum = idx + 1;
-      const rawCloRefs = Array.from(new Set([...(w.syllabusClos || []), ...(w.tqfClos || [])]));
+      const sylWeek = syllabus.weeklySchedule[idx];
+      const stage3Row = stage3Mapping?.mappings?.find((m) => m.weekNumber === weekNum);
+
+      // 1) CLO strictly from MKO.3 (exact authoritative wording & count, never inventing CLOs)
+      const rawCloRefs = Array.from(
+        new Set([
+          ...(stage3Row?.cloItems || []),
+          ...(sylWeek?.subtopicEntries?.flatMap((e) => e.clos || []) || []),
+          ...(sylWeek?.loDetails?.flatMap((d) => d.alignedClos || []) || []),
+          ...(w.tqfClos || []),
+          ...(w.syllabusClos || []).filter((ref) => /^CLO\s*\d+/i.test(ref.trim())),
+        ])
+      );
+      const matchedCloSet = new Map<string, string>();
+      for (const ref of rawCloRefs) {
+        const cleanRef = ref.trim();
+        if (!cleanRef) continue;
+        const direct = cloLookup.get(cleanRef.toLowerCase());
+        if (direct) {
+          matchedCloSet.set(direct, direct);
+          continue;
+        }
+        const matchedEntry = Array.from(cloLookup.entries()).find(([code]) =>
+          cleanRef.toLowerCase().includes(code)
+        );
+        if (matchedEntry) {
+          matchedCloSet.set(matchedEntry[1], matchedEntry[1]);
+        }
+      }
       const cloItems: string[] =
-        rawCloRefs.length > 0
-          ? rawCloRefs.map((ref) => {
-              const direct = cloLookup.get(ref.trim().toLowerCase());
-              if (direct) return direct;
-              const matchedEntry = Array.from(cloLookup.entries()).find(([code]) =>
-                ref.toLowerCase().includes(code)
-              );
-              return matchedEntry ? matchedEntry[1] : ref;
-            })
-          : (tqf.aimsAndObjectives.clos || [])
-              .slice(0, 2)
-              .map((c) => `${c.code}: ${c.description}`);
+        matchedCloSet.size > 0
+          ? Array.from(matchedCloSet.values())
+          : exactTqfClos.length > 0
+            ? [`${exactTqfClos[idx % exactTqfClos.length].code}: ${exactTqfClos[idx % exactTqfClos.length].description}`]
+            : [];
+
+      // 2) Weekly LO strictly from Course Syllabus / Stage 3 mapping (narrower scope than CLO — NEVER paste broad MKO.3 CLOs here)
+      const syllabusRawLos: string[] = Array.from(
+        new Set<string>(
+          [
+            ...(stage3Row?.loItems || []),
+            ...(sylWeek?.loDetails?.map((d) => d.text) || []),
+            ...(sylWeek?.cloLoSloReport?.topicLos || []),
+            ...(sylWeek?.subtopicEntries?.flatMap((e) => e.los || []) || []),
+            ...(sylWeek?.learningOutcomes || []).filter(
+              (item) =>
+                item.trim() &&
+                !/^CLO\s*\d+/i.test(item.trim()) &&
+                !exactTqfClos.some(
+                  (c) =>
+                    c.description &&
+                    item.trim().toLowerCase() === c.description.trim().toLowerCase()
+                )
+            ),
+          ]
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      );
 
       const loItems: string[] =
-        allLoPool.length > 0
-          ? [
-              allLoPool[idx % allLoPool.length],
-              ...(allLoPool.length > 1 ? [allLoPool[(idx + 1) % allLoPool.length]] : []),
-            ]
-          : [`LO ${weekNum}.1: บรรลุจุดมุ่งหมายการเรียนรู้ตามกรอบ มคอ.3 ประจำ${w.week}`];
-
-      const sloItems: string[] =
-        w.subtopics.length > 0
-          ? w.subtopics.map(
-              (sub, sIdx) =>
-                `SLO ${weekNum}.${sIdx + 1}: อธิบาย วิเคราะห์ และประยุกต์ใช้แนวคิดเรื่อง "${sub}" ได้อย่างถูกต้องตามหลักวิชาการ`
+        syllabusRawLos.length > 0
+          ? syllabusRawLos.map((lo, lIdx) =>
+              /^(?:LO)\s*\d+/i.test(lo) ? lo : `LO ${weekNum}.${lIdx + 1}: ${lo}`
             )
           : [
-              `SLO ${weekNum}.1: อธิบายและวิเคราะห์สาระสำคัญของหัวข้อ "${w.mainTopic || w.week}" ได้อย่างเป็นระบบ`,
+              `LO ${weekNum}.1: อธิบายและเชื่อมโยงหลักการสำคัญของหัวข้อ "${w.mainTopic || w.week}" ตามขอบเขตแผนการสอนประจำสัปดาห์ได้`,
             ];
+
+      // 3) Weekly SLO strictly from Course Syllabus subtopics / SLO table (measurable Bloom verbs, narrower than LO)
+      const syllabusRawSlos: string[] = Array.from(
+        new Set<string>(
+          [
+            ...(stage3Row?.sloItems || []),
+            ...(sylWeek?.subtopicEntries?.flatMap((e) => e.slos || []) || []),
+            ...(sylWeek?.cloLoSloReport?.sloTable?.map((r) => r.slo) || []),
+          ]
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      );
+
+      const sloItems: string[] =
+        syllabusRawSlos.length > 0
+          ? syllabusRawSlos.map((slo, sIdx) =>
+              /^(?:SLO)\s*\d+/i.test(slo) ? slo : `SLO ${weekNum}.${sIdx + 1}: ${slo}`
+            )
+          : w.subtopics.length > 0
+            ? w.subtopics.map(
+                (sub, sIdx) =>
+                  `SLO ${weekNum}.${sIdx + 1}: อธิบาย วิเคราะห์ และประยุกต์ใช้แนวคิดเรื่อง "${sub}" ได้อย่างถูกต้องตามหลักวิชาการ`
+              )
+            : [
+                `SLO ${weekNum}.1: อธิบายและวิเคราะห์สาระสำคัญของหัวข้อ "${w.mainTopic || w.week}" ได้อย่างเป็นระบบ`,
+              ];
 
       const assessmentItems: string[] = [];
       if (w.activities && w.activities.trim()) {
@@ -1365,7 +1540,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       });
 
       const mismatchNote = w.hasTopicMismatch
-        ? `หัวข้อ มคอ.3 ("${w.tqfTopic}") แตกต่างจาก Course Schedule ("${w.mainTopic}") — แนะนำบูรณาการโดยใช้ Course Schedule เป็นแกนหลัก`
+        ? `หัวข้อ มคอ.3 ("${w.tqfTopic}") แตกต่างจาก Course Syllabus ("${w.mainTopic}") — แนะนำบูรณาการโดยใช้ Course Syllabus เป็นแกนหลัก`
         : undefined;
 
       return {
@@ -1382,18 +1557,47 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
         mismatchNote,
       };
     });
-  }, [weeksList, tqf]);
+  }, [weeksList, tqf, syllabus.weeklySchedule, stage3Mapping]);
 
-  const obeWeeklyTableRows: WeeklyObeAnalysisRow[] = useMemo(() => {
-    if (obeAnalysis?.weeklyRows && obeAnalysis.weeklyRows.length > 0) {
-      return weeksList.map((w, idx) => {
-        const aiRow =
-          obeAnalysis.weeklyRows.find((r) => r.weekIndex === idx) || obeAnalysis.weeklyRows[idx];
-        return aiRow || defaultObeWeeklyRows[idx];
-      });
-    }
-    return defaultObeWeeklyRows;
+  // Normalize cross-week LO/SLO recurrence so repeated outcomes always preserve their canonical ID
+  const crossWeekObeAnalysis = useMemo(() => {
+    const baseRows: WeeklyObeAnalysisRow[] =
+      obeAnalysis?.weeklyRows && obeAnalysis.weeklyRows.length > 0
+        ? weeksList.map((_, idx) => {
+            const aiRow =
+              obeAnalysis.weeklyRows.find((r) => r.weekIndex === idx) || obeAnalysis.weeklyRows[idx];
+            return aiRow || defaultObeWeeklyRows[idx];
+          })
+        : defaultObeWeeklyRows;
+    return analyzeCrossWeekObeRecurrence(baseRows);
   }, [obeAnalysis, weeksList, defaultObeWeeklyRows]);
+
+  const obeWeeklyTableRows: WeeklyObeAnalysisRow[] = crossWeekObeAnalysis.normalizedRows;
+
+  // Live Pre-Export Quality Audit for the active subtopic textbook
+  const activePreExportAudit = useMemo(() => {
+    if (!blueprint) return null;
+    return auditStage5BeforeExport({
+      title: blueprint.title,
+      sections,
+    });
+  }, [blueprint, sections]);
+
+  const activeTeachingPlanMarkdown = useMemo(() => {
+    if (!blueprint) return '';
+    const basePlan = extractStage5TeachingPlanMarkdown(blueprint.blueprintMarkdown || '', sections);
+    const weekObeRow =
+      obeWeeklyTableRows.find((r) => r.weekIndex === selectedWeekIndex) ||
+      obeWeeklyTableRows[selectedWeekIndex];
+    const hasLoSloTable = /ความสัมพันธ์ระหว่าง\s*LO\s*และ\s*SLO/i.test(basePlan);
+    if (!hasLoSloTable && weekObeRow) {
+      const loSloMd = buildStage5LoSloRelationshipTableMarkdown(weekObeRow);
+      if (loSloMd) {
+        return `${basePlan}\n\n${loSloMd}`.trim();
+      }
+    }
+    return basePlan;
+  }, [blueprint, sections, obeWeeklyTableRows, selectedWeekIndex]);
 
   const updateCurrentWeekFields = (patch: Partial<WeekTextbookRecord>) => {
     setWeekRecords((prev) => {
@@ -1741,6 +1945,8 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     setActiveSubtopicIndex(subIdx);
     setEditDraft(null);
     setConfirmRegenSubtopicIdx(null);
+    setConfirmRegenWeek(false);
+    setConfirmRegenActiveDoc(false);
     stopRequestedRef.current = false;
     setBusyMode('subtopic');
     setErrorMessage(null);
@@ -1780,11 +1986,13 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     }
   };
 
-  // Generate ALL subtopics of the SELECTED WEEK
-  const handleGenerateCurrentWeekAllSubtopics = async () => {
+  // Generate or Force-Regenerate ALL subtopics of the SELECTED WEEK
+  const handleGenerateCurrentWeekAllSubtopics = async (forceRegenerate = false) => {
     stopRequestedRef.current = false;
     setEditDraft(null);
     setConfirmRegenSubtopicIdx(null);
+    setConfirmRegenWeek(false);
+    setConfirmRegenActiveDoc(false);
     setBusyMode('week-batch');
     setErrorMessage(null);
 
@@ -1795,24 +2003,24 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
         if (stopRequestedRef.current) break;
         setActiveSubtopicIndex(sIdx);
         let sRec = running[selectedWeekIndex]?.subtopicRecords?.[sIdx];
-        if (!sRec?.blueprint) {
+        if (forceRegenerate || !sRec?.blueprint) {
           setBatchProgressText(
-            `${currentWeekRecord.weekLabel} · หัวข้อย่อยที่ ${sIdx + 1}/${subs.length} · วางโครงร่าง`
+            `${currentWeekRecord.weekLabel} · หัวข้อย่อยที่ ${sIdx + 1}/${subs.length} · ${forceRegenerate ? 'สร้างโครงร่างใหม่' : 'วางโครงร่าง'}`
           );
           running = await executeBlueprintFor(running, selectedWeekIndex, sIdx);
           sRec = running[selectedWeekIndex]?.subtopicRecords?.[sIdx];
         }
         if (!sRec?.blueprint) continue;
 
-        const missingChapters = sRec.blueprint.chapters
+        const targetChapters = sRec.blueprint.chapters
           .slice()
           .sort((a, b) => a.chapterNumber - b.chapterNumber)
-          .filter((ch) => !sRec!.sections.some((sec) => sec.number === ch.chapterNumber));
+          .filter((ch) => forceRegenerate || !sRec!.sections.some((sec) => sec.number === ch.chapterNumber));
 
-        for (const ch of missingChapters) {
+        for (const ch of targetChapters) {
           if (stopRequestedRef.current) break;
           setBatchProgressText(
-            `${currentWeekRecord.weekLabel} · หัวข้อย่อยที่ ${sIdx + 1}/${subs.length} · ตอนที่ ${ch.chapterNumber}/${sRec.blueprint.chapters.length}`
+            `${currentWeekRecord.weekLabel} · หัวข้อย่อยที่ ${sIdx + 1}/${subs.length} · ${forceRegenerate ? 'สร้างใหม่ ' : ''}ตอนที่ ${ch.chapterNumber}/${sRec.blueprint.chapters.length}`
           );
           running = await executeChapterFor(running, selectedWeekIndex, sIdx, ch.chapterNumber);
         }
@@ -1829,11 +2037,29 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     }
   };
 
-  // Generate ALL WEEKS & ALL SUBTOPICS across the entire course (resilient per-week with Pause/Resume safety!)
-  const handleGenerateAllWeeks = async () => {
+  // Generate ALL WEEKS or Force-Regenerate SELECTED/ALL WEEKS & ALL SUBTOPICS across the course (resilient per-week with Pause/Resume safety!)
+  const handleGenerateAllWeeks = async (opts?: {
+    targetWeekIndices?: number[];
+    forceRegenerate?: boolean;
+  }) => {
+    const forceRegenerate = Boolean(opts?.forceRegenerate);
+    const targetWeeks =
+      opts?.targetWeekIndices && opts.targetWeekIndices.length > 0
+        ? weeksList.filter((w) => opts.targetWeekIndices!.includes(w.index))
+        : weeksList;
+    if (targetWeeks.length === 0) return;
+
+    const isSelectedSubset = Boolean(
+      opts?.targetWeekIndices && opts.targetWeekIndices.length > 0
+    );
+
     stopRequestedRef.current = false;
     setEditDraft(null);
     setConfirmRegenSubtopicIdx(null);
+    setConfirmRegenWeek(false);
+    setConfirmRegenActiveDoc(false);
+    setRegenSelectedWeeksModalOpen(false);
+    setConfirmRegenAllWeeksModalOpen(false);
     setBusyMode('all-weeks-batch');
     setErrorMessage(null);
     setBatchFailedWeeks([]);
@@ -1843,14 +2069,14 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     const failedList: string[] = [];
     const totalSubCount = Math.max(
       1,
-      weeksList.reduce((acc, w) => acc + (running[w.index]?.subtopics || w.subtopics).length, 0)
+      targetWeeks.reduce((acc, w) => acc + (running[w.index]?.subtopics || w.subtopics).length, 0)
     );
     let processedSubCount = 0;
 
     try {
-      for (let wPos = 0; wPos < weeksList.length; wPos++) {
+      for (let wPos = 0; wPos < targetWeeks.length; wPos++) {
         if (stopRequestedRef.current) break;
-        const wMeta = weeksList[wPos];
+        const wMeta = targetWeeks[wPos];
         const wIdx = wMeta.index;
         setSelectedWeekIndex(wIdx);
         onSelectedWeekIndexChange?.(wIdx);
@@ -1861,16 +2087,16 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
           if (stopRequestedRef.current) break;
           setActiveSubtopicIndex(sIdx);
           let sRec = running[wIdx]?.subtopicRecords?.[sIdx];
-          if (isSubtopicComplete(sRec)) {
+          if (!forceRegenerate && isSubtopicComplete(sRec)) {
             processedSubCount++;
             setBatchProgressPercent(Math.min(99, Math.round((processedSubCount / totalSubCount) * 100)));
             continue;
           }
 
           try {
-            if (!sRec?.blueprint) {
+            if (forceRegenerate || !sRec?.blueprint) {
               setBatchProgressText(
-                `สัปดาห์ที่ ${wPos + 1}/${weeksList.length} (${wMeta.week}) · หัวข้อย่อยที่ ${sIdx + 1}/${subs.length} · วางโครงร่าง`
+                `${forceRegenerate ? 'สร้างเนื้อหาใหม่ · ' : ''}สัปดาห์ที่ ${wPos + 1}/${targetWeeks.length} (${wMeta.week}) · หัวข้อย่อยที่ ${sIdx + 1}/${subs.length} · ${forceRegenerate ? 'วางโครงร่างใหม่' : 'วางโครงร่าง'}`
               );
               running = await executeBlueprintFor(running, wIdx, sIdx);
               sRec = running[wIdx]?.subtopicRecords?.[sIdx];
@@ -1880,15 +2106,17 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
               continue;
             }
 
-            const missingChapters = sRec.blueprint.chapters
+            const targetChapters = sRec.blueprint.chapters
               .slice()
               .sort((a, b) => a.chapterNumber - b.chapterNumber)
-              .filter((ch) => !sRec!.sections.some((sec) => sec.number === ch.chapterNumber));
+              .filter(
+                (ch) => forceRegenerate || !sRec!.sections.some((sec) => sec.number === ch.chapterNumber)
+              );
 
-            for (const ch of missingChapters) {
+            for (const ch of targetChapters) {
               if (stopRequestedRef.current) break;
               setBatchProgressText(
-                `สัปดาห์ที่ ${wPos + 1}/${weeksList.length} (${wMeta.week}) · หัวข้อย่อยที่ ${sIdx + 1}/${subs.length} · ตอนที่ ${ch.chapterNumber}/${sRec.blueprint.chapters.length}`
+                `${forceRegenerate ? 'สร้างเนื้อหาใหม่ · ' : ''}สัปดาห์ที่ ${wPos + 1}/${targetWeeks.length} (${wMeta.week}) · หัวข้อย่อยที่ ${sIdx + 1}/${subs.length} · ตอนที่ ${ch.chapterNumber}/${sRec.blueprint.chapters.length}`
               );
               running = await executeChapterFor(running, wIdx, sIdx, ch.chapterNumber);
             }
@@ -1905,11 +2133,15 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
       if (failedList.length > 0) {
         setErrorMessage(
-          `สร้างเอกสารครบทุกสัปดาห์เสร็จสิ้น (พบข้อผิดพลาด ${failedList.length} รายการ — กดปุ่ม "สร้างเอกสารประกอบการสอนทุกสัปดาห์" อีกครั้งเพื่อทำเฉพาะส่วนที่ค้างได้ทันที)`
+          `${forceRegenerate ? 'สร้างเนื้อหาใหม่' : 'สร้างเอกสารครบทุกสัปดาห์'}เสร็จสิ้น (พบข้อผิดพลาด ${failedList.length} รายการ — กดปุ่มสร้างเนื้อหาอีกครั้งเพื่อทำเฉพาะส่วนที่ค้างได้ทันที)`
         );
       } else if (!stopRequestedRef.current) {
         setSavedNotice(
-          `สร้างเอกสารประกอบการสอนครบทุกสัปดาห์ (${weeksList.length} สัปดาห์) เรียบร้อยแล้ว`
+          isSelectedSubset
+            ? `สร้างเนื้อหาใหม่สำหรับสัปดาห์ที่เลือก (${targetWeeks.length} สัปดาห์) เรียบร้อยแล้ว`
+            : forceRegenerate
+              ? `สร้างเนื้อหาใหม่ทั้งหมดครบทั้ง ${targetWeeks.length} สัปดาห์เรียบร้อยแล้ว`
+              : `สร้างเอกสารประกอบการสอนครบทุกสัปดาห์ (${targetWeeks.length} สัปดาห์) เรียบร้อยแล้ว`
         );
         setTimeout(() => setSavedNotice(null), 6000);
       }
@@ -1920,6 +2152,11 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       setBatchProgressPercent(0);
       stopRequestedRef.current = false;
     }
+  };
+
+  const openRegenSelectedWeeksModal = () => {
+    setRegenSelectedWeekIndices([selectedWeekIndex]);
+    setRegenSelectedWeeksModalOpen(true);
   };
 
   // Single chapter write / rewrite inside active subtopic
@@ -2060,13 +2297,58 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
           generatedAt: new Date().toISOString(),
         };
 
+    const nowIso = new Date().toISOString();
+    const prevVersion = existingSub?.documentVersion ?? 1;
+    const prevSections = existingSub?.sections || [];
+    const prevBpMd = existingSub?.blueprint?.blueprintMarkdown || '';
+    const changedSectionNumbers = updatedSections
+      .filter((uSec) => {
+        const prevSec = prevSections.find((p) => p.number === uSec.number);
+        return !prevSec || prevSec.markdown !== uSec.markdown || prevSec.title !== uSec.title;
+      })
+      .map((uSec) => uSec.number);
+    const nextUserEdited = Array.from(
+      new Set([...(existingSub?.userEditedSectionNumbers || []), ...changedSectionNumbers])
+    ).sort((a, b) => a - b);
+    const nextVersion = existingSub ? prevVersion + 1 : 1;
+    const prevHash =
+      existingSub?.documentContentHash ||
+      computeDocumentContentHash({ blueprintMarkdown: prevBpMd, sections: prevSections });
+    const nextHash = computeDocumentContentHash({
+      blueprintMarkdown: updatedBlueprint.blueprintMarkdown,
+      sections: updatedSections,
+    });
+    const nextVersionHistory = existingSub
+      ? [
+          ...(existingSub.versionHistory || []).filter((h) => h.version !== prevVersion),
+          {
+            version: prevVersion,
+            savedAt: nowIso,
+            reason: `สำรองก่อนผู้ใช้แก้ไขด้วยตนเองเป็น v${nextVersion}`,
+            contentHash: prevHash,
+            title: existingSub.blueprint?.title || title,
+            blueprintMarkdown: prevBpMd,
+            sections: prevSections.map((s) => ({ ...s })),
+          },
+        ].slice(-12)
+      : undefined;
+
     const nextSubRec: SubtopicTextbookRecord = {
       subtopicIndex,
       subtopicTitle: config.activeSubtopicTitle,
       config,
       blueprint: updatedBlueprint,
       sections: updatedSections,
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
+      documentVersion: nextVersion,
+      documentContentHash: nextHash,
+      lockedSectionNumbers: existingSub?.lockedSectionNumbers,
+      userEditedSectionNumbers: nextUserEdited,
+      lastManualEditAt: nowIso,
+      versionHistory: nextVersionHistory,
+      instructorReviewHistory: existingSub?.instructorReviewHistory,
+      latestReviewAt: existingSub?.latestReviewAt,
+      latestReviewDocVersion: existingSub?.latestReviewDocVersion,
     };
 
     const nextWeekRecords: Record<number, WeekTextbookRecord> = {
@@ -2077,14 +2359,85 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
           ...existingWk.subtopicRecords,
           [subtopicIndex]: nextSubRec,
         },
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       },
     };
     setWeekRecords(nextWeekRecords);
     syncToParent(nextWeekRecords, weekIndex, subtopicIndex);
     setEditDraft(null);
-    setSavedNotice(`บันทึกการแก้ไข "${config.activeSubtopicTitle}" เรียบร้อยแล้ว`);
-    setTimeout(() => setSavedNotice(null), 3000);
+    setSavedNotice(
+      `บันทึกการแก้ไข "${config.activeSubtopicTitle}" เรียบร้อยแล้ว (v${nextVersion} · ป้องกันไม่ให้ AI เขียนทับส่วนที่แก้ไขเอง)`
+    );
+    setTimeout(() => setSavedNotice(null), 3500);
+  };
+
+  const handleToggleSectionLock = (sectionNumber: number) => {
+    const existingWk = weekRecords[selectedWeekIndex] || currentWeekRecord;
+    const existingSub = existingWk.subtopicRecords[safeActiveSubtopicIdx];
+    if (!existingSub) return;
+    const currentLocks = existingSub.lockedSectionNumbers || [];
+    const nextLocks = currentLocks.includes(sectionNumber)
+      ? currentLocks.filter((n) => n !== sectionNumber)
+      : [...currentLocks, sectionNumber].sort((a, b) => a - b);
+    const nextSub: SubtopicTextbookRecord = {
+      ...existingSub,
+      lockedSectionNumbers: nextLocks,
+    };
+    const nextWeekRecords: Record<number, WeekTextbookRecord> = {
+      ...weekRecords,
+      [selectedWeekIndex]: {
+        ...existingWk,
+        subtopicRecords: {
+          ...existingWk.subtopicRecords,
+          [safeActiveSubtopicIdx]: nextSub,
+        },
+      },
+    };
+    setWeekRecords(nextWeekRecords);
+    syncToParent(nextWeekRecords, selectedWeekIndex, safeActiveSubtopicIdx);
+  };
+
+  const handleInstructorReviewDocUpdate = (updatedDoc: TextbookGeneratedData) => {
+    const existingWk = weekRecords[selectedWeekIndex] || currentWeekRecord;
+    const existingSub = existingWk.subtopicRecords[safeActiveSubtopicIdx];
+    if (!existingSub) {
+      onGenerateSuccess(updatedDoc);
+      return;
+    }
+    const updatedSubFromDoc =
+      updatedDoc.weekRecords?.[selectedWeekIndex]?.subtopicRecords?.[safeActiveSubtopicIdx];
+    const nextSub: SubtopicTextbookRecord = {
+      ...existingSub,
+      ...(updatedSubFromDoc || {}),
+      blueprint: updatedDoc.blueprint ?? updatedSubFromDoc?.blueprint ?? existingSub.blueprint,
+      sections: updatedDoc.sections?.length ? updatedDoc.sections : existingSub.sections,
+      updatedAt: new Date().toISOString(),
+      documentVersion: updatedDoc.documentVersion ?? existingSub.documentVersion,
+      documentContentHash: updatedDoc.documentContentHash ?? existingSub.documentContentHash,
+      lockedSectionNumbers: updatedDoc.lockedSectionNumbers ?? existingSub.lockedSectionNumbers,
+      userEditedSectionNumbers:
+        updatedDoc.userEditedSectionNumbers ?? existingSub.userEditedSectionNumbers,
+      lastManualEditAt: updatedDoc.lastManualEditAt ?? existingSub.lastManualEditAt,
+      versionHistory: updatedDoc.versionHistory ?? existingSub.versionHistory,
+      instructorReviewHistory:
+        updatedDoc.instructorReviewHistory ?? existingSub.instructorReviewHistory,
+      latestReviewAt: updatedDoc.latestReviewAt ?? existingSub.latestReviewAt,
+      latestReviewDocVersion:
+        updatedDoc.latestReviewDocVersion ?? existingSub.latestReviewDocVersion,
+    };
+    const nextWeekRecords: Record<number, WeekTextbookRecord> = {
+      ...weekRecords,
+      [selectedWeekIndex]: {
+        ...existingWk,
+        subtopicRecords: {
+          ...existingWk.subtopicRecords,
+          [safeActiveSubtopicIdx]: nextSub,
+        },
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    setWeekRecords(nextWeekRecords);
+    syncToParent(nextWeekRecords, selectedWeekIndex, safeActiveSubtopicIdx);
   };
 
   const handleAddDraftSection = () => {
@@ -2114,6 +2467,11 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     setRegeneratingFigureKey(key);
     setErrorMessage(null);
     try {
+      const currentSec = activeRecord.sections.find((s) => s.number === sectionNumber);
+      const currentIll = currentSec?.illustrations?.find((ill) => ill.figureId === req.figureId);
+      const prevLayoutMatch = currentIll?.svgMarkup?.match(/data-stage5-infographic\s*=\s*["']([^"']+)["']/i);
+      const previousLayout = prevLayoutMatch?.[1] || undefined;
+
       const startPayload = await fetchApiJson<{ jobId: string }>(
         '/api/generate/textbook/illustration',
         {
@@ -2125,6 +2483,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
             weekLabel: activeRecord.config.weekLabel,
             subtopicTitle: activeRecord.subtopicTitle,
             chapterTitle,
+            previousLayout,
           }),
         },
         `ไม่สามารถสร้างภาพที่ ${req.figureId} ใหม่ได้`
@@ -2227,110 +2586,200 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       const wkTopic = weekRec?.mainTopic || weekMeta.mainTopic;
       for (const rec of subRecords) {
         if (!rec.blueprint) continue;
-        const bpHtml = await markdownWithIllustrationsToWordHtml(rec.blueprint.blueprintMarkdown, []);
+        const sortedSecs = [...rec.sections].sort((a, b) => a.number - b.number);
         const secHtmlParts: string[] = [];
-        for (const sec of [...rec.sections].sort((a, b) => a.number - b.number)) {
+        for (let sIdx = 0; sIdx < sortedSecs.length; sIdx++) {
+          const sec = sortedSecs[sIdx];
           const secBody = await markdownWithIllustrationsToWordHtml(
             sec.markdown,
-            sec.illustrations || []
+            sec.illustrations || [],
+            { groundingSources: sec.groundingSources }
           );
           secHtmlParts.push(
-            `<article class="a4-section-break"><h2>${escapeHtml(sanitizeStage5ExportText(sec.title))}</h2>${secBody}</article>`
+            `<article${sIdx > 0 ? ' class="a4-section-break"' : ''}><h2>${escapeHtml(stripCloTagsFromHeading(sanitizeStage5ExportText(sec.title)))}</h2>${secBody}</article>`
           );
         }
+
+        // Only continuous learner textbook content (Teaching Plan / OBE admin is exported separately!)
+        const fallbackBody =
+          secHtmlParts.length > 0
+            ? secHtmlParts.join('\n')
+            : await markdownWithIllustrationsToWordHtml(rec.blueprint.blueprintMarkdown, [], {
+                keepPreChapterAdmin: true,
+              });
 
         bodySections.push(
           `<section class="a4-section-break">` +
             `<header style="border-bottom:2px solid #0f172a; padding-bottom:10pt; margin-bottom:14pt;">` +
             `<div style="font-family:'Kanit', sans-serif; font-size:12pt; color:#1e3a8a; font-weight:bold; text-align:left;">${escapeHtml(wkLabel)} · ${escapeHtml(wkTopic)}</div>` +
-            `<h1>${escapeHtml(sanitizeStage5ExportText(rec.blueprint.title))}</h1>` +
+            `<h1>${escapeHtml(stripCloTagsFromHeading(sanitizeStage5ExportText(rec.blueprint.title)))}</h1>` +
             `<p class="no-indent" style="font-family:'Kanit', sans-serif; font-size:12pt; font-weight:bold; color:#334155;">หัวข้อย่อยที่ ${rec.subtopicIndex + 1}: ${escapeHtml(rec.subtopicTitle)}</p>` +
             `</header>` +
-            `<h2>ส่วนที่ 1: โครงร่างเอกสาร แผนผังจำนวนหน้า และแผนภาพประกอบ</h2>` +
-            bpHtml +
-            secHtmlParts.join('\n') +
+            fallbackBody +
             `</section>`
         );
       }
     }
 
     const safeCourse = courseDisplay.replace(/[^\wก-๙-]+/g, '_').slice(0, 48) || 'course';
-    const docTitle = `เอกสารคำสอนทั้งหมดทุกสัปดาห์ - ${courseDisplay}`;
+    const docTitle = `เอกสารประกอบการสอนทั้งหมดทุกสัปดาห์ - ${courseDisplay}`;
     const docHtml = wrapWordDocumentHtml(docTitle, bodySections.join('\n'));
     return {
       title: docTitle,
-      safeFileName: `เอกสารคำสอนทั้งหมดทุกสัปดาห์_${safeCourse}_A4.doc`,
+      safeFileName: `เอกสารประกอบการสอนทั้งหมดทุกสัปดาห์_${safeCourse}_A4.doc`,
       html: docHtml,
       weekCount: allGeneratedWeeks.length,
       subtopicCount: totalIncludedSubtopics,
     };
   };
 
-  // Shared HTML builder for the ACTIVE subtopic (reused by Word .doc and Google Docs)
-  // Always builds clean semantic Word HTML compliant with Thai Typography & Word A4 rules
+  // Shared HTML builder for the ACTIVE subtopic (CLEAN LEARNER TEXTBOOK — starting directly at บทที่ 1, no OBE admin plan mixed in!)
   const buildActiveSubtopicWordHtmlPayload = async (): Promise<{
     title: string;
     safeFileName: string;
     html: string;
+    expectedImages: number;
   } | null> => {
     if (!blueprint) return null;
 
-    const bpHtml = await markdownWithIllustrationsToWordHtml(blueprint.blueprintMarkdown, []);
+    const sortedSections = [...sections].sort((a, b) => a.number - b.number);
     const secHtmlParts: string[] = [];
-    for (const sec of [...sections].sort((a, b) => a.number - b.number)) {
+    let expectedImages = 0;
+    for (let idx = 0; idx < sortedSections.length; idx++) {
+      const sec = sortedSections[idx];
+      expectedImages += sec.illustrations?.length || 0;
       const secBody = await markdownWithIllustrationsToWordHtml(
         sec.markdown,
-        sec.illustrations || []
+        sec.illustrations || [],
+        { groundingSources: sec.groundingSources }
       );
       secHtmlParts.push(
-        `<article class="a4-section-break"><h2>${escapeHtml(sanitizeStage5ExportText(sec.title))}</h2>${secBody}</article>`
+        `<article${idx > 0 ? ' class="a4-section-break"' : ''}><h2>${escapeHtml(stripCloTagsFromHeading(sanitizeStage5ExportText(sec.title)))}</h2>${secBody}</article>`
       );
     }
 
+    const buildHtmlAutoTocBlock = (
+      secList: TextbookSection[]
+    ): string => {
+      const tocEntries = buildStage5AutoTocEntries(secList);
+      if (tocEntries.length < 2) return '';
+      const itemsHtml = tocEntries
+        .slice(0, 45)
+        .map((entry) => {
+          const isTop = entry.level <= 2;
+          return `<li style="margin:${isTop ? '4pt 0 2pt 0' : '1.5pt 0 1.5pt 16pt'}; font-weight:${isTop ? '600' : '400'}; font-size:${isTop ? '12.5pt' : '11.5pt'}; color:${isTop ? '#0f172a' : '#334155'}; list-style:none;">${isTop ? '• ' : '– '}${escapeHtml(entry.title)}</li>`;
+        })
+        .join('');
+      return (
+        `<section style="margin:0 0 16pt 0; padding:12pt 14pt; background:#f8fafc; border:1px solid #cbd5e1; border-radius:6px;">` +
+        `<h2 style="margin:0 0 8pt 0; font-size:14pt; color:#0f172a; border-bottom:1px solid #cbd5e1; padding-bottom:4pt;">สารบัญ</h2>` +
+        `<ul style="margin:0; padding:0;">${itemsHtml}</ul>` +
+        `</section>`
+      );
+    };
+
+    const contentHtml =
+      secHtmlParts.length > 0
+        ? `${buildHtmlAutoTocBlock(sortedSections)}${secHtmlParts.join('\n')}`
+        : await markdownWithIllustrationsToWordHtml(blueprint.blueprintMarkdown, [], {
+            keepPreChapterAdmin: true,
+          });
+
+    const cleanTitle = stripCloTagsFromHeading(sanitizeStage5ExportText(blueprint.title));
+    const cleanSubtitle = stripCloTagsFromHeading(sanitizeStage5ExportText(blueprint.subtitle));
+    const headerMetaLine = [
+      `${blueprint.weekLabel} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1}`,
+      cleanSubtitle,
+    ]
+      .filter(Boolean)
+      .join('  |  ');
     const bodyHtml =
-      `<header style="border-bottom:2px solid #0f172a; padding-bottom:10pt; margin-bottom:14pt;">` +
-      `<div style="font-family:'Kanit', sans-serif; font-size:12pt; color:#1e3a8a; font-weight:bold; text-align:left;">${escapeHtml(blueprint.weekLabel)} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1}</div>` +
-      `<h1>${escapeHtml(sanitizeStage5ExportText(blueprint.title))}</h1>` +
-      `<p class="no-indent" style="font-family:'Kanit', sans-serif; font-size:12pt; color:#334155;">${escapeHtml(sanitizeStage5ExportText(blueprint.subtitle))}</p>` +
+      `<header style="border-bottom:2px solid #0f172a; padding-bottom:8pt; margin-bottom:14pt; text-align:left;">` +
+      `<h1 style="margin:0 0 4pt 0; font-size:17pt; line-height:1.3; color:#0f172a; text-align:left;">${escapeHtml(cleanTitle)}</h1>` +
+      `<p class="no-indent" style="margin:0; font-family:'Kanit', sans-serif; font-size:11.5pt; color:#475569; text-align:left;">${escapeHtml(headerMetaLine)}</p>` +
       `</header>` +
-      `<h2>ส่วนที่ 1: โครงร่างเอกสาร แผนผังจำนวนหน้า และแผนภาพประกอบ</h2>` +
-      bpHtml +
-      secHtmlParts.join('\n');
+      contentHtml;
 
     const weekLabelStr = activeConfig?.weekLabel || currentWeekRecord.weekLabel || `สัปดาห์ที่ ${selectedWeekIndex + 1}`;
     const safeWeek = weekLabelStr.replace(/[^\wก-๙-]+/g, '_');
-    const docTitle = `${weekLabelStr} หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1} - ${blueprint.title}`;
+    const docTitle = `${weekLabelStr} หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1} - ${cleanTitle}`;
     const docHtml = wrapWordDocumentHtml(docTitle, bodyHtml);
     return {
       title: docTitle,
-      safeFileName: `ตำราคำสอน_${safeWeek}_หัวข้อย่อยที่_${safeActiveSubtopicIdx + 1}_A4.doc`,
+      safeFileName: `เอกสารประกอบการสอน_${safeWeek}_หัวข้อย่อยที่_${safeActiveSubtopicIdx + 1}_A4.docx`,
       html: docHtml,
+      expectedImages,
     };
   };
 
-  // Shared HTML builder merging Part 1, Part 2, Part 3 (and any additional parts 4+) from the table into ONE single Google Docs file
+  // Dedicated HTML builder for the SEPARATED Teaching Plan & OBE Alignment Guide (Landscape A4 for instructors)
+  const buildTeachingPlanHtmlPayload = async (): Promise<{
+    title: string;
+    safeFileName: string;
+    html: string;
+    planMarkdown: string;
+  } | null> => {
+    if (!blueprint) return null;
+    const planMd = activeTeachingPlanMarkdown || blueprint.blueprintMarkdown;
+    if (!planMd.trim()) return null;
+
+    const planBody = await markdownWithIllustrationsToWordHtml(planMd, [], {
+      keepPreChapterAdmin: true,
+    });
+    const weekLabelStr = activeConfig?.weekLabel || currentWeekRecord.weekLabel || `สัปดาห์ที่ ${selectedWeekIndex + 1}`;
+    const safeWeek = weekLabelStr.replace(/[^\wก-๙-]+/g, '_');
+    const cleanTitle = stripCloTagsFromHeading(sanitizeStage5ExportText(blueprint.title));
+    const docTitle = `แผนบริหารการสอนและตาราง OBE (แนวนอน) - ${weekLabelStr} - ${cleanTitle}`;
+
+    const headerMetaLine = [
+      courseDisplay,
+      `${weekLabelStr} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1}: ${blueprint.subtopicTitle}`,
+    ]
+      .filter(Boolean)
+      .join('  |  ');
+
+    const bodyHtml =
+      `<header style="border-bottom:2px solid #0f172a; padding-bottom:8pt; margin-bottom:14pt; text-align:left;">` +
+      `<h1 style="margin:0 0 4pt 0; font-size:17pt; line-height:1.3; color:#0f172a; text-align:left;">แผนบริหารการสอน 90 นาที และตารางเชื่อมโยง OBE: ${escapeHtml(cleanTitle)}</h1>` +
+      `<p class="no-indent" style="margin:0; font-family:'Kanit', sans-serif; font-size:11.5pt; color:#475569; text-align:left;">${escapeHtml(headerMetaLine)}</p>` +
+      `</header>` +
+      planBody;
+
+    return {
+      title: docTitle,
+      safeFileName: `แผนบริหารการสอน_OBE_${safeWeek}_หัวข้อย่อยที่_${safeActiveSubtopicIdx + 1}_แนวนอน.docx`,
+      html: wrapWordDocumentHtml(docTitle, bodyHtml),
+      planMarkdown: planMd,
+    };
+  };
+
+  // Shared HTML builder merging Part 1, Part 2, Part 3 (and any additional parts 4+) into ONE clean learner textbook file
   const buildMergedPartsWordHtmlPayload = async (): Promise<{
     title: string;
     safeFileName: string;
     html: string;
     partCount: number;
     partLabels: string;
+    expectedImages: number;
   } | null> => {
     if (!blueprint) return null;
     const sortedSections = [...sections].sort((a, b) => a.number - b.number);
     if (sortedSections.length === 0) return null;
 
     const secHtmlParts: string[] = [];
+    let expectedImages = 0;
     for (let idx = 0; idx < sortedSections.length; idx++) {
       const sec = sortedSections[idx];
-      const cleanSecTitle = sanitizeStage5ExportText(sec.title);
+      expectedImages += sec.illustrations?.length || 0;
+      const cleanSecTitle = stripCloTagsFromHeading(sanitizeStage5ExportText(sec.title));
       const hasPartPrefix = /^\s*ส่วนที่\s*\d+/i.test(cleanSecTitle);
       const headingText = hasPartPrefix
         ? cleanSecTitle
         : `ส่วนที่ ${sec.number}: ${cleanSecTitle}`;
       const secBody = await markdownWithIllustrationsToWordHtml(
         sec.markdown,
-        sec.illustrations || []
+        sec.illustrations || [],
+        { groundingSources: sec.groundingSources }
       );
       secHtmlParts.push(
         `<article${idx > 0 ? ' class="a4-section-break"' : ''}>` +
@@ -2344,43 +2793,332 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     const weekLabelStr =
       activeConfig?.weekLabel || currentWeekRecord.weekLabel || `สัปดาห์ที่ ${selectedWeekIndex + 1}`;
     const safeWeek = weekLabelStr.replace(/[^\wก-๙-]+/g, '_');
-    const cleanBpTitle = sanitizeStage5ExportText(blueprint.title);
-    const cleanBpSubtitle = sanitizeStage5ExportText(blueprint.subtitle);
+    const cleanBpTitle = stripCloTagsFromHeading(sanitizeStage5ExportText(blueprint.title));
+    const cleanBpSubtitle = stripCloTagsFromHeading(sanitizeStage5ExportText(blueprint.subtitle));
+    const tocEntries = buildStage5AutoTocEntries(sortedSections);
+    const tocHtml =
+      tocEntries.length >= 2
+        ? `<section style="margin:0 0 16pt 0; padding:12pt 14pt; background:#f8fafc; border:1px solid #cbd5e1; border-radius:6px;">` +
+          `<h2 style="margin:0 0 8pt 0; font-size:16pt; color:#0f172a; border-bottom:1px solid #cbd5e1; padding-bottom:4pt;">สารบัญ</h2>` +
+          `<ul style="margin:0; padding:0;">${tocEntries
+            .slice(0, 45)
+            .map((entry) => {
+              const isTop = entry.level <= 2;
+              return `<li style="margin:${isTop ? '4pt 0 2pt 0' : '1.5pt 0 1.5pt 16pt'}; font-weight:${isTop ? '600' : '400'}; font-size:${isTop ? '14pt' : '13pt'}; color:${isTop ? '#0f172a' : '#334155'}; list-style:none;">${isTop ? '• ' : '– '}${escapeHtml(entry.title)}</li>`;
+            })
+            .join('')}</ul></section>`
+        : '';
+
+    const mergedMetaLine = [
+      `${weekLabelStr} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1} (${partLabels})`,
+      cleanBpSubtitle,
+    ]
+      .filter(Boolean)
+      .join('  |  ');
 
     const bodyHtml =
-      `<header style="border-bottom:2px solid #0f172a; padding-bottom:10pt; margin-bottom:14pt;">` +
-      `<div style="font-family:'Kanit', sans-serif; font-size:12pt; color:#1e3a8a; font-weight:bold; text-align:left;">${escapeHtml(weekLabelStr)} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1} · รวมเอกสารฉบับเต็มครบทั้ง ${sortedSections.length} ส่วน (${escapeHtml(partLabels)})</div>` +
-      `<h1>${escapeHtml(cleanBpTitle)}</h1>` +
-      (cleanBpSubtitle
-        ? `<p class="no-indent" style="font-family:'Kanit', sans-serif; font-size:12pt; color:#334155;">${escapeHtml(cleanBpSubtitle)}</p>`
-        : '') +
+      `<header style="border-bottom:2px solid #0f172a; padding-bottom:8pt; margin-bottom:14pt; text-align:left;">` +
+      `<h1 style="margin:0 0 4pt 0; font-size:18pt; line-height:1.3; color:#0f172a; text-align:left;">${escapeHtml(cleanBpTitle)}</h1>` +
+      `<p class="no-indent" style="margin:0; font-family:'Kanit', sans-serif; font-size:13pt; color:#475569; text-align:left;">${escapeHtml(mergedMetaLine)}</p>` +
       `</header>` +
+      tocHtml +
       secHtmlParts.join('\n');
 
     const docTitle = `${weekLabelStr} - ${cleanBpTitle} (รวมครบ ${sortedSections.length} ส่วน)`;
     const docHtml = wrapWordDocumentHtml(docTitle, bodyHtml);
     return {
       title: docTitle,
-      safeFileName: `เอกสารประกอบการสอน_${safeWeek}_รวมครบ_${sortedSections.length}_ส่วน_A4.doc`,
+      safeFileName: `เอกสารประกอบการสอน_${safeWeek}_รวมครบ_${sortedSections.length}_ส่วน_A4.docx`,
       html: docHtml,
       partCount: sortedSections.length,
       partLabels,
+      expectedImages,
     };
   };
 
-  // DOWNLOAD 1: ALL WEEKS & ALL SUBTOPICS COMBINED (.doc A4 with embedded PNG illustrations & TOC)
+  // Helper: build clean OOXML .docx for a single subtopic record (used for weekly Google Drive batch save)
+  const buildStage5DocxForSubtopicRecord = async (
+    weekMeta: { index: number; week: string; mainTopic: string },
+    weekRec: WeekTextbookRecord,
+    rec: SubtopicTextbookRecord
+  ): Promise<{
+    title: string;
+    docxBlob: Blob;
+    totalIllustrations: number;
+  } | null> => {
+    if (!rec.blueprint) return null;
+    const sortedSections = [...rec.sections].sort((a, b) => a.number - b.number);
+    let totalIllustrations = 0;
+    const docxSections: Stage5DocxSectionInput[] = [];
+
+    if (sortedSections.length > 0) {
+      sortedSections.forEach((sec, idx) => {
+        const secIllustrations = sec.illustrations || [];
+        totalIllustrations += secIllustrations.length;
+        docxSections.push({
+          heading: stripCloTagsFromHeading(sanitizeStage5ExportText(sec.title)),
+          markdown: sanitizeStage5ExportText(sec.markdown),
+          illustrations: secIllustrations,
+          groundingSources: sec.groundingSources,
+          pageBreakBefore: idx > 0,
+        });
+      });
+    } else {
+      docxSections.push({
+        heading: 'โครงร่างเอกสารประกอบการสอน',
+        markdown: sanitizeStage5ExportText(rec.blueprint.blueprintMarkdown),
+        illustrations: [],
+        keepPreChapterAdmin: true,
+        pageBreakBefore: false,
+      });
+    }
+
+    const weekLabelStr =
+      rec.config?.weekLabel || weekRec.weekLabel || weekMeta.week || `สัปดาห์ที่ ${weekMeta.index + 1}`;
+    const cleanBpTitle = stripCloTagsFromHeading(sanitizeStage5ExportText(rec.blueprint.title));
+    const cleanBpSubtitle = stripCloTagsFromHeading(sanitizeStage5ExportText(rec.blueprint.subtitle));
+    const docTitle = `${weekLabelStr} หัวข้อย่อยที่ ${rec.subtopicIndex + 1} - ${cleanBpTitle}`;
+
+    const docxBlob = await buildStage5DocxBlob({
+      title: cleanBpTitle,
+      subtitle: cleanBpSubtitle || undefined,
+      metaLines: [`${rec.blueprint.weekLabel || weekLabelStr} · หัวข้อย่อยที่ ${rec.subtopicIndex + 1}`],
+      sections: docxSections,
+    });
+
+    return { title: docTitle, docxBlob, totalIllustrations };
+  };
+
+  // Native OOXML .docx builder for Google Docs upload (CLEAN LEARNER TEXTBOOK ONLY — Teaching Plan separated!)
+  const buildStage5DocxForMode = async (
+    mode: 'all' | 'active' | 'merged-parts'
+  ): Promise<{
+    title: string;
+    docxBlob: Blob;
+    totalIllustrations: number;
+  } | null> => {
+    if (mode === 'all') {
+      const allGeneratedWeeks = weeksList
+        .map((w) => {
+          const wRec = weekRecords[w.index];
+          const subs = Object.values(wRec?.subtopicRecords || {})
+            .filter((r) => r.blueprint || r.sections.length > 0)
+            .sort((a, b) => a.subtopicIndex - b.subtopicIndex);
+          return { weekMeta: w, weekRec: wRec, subRecords: subs };
+        })
+        .filter((item) => item.subRecords.length > 0);
+
+      if (allGeneratedWeeks.length === 0) return null;
+
+      const tocRows: NonNullable<Stage5DocxBuildInput['tocRows']> = [];
+      const docxSections: Stage5DocxSectionInput[] = [];
+      let totalIllustrations = 0;
+
+      for (const { weekMeta, weekRec, subRecords } of allGeneratedWeeks) {
+        const wkLabel = weekRec?.weekLabel || weekMeta.week;
+        const wkTopic = weekRec?.mainTopic || weekMeta.mainTopic;
+        for (const rec of subRecords) {
+          if (!rec.blueprint) continue;
+          const pages = estimateA4PagesFromRecord(rec);
+          const imgs = rec.sections.reduce((s, sec) => s + (sec.illustrations?.length || 0), 0);
+          totalIllustrations += imgs;
+          tocRows.push({
+            week: wkLabel,
+            subtopic: `หัวข้อย่อยที่ ${rec.subtopicIndex + 1}: ${rec.subtopicTitle}`,
+            parts: `${rec.sections.length} ตอน`,
+            summary: `≈ ${pages} หน้า (${imgs} ภาพ)`,
+          });
+
+          const sortedRecSections = [...rec.sections].sort((a, b) => a.number - b.number);
+          if (sortedRecSections.length > 0) {
+            sortedRecSections.forEach((sec, sIdx) => {
+              docxSections.push({
+                heading: stripCloTagsFromHeading(sanitizeStage5ExportText(sec.title)),
+                subHeading:
+                  sIdx === 0
+                    ? `${wkLabel} · ${wkTopic} · หัวข้อย่อยที่ ${rec.subtopicIndex + 1}: ${rec.subtopicTitle}`
+                    : undefined,
+                markdown: sanitizeStage5ExportText(sec.markdown),
+                illustrations: sec.illustrations || [],
+                groundingSources: sec.groundingSources,
+                pageBreakBefore: true,
+              });
+            });
+          } else {
+            docxSections.push({
+              heading: stripCloTagsFromHeading(sanitizeStage5ExportText(rec.blueprint.title)),
+              subHeading: `${wkLabel} · ${wkTopic} · หัวข้อย่อยที่ ${rec.subtopicIndex + 1}: ${rec.subtopicTitle}`,
+              markdown: sanitizeStage5ExportText(rec.blueprint.blueprintMarkdown),
+              illustrations: [],
+              keepPreChapterAdmin: true,
+              pageBreakBefore: true,
+            });
+          }
+        }
+      }
+
+      const docTitle = `เอกสารประกอบการสอนทั้งหมดทุกสัปดาห์ - ${courseDisplay}`;
+      const docxBlob = await buildStage5DocxBlob({
+        title: courseDisplay,
+        subtitle: 'เอกสารประกอบการสอนฉบับสมบูรณ์ครบทุกสัปดาห์ (A4 ฟอนต์ Kanit)',
+        metaLines: [
+          `รวม ${allGeneratedWeeks.length} สัปดาห์ · ${courseStats.generatedSubtopics} หัวข้อย่อย · ประมาณ ${courseStats.totalPages} หน้า A4 · ${courseStats.totalImages} ภาพประกอบวิชาการ`,
+        ],
+        tocRows,
+        sections: docxSections,
+      });
+
+      return { title: docTitle, docxBlob, totalIllustrations };
+    }
+
+    if (mode === 'merged-parts') {
+      if (!blueprint) return null;
+      const sortedSections = [...sections].sort((a, b) => a.number - b.number);
+      if (sortedSections.length === 0) return null;
+
+      const partLabels = sortedSections.map((s) => `ส่วนที่ ${s.number}`).join(', ');
+      const weekLabelStr =
+        activeConfig?.weekLabel || currentWeekRecord.weekLabel || `สัปดาห์ที่ ${selectedWeekIndex + 1}`;
+      const cleanBpTitle = stripCloTagsFromHeading(sanitizeStage5ExportText(blueprint.title));
+      const cleanBpSubtitle = stripCloTagsFromHeading(sanitizeStage5ExportText(blueprint.subtitle));
+
+      let totalIllustrations = 0;
+      const docxSections: Stage5DocxSectionInput[] = sortedSections.map((sec, idx) => {
+        const cleanSecTitle = stripCloTagsFromHeading(sanitizeStage5ExportText(sec.title));
+        const hasPartPrefix = /^\s*ส่วนที่\s*\d+/i.test(cleanSecTitle);
+        const headingText = hasPartPrefix ? cleanSecTitle : `ส่วนที่ ${sec.number}: ${cleanSecTitle}`;
+        const secIllustrations = sec.illustrations || [];
+        totalIllustrations += secIllustrations.length;
+        return {
+          heading: headingText,
+          markdown: sanitizeStage5ExportText(sec.markdown),
+          illustrations: secIllustrations,
+          groundingSources: sec.groundingSources,
+          pageBreakBefore: idx > 0,
+        };
+      });
+
+      const docTitle = `${weekLabelStr} - ${cleanBpTitle} (รวมครบ ${sortedSections.length} ส่วน)`;
+      const docxBlob = await buildStage5DocxBlob({
+        title: cleanBpTitle,
+        subtitle: cleanBpSubtitle || undefined,
+        metaLines: [
+          `${weekLabelStr} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1} · เอกสารประกอบการสอนฉบับสมบูรณ์ (${partLabels})`,
+        ],
+        sections: docxSections,
+      });
+
+      return { title: docTitle, docxBlob, totalIllustrations };
+    }
+
+    // mode === 'active' (Clean continuous learner textbook starting from บทที่ 1)
+    if (!blueprint) return null;
+    const sortedSections = [...sections].sort((a, b) => a.number - b.number);
+    let totalIllustrations = 0;
+    const docxSections: Stage5DocxSectionInput[] = [];
+
+    if (sortedSections.length > 0) {
+      sortedSections.forEach((sec, idx) => {
+        const secIllustrations = sec.illustrations || [];
+        totalIllustrations += secIllustrations.length;
+        docxSections.push({
+          heading: stripCloTagsFromHeading(sanitizeStage5ExportText(sec.title)),
+          markdown: sanitizeStage5ExportText(sec.markdown),
+          illustrations: secIllustrations,
+          groundingSources: sec.groundingSources,
+          pageBreakBefore: idx > 0,
+        });
+      });
+    } else {
+      docxSections.push({
+        heading: 'โครงร่างเอกสารประกอบการสอน',
+        markdown: sanitizeStage5ExportText(blueprint.blueprintMarkdown),
+        illustrations: [],
+        keepPreChapterAdmin: true,
+        pageBreakBefore: false,
+      });
+    }
+
+    const weekLabelStr =
+      activeConfig?.weekLabel || currentWeekRecord.weekLabel || `สัปดาห์ที่ ${selectedWeekIndex + 1}`;
+    const cleanBpTitle = stripCloTagsFromHeading(sanitizeStage5ExportText(blueprint.title));
+    const cleanBpSubtitle = stripCloTagsFromHeading(sanitizeStage5ExportText(blueprint.subtitle));
+    const docTitle = `${weekLabelStr} หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1} - ${cleanBpTitle}`;
+
+    const docxBlob = await buildStage5DocxBlob({
+      title: cleanBpTitle,
+      subtitle: cleanBpSubtitle || undefined,
+      metaLines: [`${blueprint.weekLabel || weekLabelStr} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1}`],
+      sections: docxSections,
+    });
+
+    return { title: docTitle, docxBlob, totalIllustrations };
+  };
+
+  // DOWNLOAD 1: ALL WEEKS & ALL SUBTOPICS COMBINED (Native OOXML .docx with embedded PNG illustrations, tables & TOC)
   const handleDownloadAllDocumentsWordA4 = async () => {
     if (courseStats.generatedSubtopics === 0) return;
 
+    setErrorMessage(null);
     setBusyMode('exporting');
-    setStageMessage('กำลังรวบรวมเอกสารทุกสัปดาห์และแปลงภาพประกอบทั้งหมดเป็นไฟล์ Word (.doc A4)...');
+    setStageMessage('กำลังสร้างไฟล์ Word มาตรฐาน (.docx) พร้อมฝังภาพประกอบและตารางทุกสัปดาห์...');
+    try {
+      const docxPayload = await buildStage5DocxForMode('all');
+      if (!docxPayload) return;
+      const safeCourse = courseDisplay.replace(/[^\wก-๙-]+/g, '_').slice(0, 48) || 'course';
+      const fileName = `เอกสารประกอบการสอนทั้งหมดทุกสัปดาห์_${safeCourse}_A4.docx`;
+      triggerBlobDownload(docxPayload.docxBlob, fileName);
+      const verified = await verifyStage5ExportedBlob({
+        blob: docxPayload.docxBlob,
+        format: 'docx',
+        fileName,
+        expectedImages: docxPayload.totalIllustrations,
+      });
+      setLastExportVerification(verified);
+      setSavedNotice(
+        `บันทึกและตรวจสอบไฟล์ Word "${fileName}" เรียบร้อยแล้ว (ฝังภาพประกอบครบ ${verified.embeddedImages} ภาพ)`
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'ไม่สามารถสร้างไฟล์ Word (.docx) ได้ กรุณาลองใหม่อีกครั้ง'
+      );
+    } finally {
+      setBusyMode('idle');
+    }
+  };
+
+  // DOWNLOAD 1B: ALL WEEKS & ALL SUBTOPICS COMBINED (.pdf A4 with embedded PNG illustrations + Post-Export Verification)
+  const handleDownloadAllDocumentsPdfA4 = async () => {
+    if (courseStats.generatedSubtopics === 0) return;
+
+    setErrorMessage(null);
+    setSavedNotice(null);
+    setBusyMode('exporting');
+    setStageMessage('กำลังรวบรวมเอกสารทุกสัปดาห์และภาพประกอบทั้งหมดเพื่อสร้างไฟล์ PDF (.pdf)...');
     try {
       const payload = await buildAllWeeksWordHtmlPayload();
       if (!payload) return;
-      downloadTextFile(
-        '\uFEFF' + payload.html,
-        payload.safeFileName,
-        'application/msword;charset=utf-8'
+      const pdfFileName = payload.safeFileName.replace(/\.docx?$/i, '.pdf');
+      const pdfRes = await exportStage5HtmlToPdf({
+        html: payload.html,
+        fileName: pdfFileName,
+        onProgress: (msg) => setStageMessage(msg),
+      });
+      const verified = await verifyStage5ExportedBlob({
+        blob: pdfRes.blob,
+        format: 'pdf',
+        fileName: pdfRes.fileName,
+        expectedImages: courseStats.totalImages,
+        pdfPageCount: pdfRes.pageCount,
+        pdfEmbeddedImages: pdfRes.embeddedImageCount,
+      });
+      setLastExportVerification(verified);
+      setSavedNotice(
+        `บันทึกและตรวจสอบไฟล์ PDF "${pdfRes.fileName}" เรียบร้อยแล้ว (${pdfRes.pageCount} หน้า A4 · ภาพประกอบ ${pdfRes.embeddedImageCount} ภาพ)`
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'ไม่สามารถบันทึกไฟล์ PDF ได้ กรุณาลองใหม่อีกครั้ง'
       );
     } finally {
       setBusyMode('idle');
@@ -2395,18 +3133,180 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     downloadTextFile(md, `เอกสารคำสอนทั้งหมดทุกสัปดาห์_${safeCourse}.md`, 'text/markdown;charset=utf-8');
   };
 
-  // DOWNLOAD 3: Active Subtopic Only (.doc A4 with rasterized PNG illustrations)
+  // DOWNLOAD 3: Active Subtopic Only (Native OOXML .docx with embedded PNG illustrations, tables & Auto TOC)
   const handleDownloadActiveWordA4 = async () => {
     if (!blueprint) return;
+    setErrorMessage(null);
     setBusyMode('exporting');
-    setStageMessage('กำลังแปลงภาพประกอบเป็นความละเอียดสูงสำหรับไฟล์ Word (.doc A4)...');
+    setStageMessage('กำลังสร้างไฟล์ Word มาตรฐาน (.docx) พร้อมฝังภาพประกอบ ตาราง และสารบัญอัตโนมัติ...');
+    try {
+      const docxPayload = await buildStage5DocxForMode('active');
+      if (!docxPayload) return;
+      const weekLabelStr =
+        activeConfig?.weekLabel || currentWeekRecord.weekLabel || `สัปดาห์ที่ ${selectedWeekIndex + 1}`;
+      const safeWeek = weekLabelStr.replace(/[^\wก-๙-]+/g, '_');
+      const fileName = `เอกสารประกอบการสอน_${safeWeek}_หัวข้อย่อยที่_${safeActiveSubtopicIdx + 1}_A4.docx`;
+      triggerBlobDownload(docxPayload.docxBlob, fileName);
+      const verified = await verifyStage5ExportedBlob({
+        blob: docxPayload.docxBlob,
+        format: 'docx',
+        fileName,
+        expectedImages: docxPayload.totalIllustrations,
+      });
+      setLastExportVerification(verified);
+      setSavedNotice(
+        `บันทึกและตรวจสอบไฟล์ Word "${fileName}" เรียบร้อยแล้ว (ฝังภาพประกอบครบ ${verified.embeddedImages} ภาพ)`
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'ไม่สามารถสร้างไฟล์ Word (.docx) ได้ กรุณาลองใหม่อีกครั้ง'
+      );
+    } finally {
+      setBusyMode('idle');
+    }
+  };
+
+  // DOWNLOAD 3B: Active Subtopic Only (.pdf A4 with embedded PNG illustrations + Auto TOC + Post-Export Verification)
+  const handleDownloadActivePdfA4 = async () => {
+    if (!blueprint) return;
+    setErrorMessage(null);
+    setSavedNotice(null);
+    setBusyMode('exporting');
+    setStageMessage('กำลังสร้างไฟล์ PDF (.pdf) พร้อมสารบัญและภาพประกอบทั้งหมดของหัวข้อย่อยนี้...');
     try {
       const payload = await buildActiveSubtopicWordHtmlPayload();
       if (!payload) return;
-      downloadTextFile(
-        '\uFEFF' + payload.html,
-        payload.safeFileName,
-        'application/msword;charset=utf-8'
+      const pdfFileName = payload.safeFileName.replace(/\.docx?$/i, '.pdf');
+      const pdfRes = await exportStage5HtmlToPdf({
+        html: payload.html,
+        fileName: pdfFileName,
+        onProgress: (msg) => setStageMessage(msg),
+      });
+      const verified = await verifyStage5ExportedBlob({
+        blob: pdfRes.blob,
+        format: 'pdf',
+        fileName: pdfRes.fileName,
+        expectedImages: payload.expectedImages,
+        pdfPageCount: pdfRes.pageCount,
+        pdfEmbeddedImages: pdfRes.embeddedImageCount,
+      });
+      setLastExportVerification(verified);
+      setSavedNotice(
+        `บันทึกและตรวจสอบไฟล์ PDF "${pdfRes.fileName}" เรียบร้อยแล้ว (${pdfRes.pageCount} หน้า A4 · ภาพประกอบ ${pdfRes.embeddedImageCount} ภาพ)`
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'ไม่สามารถบันทึกไฟล์ PDF ได้ กรุณาลองใหม่อีกครั้ง'
+      );
+    } finally {
+      setBusyMode('idle');
+    }
+  };
+
+  // DOWNLOAD 3C: Merged Parts (.pdf A4 with embedded PNG illustrations + Auto TOC + Post-Export Verification)
+  const handleDownloadMergedPartsPdfA4 = async () => {
+    if (!blueprint || sections.length === 0) return;
+    setErrorMessage(null);
+    setSavedNotice(null);
+    setBusyMode('exporting');
+    setStageMessage(`กำลังรวมเนื้อหาทั้ง ${sections.length} ส่วนและภาพประกอบทั้งหมดเพื่อสร้างไฟล์ PDF (.pdf)...`);
+    try {
+      const payload = await buildMergedPartsWordHtmlPayload();
+      if (!payload) return;
+      const pdfFileName = payload.safeFileName.replace(/\.docx?$/i, '.pdf');
+      const pdfRes = await exportStage5HtmlToPdf({
+        html: payload.html,
+        fileName: pdfFileName,
+        onProgress: (msg) => setStageMessage(msg),
+      });
+      const verified = await verifyStage5ExportedBlob({
+        blob: pdfRes.blob,
+        format: 'pdf',
+        fileName: pdfRes.fileName,
+        expectedImages: payload.expectedImages,
+        pdfPageCount: pdfRes.pageCount,
+        pdfEmbeddedImages: pdfRes.embeddedImageCount,
+      });
+      setLastExportVerification(verified);
+      setSavedNotice(
+        `บันทึกและตรวจสอบไฟล์ PDF "${pdfRes.fileName}" เรียบร้อยแล้ว (${pdfRes.pageCount} หน้า A4 · ภาพประกอบ ${pdfRes.embeddedImageCount} ภาพ)`
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'ไม่สามารถบันทึกไฟล์ PDF ได้ กรุณาลองใหม่อีกครั้ง'
+      );
+    } finally {
+      setBusyMode('idle');
+    }
+  };
+
+  // DOWNLOAD 3D: SEPARATED Teaching Management Plan & OBE Alignment Table (Landscape A4 PDF or Native .docx)
+  const handleDownloadTeachingPlanSeparate = async (format: 'pdf' | 'doc') => {
+    if (!blueprint) return;
+    setErrorMessage(null);
+    setSavedNotice(null);
+    setBusyMode('exporting');
+    setStageMessage(
+      format === 'pdf'
+        ? 'กำลังสร้างไฟล์ PDF แนวนอน (Landscape) แผนบริหารการสอนและตาราง OBE...'
+        : 'กำลังสร้างไฟล์ Word (.docx แนวนอน) แผนบริหารการสอนและตาราง OBE...'
+    );
+    try {
+      const payload = await buildTeachingPlanHtmlPayload();
+      if (!payload) return;
+      if (format === 'pdf') {
+        const pdfFileName = payload.safeFileName.replace(/\.docx?$/i, '.pdf');
+        const pdfRes = await exportStage5HtmlToPdf({
+          html: payload.html,
+          fileName: pdfFileName,
+          orientation: 'landscape',
+          onProgress: (msg) => setStageMessage(msg),
+        });
+        const verified = await verifyStage5ExportedBlob({
+          blob: pdfRes.blob,
+          format: 'pdf',
+          fileName: pdfRes.fileName,
+          expectedImages: 0,
+          pdfPageCount: pdfRes.pageCount,
+          pdfEmbeddedImages: 0,
+        });
+        setLastExportVerification(verified);
+        setSavedNotice(
+          `บันทึกแผนบริหารการสอนแนวนอน "${pdfRes.fileName}" เรียบร้อยแล้ว (${pdfRes.pageCount} หน้า A4 แนวนอน)`
+        );
+      } else {
+        const weekLabelStr =
+          activeConfig?.weekLabel || currentWeekRecord.weekLabel || `สัปดาห์ที่ ${selectedWeekIndex + 1}`;
+        const cleanTitle = stripCloTagsFromHeading(sanitizeStage5ExportText(blueprint.title));
+        const docxBlob = await buildStage5DocxBlob({
+          title: `แผนบริหารการสอน 90 นาที และตารางเชื่อมโยง OBE: ${cleanTitle}`,
+          subtitle: `${courseDisplay} · ${weekLabelStr} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1}`,
+          orientation: 'landscape',
+          fontScale: 'large',
+          includeAutoToc: false,
+          sections: [
+            {
+              markdown: payload.planMarkdown,
+              keepPreChapterAdmin: true,
+              pageBreakBefore: false,
+            },
+          ],
+        });
+        triggerBlobDownload(docxBlob, payload.safeFileName);
+        const verified = await verifyStage5ExportedBlob({
+          blob: docxBlob,
+          format: 'docx',
+          fileName: payload.safeFileName,
+          expectedImages: 0,
+        });
+        setLastExportVerification(verified);
+        setSavedNotice(
+          `บันทึกแผนบริหารการสอนแนวนอน "${payload.safeFileName}" (.docx) เรียบร้อยแล้ว`
+        );
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'ไม่สามารถส่งออกแผนบริหารการสอนได้ กรุณาลองใหม่อีกครั้ง'
       );
     } finally {
       setBusyMode('idle');
@@ -2471,8 +3371,16 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     }
   };
 
-  const handleRequestSendToGoogleDocs = async (mode: 'all' | 'active' | 'merged-parts') => {
+  const handleRequestSendToGoogleDocs = async (
+    mode: 'all' | 'active' | 'merged-parts' | 'all-completed-weeks'
+  ) => {
     setErrorMessage(null);
+    if (mode === 'all-completed-weeks' && completedWeeksForDrive.length === 0) {
+      setErrorMessage(
+        'ยังไม่มีสัปดาห์ที่สร้างเนื้อหาครบทุกหัวข้อย่อย กรุณาสร้างเนื้อหาให้ครบอย่างน้อย 1 สัปดาห์ก่อนบันทึกไปที่ Google Drive'
+      );
+      return;
+    }
     if (mode === 'all' && courseStats.generatedSubtopics === 0) {
       setErrorMessage('ยังไม่มีเนื้อหาตำราที่สร้างไว้ กรุณาสร้างเอกสารอย่างน้อย 1 หัวข้อย่อยก่อนส่งไป Google Docs');
       return;
@@ -2497,6 +3405,25 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     const sortedParts = [...sections].sort((a, b) => a.number - b.number);
     const partLabelsText = sortedParts.map((s) => `ส่วนที่ ${s.number}`).join(', ');
     const weekLabelStr = activeConfig?.weekLabel || currentWeekRecord.weekLabel;
+
+    if (mode === 'all-completed-weeks') {
+      const totalFiles = completedWeeksForDrive.reduce((s, item) => s + item.subRecords.length, 0);
+      const totalPages = completedWeeksForDrive.reduce((s, item) => s + item.totalPages, 0);
+      const totalImgs = completedWeeksForDrive.reduce((s, item) => s + item.totalImages, 0);
+      const weekFoldersPreview = completedWeeksForDrive
+        .map((item) => `สัปดาห์ที่ ${item.weekNumber} (${item.weekFolderName})`)
+        .join(', ');
+
+      setPendingDriveUpload({
+        mode: 'all-completed-weeks',
+        title: `บันทึกเนื้อหาที่ทำครบ ${completedWeeksForDrive.length} สัปดาห์ (${totalFiles} ไฟล์แยกตามโฟลเดอร์รายสัปดาห์)`,
+        folderId,
+        saveToMyDriveRoot: false,
+        completedWeekNumbers: completedWeeksForDrive.map((item) => item.weekNumber),
+        summaryText: `เนื้อหาที่ทำครบแล้ว ${completedWeeksForDrive.length}/${courseStats.totalWeeks} สัปดาห์ · รวม ${totalFiles} หัวข้อย่อย (≈ ${totalPages} หน้า A4 · ${totalImgs} ภาพประกอบ) — แยกเก็บอัตโนมัติในโฟลเดอร์: ${weekFoldersPreview}`,
+      });
+      return;
+    }
 
     const defaultTitle =
       mode === 'all'
@@ -2527,7 +3454,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     const uploadRequest = { ...pendingDriveUpload };
     let accessToken = getCachedGoogleAccessToken();
     if (!accessToken) {
-      accessToken = await handleSignInGoogle(true);
+      accessToken = await handleSignInGoogle(false);
       if (!accessToken) return;
     }
 
@@ -2535,25 +3462,194 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     setErrorMessage(null);
     setSavedNotice(null);
     setBusyMode('uploading-gdrive');
+
+    // Batch-save ALL completed weeks organized into week01, week02, ... folders on Google Drive
+    if (uploadRequest.mode === 'all-completed-weeks') {
+      stopRequestedRef.current = false;
+      setBatchProgressText('');
+      setBatchProgressPercent(0);
+      setBatchFailedWeeks([]);
+
+      const targetWeeks = completedWeeksForDrive;
+      const totalFiles = targetWeeks.reduce((sum, item) => sum + item.subRecords.length, 0);
+      if (targetWeeks.length === 0 || totalFiles === 0) {
+        setBusyMode('idle');
+        setErrorMessage('ไม่พบสัปดาห์ที่ทำเนื้อหาครบสำหรับบันทึกไปที่ Google Drive');
+        return;
+      }
+
+      const rootTargetFolderId =
+        uploadRequest.folderId || sharedDriveRootFolderId || DEFAULT_DRIVE_FOLDER_ID;
+      let nextDocs = [...uploadedGoogleDocs];
+      let savedFilesCount = 0;
+      let savedImagesCount = 0;
+      const savedWeekLabels: string[] = [];
+      const failedItems: string[] = [];
+      let processedFiles = 0;
+
+      try {
+        for (let wIdx = 0; wIdx < targetWeeks.length; wIdx++) {
+          if (stopRequestedRef.current) break;
+          const wkItem = targetWeeks[wIdx];
+          let targetFolderId: string | null = null;
+          let targetFolderPath = 'My Drive';
+
+          if (!uploadRequest.saveToMyDriveRoot) {
+            setStageMessage(
+              `กำลังเตรียมโฟลเดอร์ Google Drive สำหรับสัปดาห์ที่ ${wkItem.weekNumber} (${wkItem.weekFolderName})...`
+            );
+            const ensured = await ensureCourseStageDriveFolder({
+              accessToken,
+              rootFolderId: rootTargetFolderId,
+              courseFolderName,
+              stageNumber: 5,
+              weekNumber: wkItem.weekNumber,
+            });
+            targetFolderId = ensured.folderId;
+            targetFolderPath = ensured.folderPath;
+          }
+
+          let weekSavedAny = false;
+          for (let rIdx = 0; rIdx < wkItem.subRecords.length; rIdx++) {
+            if (stopRequestedRef.current) break;
+            const rec = wkItem.subRecords[rIdx];
+            processedFiles++;
+            const pct = Math.min(99, Math.round(((processedFiles - 1) / totalFiles) * 100));
+            setBatchProgressPercent(Math.max(5, pct));
+            setBatchProgressText(
+              `กำลังบันทึกสัปดาห์ที่ ${wkItem.weekNumber} (${wkItem.weekFolderName}) · หัวข้อย่อยที่ ${rec.subtopicIndex + 1}/${wkItem.subRecords.length} (${processedFiles}/${totalFiles} ไฟล์)`
+            );
+            setStageMessage(
+              `กำลังแปลงเนื้อหาและฝังรูปภาพประกอบของ "${rec.subtopicTitle}" เพื่อบันทึกเป็น Google Docs ในโฟลเดอร์ ${wkItem.weekFolderName}...`
+            );
+
+            try {
+              const docxPayload = await buildStage5DocxForSubtopicRecord(
+                wkItem.weekMeta,
+                wkItem.weekRec,
+                rec
+              );
+              if (!docxPayload) {
+                failedItems.push(`สัปดาห์ที่ ${wkItem.weekNumber} หัวข้อย่อยที่ ${rec.subtopicIndex + 1} (ไม่พบเนื้อหา)`);
+                continue;
+              }
+
+              const verifiedDocx = await verifyStage5ExportedBlob({
+                blob: docxPayload.docxBlob,
+                format: 'docx',
+                fileName: `${docxPayload.title}.docx`,
+                expectedImages: docxPayload.totalIllustrations,
+              });
+              setLastExportVerification(verifiedDocx);
+
+              const createdDoc = await uploadDocxAsGoogleDoc({
+                accessToken,
+                title: docxPayload.title,
+                docxBlob: docxPayload.docxBlob,
+                folderId: targetFolderId,
+              });
+
+              const entry: UploadedGoogleDocEntry = {
+                ...createdDoc,
+                mode: 'active',
+              };
+              nextDocs = [entry, ...nextDocs];
+              setUploadedGoogleDocs(nextDocs);
+              onDriveDocUploaded?.({
+                fileId: createdDoc.id,
+                name: createdDoc.name,
+                webViewLink: createdDoc.webViewLink,
+                folderPath: targetFolderPath,
+                savedAt: createdDoc.uploadedAt,
+                mode: 'active',
+                weekNumber: wkItem.weekNumber,
+              });
+
+              savedFilesCount++;
+              savedImagesCount += docxPayload.totalIllustrations;
+              weekSavedAny = true;
+            } catch (err) {
+              if (err instanceof GoogleDriveUploadError && err.code === 'UNAUTHENTICATED') {
+                throw err;
+              }
+              failedItems.push(
+                `สัปดาห์ที่ ${wkItem.weekNumber} หัวข้อย่อยที่ ${rec.subtopicIndex + 1}: ${
+                  err instanceof Error ? err.message : 'บันทึกไม่สำเร็จ'
+                }`
+              );
+              setBatchFailedWeeks([...failedItems]);
+            }
+          }
+
+          if (weekSavedAny) {
+            savedWeekLabels.push(wkItem.weekFolderName);
+          }
+        }
+
+        setBatchProgressPercent(100);
+        syncToParent(
+          { ...weekRecords, [selectedWeekIndex]: currentWeekRecord },
+          selectedWeekIndex,
+          safeActiveSubtopicIdx,
+          obeAnalysis,
+          nextDocs
+        );
+
+        if (savedFilesCount === 0) {
+          throw new Error('ไม่สามารถบันทึกเอกสารสัปดาห์ใดไปยัง Google Drive ได้ กรุณาลองใหม่อีกครั้ง');
+        }
+
+        const folderSummary = savedWeekLabels.join(', ');
+        const stopSuffix = stopRequestedRef.current ? ' (หยุดชั่วคราวตามคำสั่งผู้ใช้)' : '';
+        const failSuffix =
+          failedItems.length > 0 ? ` — พบข้อผิดพลาด ${failedItems.length} รายการ` : '';
+        setSavedNotice(
+          `บันทึกเนื้อหาที่ทำครบแล้วจำนวน ${savedWeekLabels.length} สัปดาห์ (${savedFilesCount} ไฟล์ Google Docs · ${savedImagesCount} ภาพประกอบ) ไปยังโฟลเดอร์ ${folderSummary} บน Google Drive เรียบร้อยแล้ว${stopSuffix}${failSuffix}`
+        );
+        setTimeout(() => {
+          gdocsResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }, 120);
+      } catch (err) {
+        if (err instanceof GoogleDriveUploadError && err.code === 'UNAUTHENTICATED') {
+          clearCachedGoogleAccessToken();
+          setHasGoogleToken(false);
+        }
+        setErrorMessage(
+          err instanceof Error
+            ? err.message
+            : 'เกิดข้อผิดพลาดระหว่างบันทึกเนื้อหาทุกสัปดาห์ไปยัง Google Drive'
+        );
+      } finally {
+        setBusyMode('idle');
+        setBatchProgressText('');
+        setBatchProgressPercent(0);
+      }
+      return;
+    }
+
     setStageMessage(
       uploadRequest.mode === 'all'
-        ? 'กำลังรวบรวมเอกสารทุกสัปดาห์ แปลงภาพประกอบ และสร้างไฟล์ Google Docs บน Google Drive...'
+        ? 'กำลังรวบรวมเอกสารทุกสัปดาห์ ฝังรูปภาพประกอบทุกภาพเป็นไฟล์ Word (.docx) และสร้างไฟล์ Google Docs บน Google Drive...'
         : uploadRequest.mode === 'merged-parts'
-          ? `กำลังรวมเนื้อหาทุกส่วน (${sections.length} ส่วน) และภาพประกอบทั้งหมดเป็นเอกสาร Google Docs ไฟล์เดียว...`
-          : 'กำลังแปลงเนื้อหาและภาพประกอบของหัวข้อย่อยนี้ และสร้างไฟล์ Google Docs บน Google Drive...'
+          ? `กำลังรวมเนื้อหาทุกส่วน (${sections.length} ส่วน) พร้อมฝังรูปภาพประกอบทั้งหมด และสร้างไฟล์ Google Docs ไฟล์เดียว...`
+          : 'กำลังแปลงเนื้อหาและฝังรูปภาพประกอบทุกภาพของหัวข้อย่อยนี้ เพื่อสร้างไฟล์ Google Docs บน Google Drive...'
     );
 
     try {
-      const payload =
-        uploadRequest.mode === 'all'
-          ? await buildAllWeeksWordHtmlPayload()
-          : uploadRequest.mode === 'merged-parts'
-            ? await buildMergedPartsWordHtmlPayload()
-            : await buildActiveSubtopicWordHtmlPayload();
+      const docxPayload = await buildStage5DocxForMode(uploadRequest.mode);
 
-      if (!payload) {
+      if (!docxPayload) {
         throw new Error('ไม่พบเนื้อหาเอกสารสำหรับส่งไปยัง Google Drive');
       }
+
+      // Post-build OOXML (.docx) verification before uploading to Google Drive
+      const verifiedDocx = await verifyStage5ExportedBlob({
+        blob: docxPayload.docxBlob,
+        format: 'docx',
+        fileName: `${uploadRequest.title.trim() || docxPayload.title}.docx`,
+        expectedImages: docxPayload.totalIllustrations,
+      });
+      setLastExportVerification(verifiedDocx);
 
       const rootTargetFolderId =
         uploadRequest.folderId || sharedDriveRootFolderId || DEFAULT_DRIVE_FOLDER_ID;
@@ -2561,21 +3657,22 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
       let targetFolderPath = 'My Drive';
 
       if (!uploadRequest.saveToMyDriveRoot) {
-        // Save into `Root Folder / <Course> / 03-สร้างเอกสารประกอบการสอนประจำสัปดาห์`
+        // Save into `Root Folder / <Course> / 03-สร้างเอกสารประกอบการสอนประจำสัปดาห์ / week01` (for weekly files)
         const ensured = await ensureCourseStageDriveFolder({
           accessToken,
           rootFolderId: rootTargetFolderId,
           courseFolderName,
           stageNumber: 5,
+          weekNumber: uploadRequest.mode === 'all' ? undefined : selectedWeekIndex + 1,
         });
         targetFolderId = ensured.folderId;
         targetFolderPath = ensured.folderPath;
       }
 
-      const createdDoc = await uploadHtmlAsGoogleDoc({
+      const createdDoc = await uploadDocxAsGoogleDoc({
         accessToken,
-        title: uploadRequest.title.trim() || payload.title,
-        htmlContent: payload.html,
+        title: uploadRequest.title.trim() || docxPayload.title,
+        docxBlob: docxPayload.docxBlob,
         folderId: targetFolderId,
       });
 
@@ -2601,9 +3698,12 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
         folderPath: targetFolderPath,
         savedAt: createdDoc.uploadedAt,
         mode: entryMode,
+        weekNumber: uploadRequest.mode === 'all' ? undefined : selectedWeekIndex + 1,
       });
       setSavedNotice(
-        `ส่งเอกสาร "${entry.name}" ไปยังโฟลเดอร์ "${targetFolderPath}" เป็น Google Docs เรียบร้อยแล้ว`
+        docxPayload.totalIllustrations > 0
+          ? `ส่งเอกสาร "${entry.name}" พร้อมฝังรูปภาพประกอบครบทั้ง ${docxPayload.totalIllustrations} ภาพ ไปยังโฟลเดอร์ "${targetFolderPath}" เป็น Google Docs เรียบร้อยแล้ว`
+          : `ส่งเอกสาร "${entry.name}" ไปยังโฟลเดอร์ "${targetFolderPath}" เป็น Google Docs เรียบร้อยแล้ว`
       );
       setTimeout(() => {
         gdocsResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -3099,26 +4199,14 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
     <div className="space-y-8">
       {/* SECTION 1: ALL-WEEKS MASTER CONTROL & DOWNLOAD ALL BAR */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 md:p-8 space-y-6 no-print">
-        <div className="flex flex-col xl:flex-row xl:items-start justify-between gap-5">
-          <div className="max-w-3xl">
-            <div className="text-xs font-medium text-blue-800 tabular-nums">
-              ขั้นตอนที่ 5 · สร้างเอกสารประกอบการสอนประจำสัปดาห์แบบ OBE ({courseStats.totalWeeks} สัปดาห์ · {courseStats.totalSubtopics} หัวข้อย่อย · สอน ≥ 90 นาที · ≥ {targetPages} หน้า A4 / เอกสาร)
-            </div>
-            <h2 className="mt-1 text-xl font-semibold text-slate-900">
-              วิเคราะห์ CLO / LO / SLO รายข้อ วางโครงร่าง Constructive Alignment และสร้างเอกสารประกอบการสอนฉบับสมบูรณ์
-            </h2>
-            <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
-              ออกแบบตามหลัก <strong>Outcome-Based Education (OBE)</strong> ครบ 3 ขั้นตอน: (1) ตารางวิเคราะห์ 5 คอลัมน์ CLO / LO / SLO ตาม Bloom&apos;s Taxonomy และวิธีการวัดประเมินผลรายข้อ (2) โครงร่าง Alignment Matrix + แผนการสอน 90 นาที และ (3) เอกสารฉบับเต็ม 3 ส่วนที่กำกับรหัส CLO/LO/SLO ทุกบท กิจกรรม Rubric 10 คะแนน และข้อสอบ Mini-Quiz พร้อมบรรณานุกรม APA 7th ≥ 10 แหล่ง
-            </p>
-          </div>
-
+        <div className="flex flex-wrap items-center justify-between gap-4">
           {/* Master All-Weeks Actions */}
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
               disabled={isBusy}
               onClick={() => void handleGenerateAllWeeks()}
-              title={`สร้างเนื้อหาเอกสารประกอบการสอนครบทั้ง ${courseStats.totalWeeks} สัปดาห์ต่อเนื่องอัตโนมัติ`}
+              title={`สร้างเนื้อหาเอกสารประกอบการสอนครบทั้ง ${courseStats.totalWeeks} สัปดาห์ต่อเนื่องอัตโนมัติ (ข้ามสัปดาห์ที่ทำครบแล้ว)`}
               className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white bg-blue-800 rounded-lg hover:bg-blue-900 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
             >
               {busyMode === 'all-weeks-batch' ? (
@@ -3129,6 +4217,36 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
               <span>
                 สร้างเนื้อหาครบสัปดาห์ ({courseStats.completedWeeks}/{courseStats.totalWeeks} สัปดาห์)
               </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isBusy || weeksList.length === 0}
+              onClick={openRegenSelectedWeeksModal}
+              title="เลือกสัปดาห์ที่ต้องการเพื่อสร้างเนื้อหาเอกสารประกอบการสอนขึ้นมาใหม่ทั้งหมดในสัปดาห์ที่เลือก"
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {busyMode === 'all-weeks-batch' ? (
+                <Loader2 className="w-4 h-4 animate-spin text-amber-700" />
+              ) : (
+                <RefreshCw className="w-4 h-4 text-amber-700" />
+              )}
+              <span>สร้างเนื้อหาใหม่ (เลือกสัปดาห์)</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isBusy || weeksList.length === 0}
+              onClick={() => setConfirmRegenAllWeeksModalOpen(true)}
+              title={`สร้างเนื้อหาเอกสารประกอบการสอนใหม่ทั้งหมดทุกสัปดาห์ (${courseStats.totalWeeks} สัปดาห์) ทับเนื้อหาเดิม`}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-rose-800 bg-rose-50 border border-rose-300 rounded-lg hover:bg-rose-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {busyMode === 'all-weeks-batch' ? (
+                <Loader2 className="w-4 h-4 animate-spin text-rose-700" />
+              ) : (
+                <RefreshCw className="w-4 h-4 text-rose-700" />
+              )}
+              <span>สร้างเนื้อหาใหม่ทั้งหมด</span>
             </button>
 
             {onApproveAllGeneratedWeeks && courseStats.startedWeeks > 0 && (
@@ -3163,9 +4281,26 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
             <button
               type="button"
+              disabled={isBusy || isSigningInGoogle || completedWeeksForDrive.length === 0}
+              onClick={() => void handleRequestSendToGoogleDocs('all-completed-weeks')}
+              title="บันทึกเนื้อหาเอกสารประกอบการสอนของทุกสัปดาห์ที่ทำครบแล้วไปยัง Google Drive โดยแยกเก็บอัตโนมัติตามโฟลเดอร์รายสัปดาห์ (week01, week02, ...)"
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white bg-sky-700 rounded-lg hover:bg-sky-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+            >
+              {busyMode === 'uploading-gdrive' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <CloudUpload className="w-4 h-4" />
+              )}
+              <span>
+                บันทึกเนื้อหาที่ทำครบทุกสัปดาห์ไป Google Drive ({completedWeeksForDrive.length}/{courseStats.totalWeeks} สัปดาห์)
+              </span>
+            </button>
+
+            <button
+              type="button"
               disabled={isBusy || isSigningInGoogle || courseStats.generatedSubtopics === 0}
               onClick={() => void handleRequestSendToGoogleDocs('all')}
-              title="ส่งเอกสารคำสอนทั้งหมดไปยังโฟลเดอร์ Google Drive เป็นไฟล์ Google Docs พร้อมส่งลิงก์ URL กลับ"
+              title="ส่งเอกสารคำสอนทั้งหมดรวมเป็นไฟล์ Google Docs ไฟล์เดียวไปยัง Google Drive"
               className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-medium text-blue-800 bg-white border border-blue-300 rounded-lg hover:bg-blue-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {busyMode === 'uploading-gdrive' ? (
@@ -3231,7 +4366,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
             <div className="mt-1 text-lg font-semibold text-slate-900 tabular-nums">
               {courseStats.totalImages.toLocaleString()} ภาพ
             </div>
-            <div className="text-[11px] text-slate-500">ฝังลง Word (.doc) และ PDF อัตโนมัติ</div>
+            <div className="text-[11px] text-slate-500">ฝังลง Word (.doc) และ Google Docs อัตโนมัติ</div>
           </div>
         </div>
 
@@ -3539,13 +4674,16 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               {googleUser && hasGoogleToken ? (
-                <div className="flex flex-wrap items-center gap-2.5 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs">
+                <div className="flex flex-wrap items-center gap-2.5 px-3 py-1.5 bg-emerald-50/70 border border-emerald-200 rounded-lg text-xs">
                   <GoogleGLogo className="w-4 h-4 shrink-0" />
                   <div className="text-slate-700">
-                    <span className="font-medium text-slate-900">{googleUser.displayName}</span>
+                    <span className="font-medium text-emerald-900">{googleUser.displayName}</span>
                     {googleUser.email && (
-                      <span className="ml-1.5 text-slate-500">({googleUser.email})</span>
+                      <span className="ml-1.5 text-emerald-700">({googleUser.email})</span>
                     )}
+                    <span className="ml-2 text-[11px] font-medium text-emerald-700">
+                      · เชื่อมต่อแล้วทุกขั้นตอน
+                    </span>
                   </div>
                   <button
                     type="button"
@@ -3661,16 +4799,6 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                       {allStage5GoogleDocs.length > 1 ? ' .zip/.docx' : ' .docx'})
                     </span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={isBusy || isSigningInGoogle}
-                    onClick={() => void handleDownloadAllUploadedGoogleDocs('pdf')}
-                    title="ดาวน์โหลดเอกสารทั้งหมดที่ส่งไป Google Docs เป็นไฟล์ PDF ในครั้งเดียว"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-900 bg-white border border-emerald-300 rounded-md hover:bg-emerald-100/70 disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                  >
-                    <FileText className="w-3.5 h-3.5" />
-                    <span>ดาวน์โหลดทั้งหมด (.pdf)</span>
-                  </button>
                 </div>
               </div>
               <div className="space-y-2.5">
@@ -3767,12 +4895,15 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
               </div>
             </div>
 
-            {(busyMode === 'subtopic' || busyMode === 'week-batch' || busyMode === 'all-weeks-batch') && (
+            {(busyMode === 'subtopic' ||
+              busyMode === 'week-batch' ||
+              busyMode === 'all-weeks-batch' ||
+              (busyMode === 'uploading-gdrive' && batchProgressPercent > 0)) && (
               <button
                 type="button"
                 onClick={() => {
                   stopRequestedRef.current = true;
-                  setStageMessage('กำลังหยุดชั่วคราวหลังจบตอนปัจจุบัน (ข้อมูลที่สร้างแล้วจะถูกเก็บไว้ครบ)...');
+                  setStageMessage('กำลังหยุดชั่วคราวหลังจบรายการปัจจุบัน (ข้อมูลที่ดำเนินการแล้วจะถูกเก็บไว้ครบ)...');
                 }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 whitespace-nowrap shrink-0 cursor-pointer w-fit"
               >
@@ -3781,20 +4912,25 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
               </button>
             )}
           </div>
-          {busyMode === 'all-weeks-batch' && batchProgressPercent > 0 && (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs text-slate-600 tabular-nums">
-                <span>ความคืบหน้ารวมทุกสัปดาห์</span>
-                <span className="font-semibold text-teal-700">{batchProgressPercent}%</span>
+          {(busyMode === 'all-weeks-batch' || busyMode === 'uploading-gdrive') &&
+            batchProgressPercent > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs text-slate-600 tabular-nums">
+                  <span>
+                    {busyMode === 'uploading-gdrive'
+                      ? 'ความคืบหน้าการบันทึกทุกสัปดาห์ไป Google Drive'
+                      : 'ความคืบหน้ารวมทุกสัปดาห์'}
+                  </span>
+                  <span className="font-semibold text-teal-700">{batchProgressPercent}%</span>
+                </div>
+                <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-teal-600 transition-all duration-300"
+                    style={{ width: `${batchProgressPercent}%` }}
+                  />
+                </div>
               </div>
-              <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-teal-600 transition-all duration-300"
-                  style={{ width: `${batchProgressPercent}%` }}
-                />
-              </div>
-            </div>
-          )}
+            )}
           {batchFailedWeeks.length > 0 && (
             <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 space-y-1">
               <div className="font-semibold">รายการที่เกิดข้อผิดพลาดระหว่างสร้าง (ระบบจะดำเนินการสัปดาห์ถัดไปต่อ):</div>
@@ -3960,35 +5096,33 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
               </div>
 
               <div className="border border-slate-200 rounded-lg overflow-hidden">
-                <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-800">
-                  แหล่งข้อมูล LO ย่อย — จุดมุ่งหมายรายวิชา (หมวด 2) &amp; กรอบผลการเรียนรู้ (หมวด 4)
+                <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 text-xs font-semibold text-slate-800">
+                  <span>หลักการแยกแยะ CLO (มคอ.3) · LO และ SLO (Course Syllabus)</span>
+                  <span className="font-mono text-emerald-700 tabular-nums shrink-0">
+                    เชื่อมโยงซ้ำข้ามสัปดาห์ {crossWeekObeAnalysis.recurringItems.length} รายการ
+                  </span>
                 </div>
-                <div className="p-3.5 space-y-2.5 text-xs max-h-56 overflow-y-auto">
-                  {(tqf.aimsAndObjectives.courseAims || []).length > 0 && (
-                    <div>
-                      <div className="font-semibold text-slate-800 mb-1">
-                        จุดมุ่งหมายรายวิชา (หมวด 2 · {tqf.aimsAndObjectives.courseAims.length} ข้อ):
-                      </div>
-                      <ol className="list-decimal pl-4 space-y-1 text-slate-700 leading-relaxed">
-                        {tqf.aimsAndObjectives.courseAims.map((obj, idx) => (
-                          <li key={idx}>{obj}</li>
-                        ))}
-                      </ol>
+                <div className="p-3.5 space-y-2.5 text-xs max-h-56 overflow-y-auto text-slate-700 leading-relaxed">
+                  <div className="grid grid-cols-1 gap-2">
+                    <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200">
+                      <div className="font-semibold text-slate-900">1. CLO (ภาพรวมระดับรายวิชา — จาก มคอ.3 เท่านั้น)</div>
+                      <p className="text-[11px] text-slate-600 mt-0.5">
+                        อ้างอิงตามจำนวนข้อจริงใน มคอ.3 ({tqf.aimsAndObjectives.clos.length} ข้อ) ไม่เพิ่มหรือลดจำนวนข้อเอง และไม่คัดลอก CLO ไปวางแทน LO ประจำสัปดาห์
+                      </p>
                     </div>
-                  )}
-                  {(tqf.learningOutcomesDevelopment?.domains || []).length > 0 && (
-                    <div className="pt-2 border-t border-slate-200">
-                      <div className="font-semibold text-slate-800 mb-1">กรอบผลการเรียนรู้ (หมวด 4):</div>
-                      <ul className="space-y-1 text-slate-600 leading-relaxed">
-                        {tqf.learningOutcomesDevelopment.domains.map((d, idx) => (
-                          <li key={idx}>
-                            <strong className="text-slate-800">{d.domainName}:</strong>{' '}
-                            {(d.outcomes || []).slice(0, 2).join(' · ') || '-'}
-                          </li>
-                        ))}
-                      </ul>
+                    <div className="p-2.5 rounded-md bg-blue-50/60 border border-blue-200/80">
+                      <div className="font-semibold text-blue-950">2. LO ประจำสัปดาห์ (ดึงจาก Course Syllabus — แคบกว่า CLO)</div>
+                      <p className="text-[11px] text-slate-700 mt-0.5">
+                        สกัดเฉพาะผลลัพธ์การเรียนรู้ประจำสัปดาห์จาก Course Syllabus หาก LO ข้อเดิมถูกใช้ซ้ำในหลายสัปดาห์ ระบบจะคงรหัสเดิมไว้ให้ตรงกันทุกสัปดาห์
+                      </p>
                     </div>
-                  )}
+                    <div className="p-2.5 rounded-md bg-emerald-50/60 border border-emerald-200/80">
+                      <div className="font-semibold text-emerald-950">3. SLO ระดับหัวข้อย่อย (Bloom&apos;s Taxonomy — แคบกว่า LO)</div>
+                      <p className="text-[11px] text-slate-700 mt-0.5">
+                        สกัดจากหัวข้อย่อยและกิจกรรมใน Course Syllabus ด้วยคำกริยาที่วัดผลได้จริง พร้อมติดตามความเชื่อมโยงข้ามสัปดาห์
+                      </p>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -4077,29 +5211,61 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
 
                           <td className="py-2.5 px-3 text-slate-700 leading-relaxed space-y-1">
                             <div className="text-[11px] font-semibold text-slate-900 tabular-nums">
-                              LO ย่อยประจำสัปดาห์: มีทั้งหมด {row?.loCount ?? 0} ข้อ
+                              LO ประจำสัปดาห์ (Syllabus): {row?.loCount ?? 0} ข้อ
                             </div>
                             <ol className="list-decimal pl-4 space-y-1 text-[11px]">
-                              {(row?.loItems || []).map((item, i) => (
-                                <li key={i}>{item}</li>
-                              ))}
+                              {(row?.loItems || []).map((item, i) => {
+                                const codeMatch = item.match(/^(LO\s*\d+(?:\.\d+)?)/i);
+                                const codeKey = codeMatch
+                                  ? `LO:${codeMatch[1].replace(/\s+/g, ' ').toUpperCase()}`
+                                  : '';
+                                const sharedWeeks = codeKey
+                                  ? crossWeekObeAnalysis.itemWeeksByKey[codeKey]
+                                  : undefined;
+                                return (
+                                  <li key={i}>
+                                    <span>{item}</span>
+                                    {sharedWeeks && sharedWeeks.length >= 2 && (
+                                      <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-[10px] font-medium text-blue-800 tabular-nums">
+                                        ซ้ำกับสัปดาห์ {sharedWeeks.join(', ')}
+                                      </span>
+                                    )}
+                                  </li>
+                                );
+                              })}
                             </ol>
                           </td>
 
                           <td className="py-2.5 px-3 text-slate-800 leading-relaxed space-y-1">
                             <div className="text-[11px] font-semibold text-blue-900 tabular-nums">
-                              SLO ประจำสัปดาห์: มีทั้งหมด {row?.sloCount ?? 0} ข้อ
+                              SLO หัวข้อย่อย (Bloom&apos;s): {row?.sloCount ?? 0} ข้อ
                             </div>
                             <ol className="list-decimal pl-4 space-y-1 text-[11px]">
-                              {(row?.sloItems || []).map((item, i) => (
-                                <li key={i}>{item}</li>
-                              ))}
+                              {(row?.sloItems || []).map((item, i) => {
+                                const codeMatch = item.match(/^(SLO\s*\d+(?:\.\d+)?)/i);
+                                const codeKey = codeMatch
+                                  ? `SLO:${codeMatch[1].replace(/\s+/g, ' ').toUpperCase()}`
+                                  : '';
+                                const sharedWeeks = codeKey
+                                  ? crossWeekObeAnalysis.itemWeeksByKey[codeKey]
+                                  : undefined;
+                                return (
+                                  <li key={i}>
+                                    <span>{item}</span>
+                                    {sharedWeeks && sharedWeeks.length >= 2 && (
+                                      <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-medium text-emerald-800 tabular-nums">
+                                        ซ้ำกับสัปดาห์ {sharedWeeks.join(', ')}
+                                      </span>
+                                    )}
+                                  </li>
+                                );
+                              })}
                             </ol>
                           </td>
 
                           <td className="py-2.5 px-3 text-slate-700 leading-relaxed space-y-1">
                             <div className="text-[11px] font-semibold text-emerald-900 tabular-nums">
-                              การวัดและประเมินผล: มีทั้งหมด {row?.assessmentCount ?? 0} วิธี
+                              การวัดและประเมินผล: {row?.assessmentCount ?? 0} วิธี
                             </div>
                             <ol className="list-decimal pl-4 space-y-1 text-[11px]">
                               {(row?.assessmentItems || []).map((item, i) => (
@@ -4119,10 +5285,63 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                 </table>
               </div>
 
+              {/* Cross-Week LO/SLO Linkage Visualization (Shows recurring LO/SLO codes preserved across weeks) */}
+              {crossWeekObeAnalysis.recurringItems.length > 0 && (
+                <div className="border border-blue-200 bg-blue-50/40 rounded-lg p-4 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-blue-950">
+                      <GitBranch className="w-4 h-4 text-blue-700 shrink-0" />
+                      <span>
+                        แผนภาพเชื่อมโยงความสัมพันธ์ LO / SLO ที่ใช้ซ้ำข้ามสัปดาห์ (คงรหัสเดิมเมื่อเกิดซ้ำ ·{' '}
+                        {crossWeekObeAnalysis.recurringItems.length} รายการ)
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-slate-600">
+                      แสดงผลลัพธ์การเรียนรู้ที่พัฒนาต่อเนื่องหลายสัปดาห์ในรายวิชา
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto bg-white border border-slate-200 rounded-md">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold">
+                          <th className="py-2 px-3 w-28 whitespace-nowrap">รหัสเดิม (คงที่)</th>
+                          <th className="py-2 px-3">รายละเอียดผลลัพธ์การเรียนรู้</th>
+                          <th className="py-2 px-3 w-64 whitespace-nowrap">สัปดาห์ที่เชื่อมโยงร่วมกัน</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {crossWeekObeAnalysis.recurringItems.slice(0, 12).map((link, idx) => (
+                          <tr key={idx} className="align-top">
+                            <td className="py-2 px-3 font-mono font-semibold text-blue-900 whitespace-nowrap">
+                              {link.canonicalCode}
+                            </td>
+                            <td className="py-2 px-3 text-slate-700 leading-relaxed">{link.text}</td>
+                            <td className="py-2 px-3">
+                              <div className="flex flex-wrap gap-1">
+                                {link.weeks.map((wkNum) => (
+                                  <button
+                                    key={wkNum}
+                                    type="button"
+                                    onClick={() => !isBusy && handleSelectWeek(wkNum - 1)}
+                                    className="px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-blue-50 text-blue-800 border border-blue-200 hover:bg-blue-100 cursor-pointer tabular-nums"
+                                  >
+                                    ส.{wkNum}
+                                  </button>
+                                ))}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
               {/* Step 1 Interactive Decision Prompt */}
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 leading-relaxed">
                 <strong className="text-slate-900">รอการยืนยันเลือกสัปดาห์:</strong>{' '}
-                &ldquo;ต้องการเลือกสร้างเอกสารประกอบการสอนของสัปดาห์ใด? (และหากหัวข้อใน มคอ.3 กับ Course Schedule ต่างกัน ต้องการให้บูรณาการทั้ง 2 หัวข้อเข้าด้วยกันหรือไม่?)&rdquo; — คลิกเลือกสัปดาห์จากตารางด้านบน แล้วกดวางโครงร่าง (Blueprint) หรือสร้างฉบับเต็มได้ในส่วนถัดไป
+                &ldquo;ต้องการเลือกสร้างเอกสารประกอบการสอนของสัปดาห์ใด? (และหากหัวข้อใน มคอ.3 กับ Course Syllabus ต่างกัน ต้องการให้บูรณาการทั้ง 2 หัวข้อเข้าด้วยกันหรือไม่?)&rdquo; — คลิกเลือกสัปดาห์จากตารางด้านบน แล้วกดวางโครงร่าง (Blueprint) หรือสร้างฉบับเต็มได้ในส่วนถัดไป
               </div>
             </div>
           </div>
@@ -4160,12 +5379,60 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
               <button
                 type="button"
                 disabled={isBusy}
-                onClick={() => void handleGenerateCurrentWeekAllSubtopics()}
+                onClick={() => void handleGenerateCurrentWeekAllSubtopics(false)}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-800 rounded-lg hover:bg-blue-900 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5" />
                 <span>สร้างเนื้อหาครบทุกหัวข้อย่อยในสัปดาห์นี้</span>
               </button>
+
+              {confirmRegenWeek ? (
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-300">
+                  <span className="text-xs font-medium text-amber-900 whitespace-nowrap">
+                    ยืนยันสร้างเนื้อหาสัปดาห์นี้ใหม่ทั้งหมด?
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleGenerateCurrentWeekAllSubtopics(true)}
+                    className="px-2.5 py-1 rounded text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                  >
+                    ยืนยัน
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => setConfirmRegenWeek(false)}
+                    className="px-2 py-1 rounded text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+                  >
+                    ยกเลิก
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    const weekHasAnyContent = Object.values(
+                      currentWeekRecord.subtopicRecords || {}
+                    ).some((r) => Boolean(r?.blueprint) || (r?.sections?.length || 0) > 0);
+                    if (weekHasAnyContent) {
+                      setConfirmRegenWeek(true);
+                    } else {
+                      void handleGenerateCurrentWeekAllSubtopics(true);
+                    }
+                  }}
+                  title="สร้างเนื้อหาเอกสารประกอบการสอนของสัปดาห์นี้ใหม่อีกครั้งทั้งหมด (เขียนทับเนื้อหาเดิม)"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {busyMode === 'week-batch' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>สร้างเนื้อหาใหม่อีกครั้ง</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -4595,36 +5862,9 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
         <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5 no-print">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-200">
             <div>
-              <div className="text-xs font-medium text-emerald-700 tabular-nums flex items-center gap-2 flex-wrap">
-                <span>
-                  {currentWeekRecord.weekLabel} · หัวข้อย่อยที่ {safeActiveSubtopicIdx + 1}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {isAllChaptersDone
-                    ? 'เขียนครบทั้ง 3 ส่วนแล้ว'
-                    : completedChapterCount === 0
-                      ? 'ขั้นตอนที่ 2 เสร็จสิ้น · รอยืนยันเขียนส่วนที่ 1'
-                      : `เขียนแล้ว ${completedChapterCount}/${totalChapterCount} ส่วน`}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>แผนการสอน 90 นาที · เป้าหมาย ≥ {blueprint.targetPages} หน้า A4</span>
-                {estimatedPagesDisplay > 0 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>จัดหน้าจริงปัจจุบัน ≈ {estimatedPagesDisplay} หน้า</span>
-                  </>
-                )}
-                {totalWordsActive > 0 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>{totalWordsActive.toLocaleString()} คำ</span>
-                  </>
-                )}
-                <span aria-hidden="true">·</span>
-                <span>{totalIllustrationsActive} ภาพประกอบ</span>
-              </div>
-              <h3 className="mt-1 text-lg font-semibold text-slate-900">{blueprint.title}</h3>
+              <h3 className="text-lg font-semibold text-slate-900">
+                {currentWeekRecord.weekLabel || `สัปดาห์ที่ ${selectedWeekIndex + 1}`}
+              </h3>
             </div>
 
             {/* Active Subtopic Export & Edit Toolbar */}
@@ -4664,6 +5904,28 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                 <span>ส่งไป Google Docs</span>
               </button>
 
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleDownloadTeachingPlanSeparate('doc')}
+                title="ส่งออกแผนบริหารการสอน 90 นาทีและตารางเชื่อมโยง OBE แยกเป็นเอกสารต่างหาก (ไม่ปนกับตำราเรียนผู้เรียน)"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-300 rounded-lg hover:bg-slate-200 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5 text-slate-600" />
+                <span>ส่งออกแผนการสอน/OBE (แยกชุด Word)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => setInstructorReviewTriggerCount((c) => c + 1)}
+                title="เปิดอาจารย์ผู้ตรวจและปรับปรุงเนื้อหาเพื่อตรวจความสอดคล้อง LO/CLO/SLO และแก้ไขเฉพาะจุด"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-indigo-700 rounded-lg hover:bg-indigo-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>ตรวจสอบและปรับปรุงอีกครั้ง</span>
+              </button>
+
               {allStage5GoogleDocs.length > 0 && (
                 <button
                   type="button"
@@ -4684,6 +5946,127 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
               )}
             </div>
           </div>
+
+          {/* Pre-Export Quality Audit & Post-Export Verification Panel */}
+          {activePreExportAudit && sections.length > 0 && (
+            <div className="p-3.5 rounded-lg border border-slate-200 bg-slate-50/80 space-y-2.5 text-xs">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-slate-900">
+                  <ShieldCheck
+                    className={`w-4 h-4 shrink-0 ${
+                      activePreExportAudit.passed ? 'text-emerald-700' : 'text-amber-600'
+                    }`}
+                  />
+                  <span>
+                    ตรวจสอบความสมบูรณ์ของเอกสารก่อนส่งออก (คะแนนความพร้อม {activePreExportAudit.score}/100)
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 tabular-nums">
+                  <span>ตัด Prompt/โค้ดดิบ &amp; ป้าย CLO ในหัวข้อแล้ว</span>
+                  <span aria-hidden="true">·</span>
+                  <span>ตาราง {activePreExportAudit.stats.tableCount} ตาราง</span>
+                  <span aria-hidden="true">·</span>
+                  <span>ภาพประกอบ {activePreExportAudit.stats.illustrationCount} ภาพ</span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    อ้างอิงในเนื้อหา {activePreExportAudit.stats.inTextCitationCount} จุด
+                    {activePreExportAudit.stats.hasReferencesSection ? ' · มีบรรณานุกรม APA 7th' : ''}
+                  </span>
+                </div>
+              </div>
+
+              {activePreExportAudit.issues.length > 0 && (
+                <ul className="space-y-1 text-[11px] pl-6">
+                  {activePreExportAudit.issues.map((issue, idx) => (
+                    <li
+                      key={idx}
+                      className={
+                        issue.severity === 'auto-fixed' ? 'text-emerald-800' : 'text-amber-800 font-medium'
+                      }
+                    >
+                      {issue.severity === 'auto-fixed' ? '✓ ' : '⚠ '}
+                      {issue.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {lastExportVerification && (
+                <div
+                  className={`mt-2 p-2.5 rounded-md border text-[11px] flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                    lastExportVerification.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  <div className="space-y-0.5">
+                    <div className="font-semibold">
+                      ผลตรวจสอบไฟล์หลังส่งออกล่าสุด ({lastExportVerification.format.toUpperCase()}):{' '}
+                      {lastExportVerification.fileName}
+                    </div>
+                    <div className="text-slate-700">
+                      {lastExportVerification.verifiedChecks.join(' · ')}
+                      {lastExportVerification.warnings.length > 0
+                        ? ` · คำเตือน: ${lastExportVerification.warnings.join(', ')}`
+                        : ''}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setLastExportVerification(null)}
+                    className="text-slate-500 hover:text-slate-800 self-end sm:self-center cursor-pointer"
+                    aria-label="ปิดแถบผลตรวจ"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Instructor Content Reviewer & Refiner Panel (Constructive Alignment + Iterative Fix) */}
+          {(blueprint || sections.length > 0) && (
+            <InstructorReviewPanel
+              context="stage5"
+              weekNumber={selectedWeekIndex + 1}
+              subtopicIndex={safeActiveSubtopicIdx}
+              tqfData={tqf}
+              syllabusData={syllabus}
+              stage3Mapping={stage3Mapping ?? null}
+              stage5Textbook={
+                activeRecord
+                  ? {
+                      title: activeRecord.blueprint?.title || `ตำราประกอบการสอน ${courseDisplay}`,
+                      subtitle: activeRecord.blueprint?.subtitle || currentWeekRecord.weekLabel,
+                      weekLabel: currentWeekRecord.weekLabel,
+                      selectedWeekIndex,
+                      activeSubtopicIndex: safeActiveSubtopicIdx,
+                      generatedAt: activeRecord.updatedAt,
+                      config: activeRecord.config,
+                      blueprint: activeRecord.blueprint ?? undefined,
+                      sections: activeRecord.sections,
+                      subtopicRecords: currentWeekRecord.subtopicRecords,
+                      weekRecords,
+                      fullMarkdown: activeRecord.sections.map((s) => s.markdown).join('\n\n'),
+                      documentVersion: activeRecord.documentVersion ?? 1,
+                      documentContentHash: activeRecord.documentContentHash,
+                      lockedSectionNumbers: activeRecord.lockedSectionNumbers,
+                      userEditedSectionNumbers: activeRecord.userEditedSectionNumbers,
+                      lastManualEditAt: activeRecord.lastManualEditAt,
+                      versionHistory: activeRecord.versionHistory,
+                      instructorReviewHistory: activeRecord.instructorReviewHistory,
+                      latestReviewAt: activeRecord.latestReviewAt,
+                      latestReviewDocVersion: activeRecord.latestReviewDocVersion,
+                    }
+                  : generatedTextbook
+              }
+              stage6Slides={stage6Slides}
+              onUpdateStage5Textbook={handleInstructorReviewDocUpdate}
+              onUpdateStage6Slides={onUpdateStage6Slides}
+              onToggleSectionLock={handleToggleSectionLock}
+              externalTriggerCount={instructorReviewTriggerCount}
+            />
+          )}
 
           {/* 3-Part (or More) Generation Table (Step 3 of Workflow) */}
           {(() => {
@@ -4714,16 +6097,55 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                       ? `ยืนยันโครงร่าง ${blueprint.targetPages} หน้า A4 และแผนการสอน 90 นาทีนี้ เพื่อเริ่มเขียนเนื้อหาฉบับเต็มส่วนที่ 1 หรือไม่?`
                       : nextPendingChapter
                         ? `เขียนแล้ว ${completedChapterCount}/${tableChapters.length} ส่วน (${totalIllustrationsActive} ภาพประกอบ) — กด "ต่อ" เพื่อเขียน "${nextPendingChapter.title}" หรือไม่?`
-                        : `เขียนเอกสารฉบับเต็มครบทั้ง ${tableChapters.length} ส่วนแล้ว (≈ ${estimatedPagesDisplay} หน้า A4 · ${totalIllustrationsActive} ภาพประกอบ · อ้างอิง APA 7th ≥ 10 แหล่ง)`}
+                        : `เขียนเอกสารฉบับเต็มครบทั้ง ${tableChapters.length} ส่วนแล้ว (≈ ${estimatedPagesDisplay} หน้า A4 · ${totalIllustrationsActive} ภาพประกอบ · ข้อมูลและอ้างอิง APA 7th ≥ 10 แหล่ง ไม่เกิน 10 ปี ค.ศ. ${new Date().getFullYear() - 10}–${new Date().getFullYear()})`}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {confirmRegenActiveDoc ? (
+                      <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-300">
+                        <span className="text-xs font-medium text-amber-900 whitespace-nowrap">
+                          ยืนยันสร้างเนื้อหาหัวข้อนี้ใหม่?
+                        </span>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleGenerateFullSubtopic(safeActiveSubtopicIdx, true)}
+                          className="px-2.5 py-1 rounded text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                        >
+                          ยืนยัน
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => setConfirmRegenActiveDoc(false)}
+                          className="px-2 py-1 rounded text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+                        >
+                          ยกเลิก
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setConfirmRegenActiveDoc(true)}
+                        title="สร้างโครงร่างและเนื้อหาเอกสารประกอบการสอนของหัวข้อนี้ใหม่อีกครั้งทั้งหมด"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        {busyMode === 'subtopic' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>สร้างเนื้อหาใหม่อีกครั้ง</span>
+                      </button>
+                    )}
+
                     {sortedWrittenSections.length > 0 && (
                       <button
                         type="button"
                         disabled={isBusy || isSigningInGoogle}
                         onClick={() => void handleRequestSendToGoogleDocs('merged-parts')}
-                        title={`รวม ${mergedPartLabel} ทั้งหมดเป็นเอกสาร Google Docs ไฟล์เดียวกัน`}
+                        title={`รวม ${mergedPartLabel} ทั้งหมดพร้อมภาพประกอบเป็นเอกสาร Google Docs ไฟล์เดียวกัน`}
                         className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer tabular-nums"
                       >
                         {busyMode === 'uploading-gdrive' ? (
@@ -4919,89 +6341,117 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
             ref={a4Ref}
             className="a4-print-container stage5-kanit-doc font-['Kanit',sans-serif] w-full max-w-[210mm] mx-auto bg-white border border-slate-300 shadow-sm px-8 py-10 sm:px-[20mm] sm:py-[20mm] space-y-8"
           >
+            {/* A4 Preview Mode Switcher: Clean Learner Textbook vs Separated Teaching Plan */}
+            <div className="no-print flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-200">
+              <div className="inline-flex items-center rounded-lg bg-slate-100 p-1 text-xs font-medium">
+                <button
+                  type="button"
+                  onClick={() => setShowTeachingPlanPreview(false)}
+                  className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer ${
+                    !showTeachingPlanPreview
+                      ? 'bg-white text-blue-900 shadow-xs font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  ตำราเรียนสำหรับผู้เรียน (เริ่มบทที่ 1 · ตรงกับไฟล์ Word/Docs)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowTeachingPlanPreview(true)}
+                  className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer ${
+                    showTeachingPlanPreview
+                      ? 'bg-white text-blue-900 shadow-xs font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  แผนบริหารการสอน 90 นาที &amp; ตาราง OBE (แยกชุดสำหรับผู้สอน)
+                </button>
+              </div>
+            </div>
+
             {/* A4 Cover Header */}
             <header className="pb-6 border-b-2 border-slate-900">
-              <div className="text-[12pt] font-medium text-slate-500">
-                ตำราประกอบการสอนฉบับสมบูรณ์ ({blueprint.weekLabel} · หัวข้อย่อยที่ {safeActiveSubtopicIdx + 1} · ขนาด A4 ฟอนต์ Kanit หัวข้อหลักตัวหนา 14 pt · หัวข้อย่อยตัวหนา 12 pt · ตัวอ่าน 12 pt)
+              <div className="text-[13pt] font-medium text-slate-500">
+                {showTeachingPlanPreview
+                  ? `แผนบริหารการสอนและตาราง OBE แยกชุด (${blueprint.weekLabel} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1})`
+                  : `เอกสารประกอบการสอน (${blueprint.weekLabel} · หัวข้อย่อยที่ ${safeActiveSubtopicIdx + 1})`}
               </div>
-              <h1 className="mt-2 text-[14pt] font-bold text-slate-950 leading-snug">{blueprint.title}</h1>
-              <p className="mt-2 text-[12pt] text-slate-700 leading-relaxed">{blueprint.subtitle}</p>
+              <h1 className="mt-2 text-[18pt] font-bold text-slate-950 leading-snug">
+                {stripCloTagsFromHeading(blueprint.title)}
+              </h1>
+              <p className="mt-2 text-[14pt] text-slate-700 leading-relaxed">
+                {stripCloTagsFromHeading(blueprint.subtitle)}
+              </p>
               {activeConfig && (
-                <div className="mt-4 text-[12pt] text-slate-600 space-y-1 leading-relaxed">
+                <div className="mt-4 text-[14pt] text-slate-600 space-y-1 leading-relaxed">
                   <div>
-                    <strong className="font-bold text-slate-800">หัวข้อการสอนหลักประจำสัปดาห์:</strong> {activeConfig.mainTopic}
+                    <strong className="font-bold text-slate-800">หัวข้อการสอนหลักประจำสัปดาห์:</strong>{' '}
+                    {activeConfig.mainTopic}
                   </div>
                   <div>
                     <strong className="font-bold text-slate-800">หัวข้อย่อย:</strong> {blueprint.subtopicTitle}
-                  </div>
-                  <div>
-                    <strong className="font-bold text-slate-800">ภาษาและกลุ่มผู้เรียน:</strong> {activeConfig.communicationLanguage} · {activeConfig.learnerAudience}
-                  </div>
-                  <div className="text-slate-500 tabular-nums">
-                    เอกสารอ้างอิงหลัก: {tqfFileName} · {syllabusFileName} · เป้าหมาย ≥ {blueprint.targetPages} หน้า A4 · ภาพประกอบ {totalIllustrationsActive} ภาพ
                   </div>
                 </div>
               )}
             </header>
 
-            {/* Step 2 Blueprint Block */}
-            <article id="tb-blueprint" className="scroll-mt-24">
-              <h2 className="text-[14pt] font-bold text-slate-950 pb-2 mb-4 border-b border-slate-200 leading-snug">
-                โครงร่างเอกสาร 20+ หน้า (≥ {blueprint.targetPages} หน้า A4) แผนการสอน 90 นาที และแผนภาพประกอบ
-              </h2>
-              <AcademicMarkdown content={blueprint.blueprintMarkdown} variant="stage5-kanit" />
-            </article>
-
-            {/* Step 3 Written Parts (Part 1, Part 2, Part 3) with Real Academic Illustrations & Grounding Sources */}
-            {sections.map((sec) => (
-              <article
-                key={sec.number}
-                id={`tb-chapter-${sec.number}`}
-                className="scroll-mt-24 pt-6 border-t border-slate-200 a4-section-break"
-              >
-                <div className="flex items-baseline justify-between gap-4 pb-2 mb-4 border-b border-slate-200">
-                  <h2 className="text-[14pt] font-bold text-slate-950 leading-snug">{sec.title}</h2>
-                  <span className="text-xs font-mono text-slate-500 tabular-nums whitespace-nowrap no-print">
-                    {(sec.wordCount || 0).toLocaleString()} คำ · {sec.illustrations?.length || 0} ภาพประกอบ
-                  </span>
-                </div>
+            {showTeachingPlanPreview ? (
+              /* Separated Instructor Teaching Management Plan & OBE Guide */
+              <article id="tb-blueprint" className="scroll-mt-24">
+                <h2 className="text-[16pt] font-bold text-slate-950 pb-2 mb-4 border-b border-slate-200 leading-snug">
+                  แผนบริหารการสอน 90 นาที ตารางเชื่อมโยง OBE และโครงสร้างเนื้อหา
+                </h2>
                 <AcademicMarkdown
-                  content={sec.markdown}
-                  illustrations={sec.illustrations || []}
+                  content={activeTeachingPlanMarkdown || blueprint.blueprintMarkdown}
                   variant="stage5-kanit"
-                  onRegenerateIllustration={(req) =>
-                    void handleRegenerateIllustration(sec.number, sec.title, req)
-                  }
-                  regeneratingFigureId={
-                    regeneratingFigureKey?.startsWith(`${sec.number}:`)
-                      ? regeneratingFigureKey.slice(`${sec.number}:`.length)
-                      : null
-                  }
+                  keepPreChapterAdmin={true}
                 />
-                {sec.groundingSources && sec.groundingSources.length > 0 && (
-                  <div className="mt-5 p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5 no-print">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
-                      <Globe className="w-3.5 h-3.5 text-blue-700 shrink-0" />
-                      <span>แหล่งข้อมูลจริงจากการสืบค้นประกอบการเขียนส่วนที่ {sec.number} (Google Search Grounding)</span>
-                    </div>
-                    <ul className="space-y-1 text-[11px] text-slate-600">
-                      {sec.groundingSources.map((src, idx) => (
-                        <li key={idx} className="truncate">
-                          <a
-                            href={src.uri}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-blue-700 hover:underline"
-                          >
-                            {src.title}
-                          </a>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
               </article>
-            ))}
+            ) : sections.length === 0 ? (
+              <div className="p-6 rounded-lg border border-dashed border-slate-300 bg-slate-50 text-center space-y-2">
+                <div className="text-sm font-semibold text-slate-800">
+                  ยังไม่ได้เขียนเนื้อหาบทที่ 1 ของตัวตำราเรียน
+                </div>
+                <p className="text-xs text-slate-600">
+                  กดปุ่ม &ldquo;ยืนยันและเขียนส่วนที่ 1&rdquo; ด้านบนเพื่อสร้างเนื้อหาตำราเรียนต่อเนื่องตั้งแต่บทที่ 1 หรือสลับไปดูแท็บ &ldquo;แผนบริหารการสอน 90 นาที &amp; ตาราง OBE&rdquo;
+                </p>
+              </div>
+            ) : (
+              /* Continuous Clean Learner Textbook (Part 1 -> Part 2 -> Part 3, matching PDF/Word/Google Docs 100%) */
+              sections.map((sec, idx) => (
+                <article
+                  key={sec.number}
+                  id={`tb-chapter-${sec.number}`}
+                  className={`scroll-mt-24 ${idx > 0 ? 'pt-6 border-t border-slate-200 a4-section-break' : ''}`}
+                >
+                  <div className="flex items-baseline justify-between gap-4 pb-2 mb-4 border-b border-slate-200">
+                    <h2 className="text-[16pt] font-bold text-slate-950 leading-snug">
+                      {stripCloTagsFromHeading(sec.title)}
+                    </h2>
+                    <span className="text-xs font-mono text-slate-500 tabular-nums whitespace-nowrap no-print">
+                      {(sec.wordCount || 0).toLocaleString()} คำ · {sec.illustrations?.length || 0} ภาพประกอบ
+                    </span>
+                  </div>
+                  <AcademicMarkdown
+                    content={sanitizeStage5LearnerMarkdown(sec.markdown, {
+                      groundingSources: sec.groundingSources,
+                      preserveFigureMarkers: true,
+                      stripPreChapterAdmin: true,
+                    })}
+                    illustrations={sec.illustrations || []}
+                    variant="stage5-kanit"
+                    onRegenerateIllustration={(req) =>
+                      void handleRegenerateIllustration(sec.number, sec.title, req)
+                    }
+                    regeneratingFigureId={
+                      regeneratingFigureKey?.startsWith(`${sec.number}:`)
+                        ? regeneratingFigureKey.slice(`${sec.number}:`.length)
+                        : null
+                    }
+                  />
+                </article>
+              ))
+            )}
 
             {/* Bottom Navigation Prompt */}
             {!isBusy && (
@@ -5062,16 +6512,18 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
+                        disabled={isBusy}
                         onClick={() => void handleDownloadAllDocumentsWordA4()}
-                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
                       >
                         <Download className="w-3.5 h-3.5" />
                         <span>ดาวน์โหลดเอกสารทั้งหมด (.doc A4)</span>
                       </button>
                       <button
                         type="button"
+                        disabled={isBusy || isSigningInGoogle}
                         onClick={() => void handleRequestSendToGoogleDocs('all')}
-                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-blue-800 bg-white border border-blue-300 rounded-lg hover:bg-blue-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
+                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-blue-800 bg-white border border-blue-300 rounded-lg hover:bg-blue-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer w-fit"
                       >
                         <CloudUpload className="w-3.5 h-3.5" />
                         <span>ส่งทั้งหมดไป Google Docs</span>
@@ -5114,23 +6566,25 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
             </div>
 
             <div className="space-y-4 text-xs text-slate-700">
-              <div>
-                <label
-                  htmlFor="gdrive-doc-title"
-                  className="block font-semibold text-slate-800 mb-1"
-                >
-                  ชื่อไฟล์ Google Docs ที่จะสร้าง
-                </label>
-                <input
-                  id="gdrive-doc-title"
-                  type="text"
-                  value={pendingDriveUpload.title}
-                  onChange={(e) =>
-                    setPendingDriveUpload({ ...pendingDriveUpload, title: e.target.value })
-                  }
-                  className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
-                />
-              </div>
+              {pendingDriveUpload.mode !== 'all-completed-weeks' && (
+                <div>
+                  <label
+                    htmlFor="gdrive-doc-title"
+                    className="block font-semibold text-slate-800 mb-1"
+                  >
+                    ชื่อไฟล์ Google Docs ที่จะสร้าง
+                  </label>
+                  <input
+                    id="gdrive-doc-title"
+                    type="text"
+                    value={pendingDriveUpload.title}
+                    onChange={(e) =>
+                      setPendingDriveUpload({ ...pendingDriveUpload, title: e.target.value })
+                    }
+                    className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-700"
+                  />
+                </div>
+              )}
 
               <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
                 <div>
@@ -5139,7 +6593,7 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                 </div>
                 <div>
                   <span className="font-semibold text-slate-800">รูปแบบไฟล์ปลายทาง: </span>
-                  <span>Google Docs (แปลงหัวข้อ ตาราง และภาพประกอบอัตโนมัติ)</span>
+                  <span>Google Docs (แปลงหัวข้อ ตาราง และฝังรูปภาพประกอบทุกภาพลงในเอกสารอัตโนมัติ)</span>
                 </div>
                 {googleUser?.email && (
                   <div>
@@ -5151,6 +6605,24 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
                   <span className="font-semibold text-slate-800">โฟลเดอร์ปลายทาง: </span>
                   {pendingDriveUpload.saveToMyDriveRoot ? (
                     <span>My Drive (หน้าหลักของฉัน)</span>
+                  ) : pendingDriveUpload.mode === 'all-completed-weeks' ? (
+                    <span>
+                      <strong className="text-slate-900">
+                        {courseFolderName} / {stage5DriveSubfolderName} /{' '}
+                        {pendingDriveUpload.completedWeekNumbers && pendingDriveUpload.completedWeekNumbers.length > 0
+                          ? pendingDriveUpload.completedWeekNumbers.map((w) => formatDriveWeekFolderName(w)).join(', ')
+                          : 'week01, week02, ...'}
+                      </strong>{' '}
+                      <span className="text-slate-500">แยกเก็บอัตโนมัติตามสัปดาห์ภายใต้ </span>
+                      <a
+                        href={buildDriveFolderUrl(pendingDriveUpload.folderId)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-blue-700 hover:underline break-all"
+                      >
+                        {buildDriveFolderUrl(pendingDriveUpload.folderId)}
+                      </a>
+                    </span>
                   ) : (
                     <span>
                       <strong className="text-slate-900">{stage5DriveFolderPath}</strong>{' '}
@@ -5355,6 +6827,223 @@ export const TextbookStudio: React.FC<TextbookStudioProps> = ({
               >
                 <Upload className="w-3.5 h-3.5" />
                 <span>ยืนยันอัปโหลดและแทนที่งานปัจจุบัน</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: REGENERATE SELECTED WEEKS PICKER */}
+      {regenSelectedWeeksModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 no-print"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="regen-selected-weeks-modal-title"
+        >
+          <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-xl shadow-xl p-6 space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3
+                  id="regen-selected-weeks-modal-title"
+                  className="text-base font-semibold text-slate-900"
+                >
+                  เลือกสัปดาห์ที่ต้องการสร้างเนื้อหาใหม่
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  เลือกได้ตั้งแต่ 1 สัปดาห์ขึ้นไป ระบบจะวางโครงร่างและเขียนเนื้อหาใหม่ทั้งหมดเฉพาะสัปดาห์ที่คุณเลือก (สามารถกดหยุดกลางคันได้ทุกเมื่อ)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRegenSelectedWeeksModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer"
+                aria-label="ปิดหน้าต่าง"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRegenSelectedWeekIndices([selectedWeekIndex])}
+                  className="px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-700 cursor-pointer"
+                >
+                  เฉพาะสัปดาห์ปัจจุบัน ({currentWeekRecord.weekLabel})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRegenSelectedWeekIndices(weeksList.map((w) => w.index))}
+                  className="px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-700 cursor-pointer"
+                >
+                  เลือกทุกสัปดาห์ ({weeksList.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRegenSelectedWeekIndices([])}
+                  className="px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-600 cursor-pointer"
+                >
+                  ล้างการเลือก
+                </button>
+              </div>
+              <span className="font-semibold text-amber-800 tabular-nums">
+                เลือกแล้ว {regenSelectedWeekIndices.length}/{weeksList.length} สัปดาห์
+              </span>
+            </div>
+
+            <div className="max-h-80 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-200">
+              {weeksList.map((w) => {
+                const isChecked = regenSelectedWeekIndices.includes(w.index);
+                const wRec = weekRecords[w.index];
+                const subs = wRec?.subtopics || w.subtopics;
+                const doneCount = subs.filter((_, sIdx) =>
+                  isSubtopicComplete(wRec?.subtopicRecords?.[sIdx])
+                ).length;
+                const hasAny = subs.some(
+                  (_, sIdx) => (wRec?.subtopicRecords?.[sIdx]?.sections?.length || 0) > 0
+                );
+                return (
+                  <label
+                    key={w.index}
+                    className={`flex items-start gap-3 p-3 text-xs cursor-pointer transition-colors ${
+                      isChecked ? 'bg-amber-50/70' : 'bg-white hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      onChange={() =>
+                        setRegenSelectedWeekIndices((prev) =>
+                          prev.includes(w.index)
+                            ? prev.filter((idx) => idx !== w.index)
+                            : [...prev, w.index].sort((a, b) => a - b)
+                        )
+                      }
+                      className="mt-0.5 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-slate-900">{w.week}</span>
+                        <span className="text-[11px] text-slate-500 tabular-nums">
+                          ({subs.length} หัวข้อย่อย)
+                        </span>
+                        {doneCount === subs.length && subs.length > 0 ? (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-semibold">
+                            ทำครบแล้ว
+                          </span>
+                        ) : hasAny ? (
+                          <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 text-[10px] font-semibold">
+                            มีเนื้อหาบางส่วน ({doneCount}/{subs.length})
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">
+                            ยังไม่ได้สร้าง
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-slate-600 mt-0.5 line-clamp-1">
+                        {w.mainTopic || w.tqfTopic || w.label}
+                      </div>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setRegenSelectedWeeksModalOpen(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={regenSelectedWeekIndices.length === 0 || isBusy}
+                onClick={() =>
+                  void handleGenerateAllWeeks({
+                    targetWeekIndices: regenSelectedWeekIndices,
+                    forceRegenerate: true,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-amber-600 rounded-lg hover:bg-amber-700 disabled:opacity-50 cursor-pointer tabular-nums"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>ยืนยันสร้างเนื้อหาใหม่ ({regenSelectedWeekIndices.length} สัปดาห์)</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CONFIRM REGENERATE ALL WEEKS */}
+      {confirmRegenAllWeeksModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 no-print"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-regen-all-weeks-modal-title"
+        >
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl shadow-xl p-6 space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3
+                  id="confirm-regen-all-weeks-modal-title"
+                  className="text-base font-semibold text-slate-900"
+                >
+                  ยืนยันการสร้างเนื้อหาใหม่ทั้งหมด ({courseStats.totalWeeks} สัปดาห์)
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  ระบบจะวางโครงร่างและเขียนเอกสารประกอบการสอนขึ้นมาใหม่ทั้งหมดครบทั้ง{' '}
+                  <strong>{courseStats.totalWeeks} สัปดาห์</strong> ({courseStats.totalSubtopics}{' '}
+                  หัวข้อย่อย) โดยจะสร้างทับเนื้อหาเดิมที่เคยสร้างไว้ทั้งหมด
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmRegenAllWeeksModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer"
+                aria-label="ปิดหน้าต่าง"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {courseStats.generatedSubtopics > 0 && (
+              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 space-y-1">
+                <div className="font-semibold">
+                  ปัจจุบันมีเนื้อหาที่สร้างไว้แล้ว {courseStats.generatedSubtopics} หัวข้อย่อย (ครบ{' '}
+                  {courseStats.completedWeeks}/{courseStats.totalWeeks} สัปดาห์)
+                </div>
+                <div>
+                  แนะนำให้กดบันทึกไฟล์งาน (.json) หรือสำรองเข้า Google Drive ไว้ก่อน หากต้องการเก็บฉบับเดิมไว้เปรียบเทียบ
+                </div>
+              </div>
+            )}
+
+            <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmRegenAllWeeksModalOpen(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() =>
+                  void handleGenerateAllWeeks({
+                    forceRegenerate: true,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-rose-700 rounded-lg hover:bg-rose-800 disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>ยืนยันสร้างเนื้อหาใหม่ทั้งหมด</span>
               </button>
             </div>
           </div>

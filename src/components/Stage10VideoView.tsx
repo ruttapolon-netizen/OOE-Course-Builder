@@ -62,6 +62,7 @@ import {
   buildHeyGenCsvContent,
   downloadWordFile,
 } from '../utils/exportUtils';
+import JSZip from 'jszip';
 import {
   captureSlideSceneToDataUrl,
   captureAllClipSlidesToDataUrls,
@@ -74,6 +75,7 @@ export type Stage10DriveUploadMode =
   | 'storyboard-gdoc'
   | 'heygen-gdoc'
   | 'heygen-full-txt'
+  | 'script-gdoc'
   | 'heygen-script-txt'
   | 'heygen-csv'
   | 'local-files';
@@ -832,7 +834,7 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
     const clipCode = clip.clipCode || 'C23';
     downloadTextFile(
       exported.scriptOnlyText,
-      `${standardBaseName}_${clipCode}_HeyGen_Script.txt`
+      `${standardBaseName}_${clipCode}_บทพูด_Script.txt`
     );
   };
 
@@ -845,6 +847,46 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
       payload.html,
       `${standardBaseName}_Storyboard.doc`
     );
+  };
+
+  const handleDownloadAllStage10BundleZip = async () => {
+    const zip = new JSZip();
+    const weekFolderName = `week${weekPad}`;
+    const folder = zip.folder(weekFolderName) || zip;
+
+    const storyboardPayload = buildStage10Export(
+      { ...effectiveData, courseCode, weekNumber: activeWeekNum },
+      courseLabel
+    );
+    folder.file(`${standardBaseName}_Storyboard.doc`, `\uFEFF${storyboardPayload.html}`);
+
+    const clips = effectiveData.clips || [];
+    clips.forEach((c, idx) => {
+      const cCode = c.clipCode || `C${23 + idx}`;
+      const clipPrefix = clips.length > 1 ? `${standardBaseName}_${cCode}` : standardBaseName;
+      const exported = buildHeyGenExpandedExport({
+        clip: c,
+        courseCode,
+        weekNumber: activeWeekNum,
+      });
+      const csvText = buildHeyGenCsvContent(c);
+
+      folder.file(`${clipPrefix}_HeyGen_ฉบับขยาย.doc`, `\uFEFF${exported.html}`);
+      folder.file(`${clipPrefix}_HeyGen_ฉบับขยาย.txt`, `\uFEFF${exported.plainText}`);
+      folder.file(`${clipPrefix}_HeyGen.csv`, `\uFEFF${csvText}`);
+      folder.file(`${clipPrefix}_บทพูด.doc`, `\uFEFF${exported.scriptHtml}`);
+      folder.file(`${clipPrefix}_บทพูด_Script.txt`, `\uFEFF${exported.scriptOnlyText}`);
+    });
+
+    const blob = await zip.generateAsync({ type: 'blob' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${standardBaseName}_Storyboard_HeyGen_บทพูด.zip`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   const handleStage10DriveUpload = async (
@@ -881,20 +923,25 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
           : `คลิป ${activeClip?.clipCode || 'C23'}`;
       const successLabels: Record<Stage10DriveUploadMode, string> = {
         'full-package':
-          `บันทึกชุดงานขั้นตอนที่ 10 ครบทุกไฟล์ (Storyboard + ชุดบทพูด HeyGen ${clipSummaryLabel}: Google Docs, ฉบับขยาย .txt, เฉพาะบทพูด Script .txt, ตาราง .csv` +
+          `บันทึกชุดงานขั้นตอนที่ 10 ครบทุกไฟล์ (Storyboard + HeyGen + บทพูด ${clipSummaryLabel}: Google Docs, ฉบับขยาย .txt, บทพูด Google Docs, เฉพาะบทพูด Script .txt, ตาราง .csv` +
           (includeSlideCapturesInDrive ? ' + ภาพแคปสไลด์ PNG' : '') +
-          ') เข้า Google Drive เสร็จสมบูรณ์แล้ว',
+          `) เข้าโฟลเดอร์ ${driveTargetFolderPath} เสร็จสมบูรณ์แล้ว`,
         'heygen-bundle':
-          `บันทึกชุดบทพูด HeyGen ครบทุกไฟล์ (${clipSummaryLabel}: Google Docs + ฉบับขยาย .txt + เฉพาะบทพูด Script .txt + ตาราง .csv) เข้า Google Drive เสร็จสมบูรณ์แล้ว`,
+          `บันทึกชุด HeyGen และบทพูดครบทุกไฟล์ (${clipSummaryLabel}: HeyGen Docs/TXT/CSV + บทพูด Docs/TXT) เข้าโฟลเดอร์ ${driveTargetFolderPath} เสร็จสมบูรณ์แล้ว`,
         'storyboard-gdoc':
-          'บันทึกเอกสาร Storyboard Version B (พร้อมภาพแคปสไลด์) เป็น Google Docs สำเร็จแล้ว',
+          `บันทึกเอกสาร Storyboard Version B (พร้อมภาพแคปสไลด์) เข้าโฟลเดอร์ ${driveTargetFolderPath} สำเร็จแล้ว`,
         'heygen-gdoc':
-          'บันทึกเอกสารบทพูด HeyGen ฉบับขยายครบทุกสไลด์เป็น Google Docs สำเร็จแล้ว',
+          `บันทึกเอกสาร HeyGen ฉบับขยายครบทุกสไลด์เข้าโฟลเดอร์ ${driveTargetFolderPath} สำเร็จแล้ว`,
         'heygen-full-txt':
-          'บันทึกไฟล์บทพูด HeyGen ฉบับขยาย (.txt) ครบทุกสไลด์เข้า Google Drive สำเร็จแล้ว',
-        'heygen-script-txt': 'บันทึกไฟล์เฉพาะบทพูดใต้ Script ส่ง HeyGen (.txt) เข้า Google Drive สำเร็จแล้ว',
-        'heygen-csv': 'บันทึกไฟล์ตารางบทพูด HeyGen (.csv) เข้า Google Drive สำเร็จแล้ว',
-        'local-files': `อัปโหลดไฟล์สื่อ/วิดีโอจากเครื่องจำนวน ${localFiles?.length || 0} ไฟล์เข้า Google Drive สำเร็จแล้ว`,
+          `บันทึกไฟล์ HeyGen ฉบับขยาย (.txt) ครบทุกสไลด์เข้าโฟลเดอร์ ${driveTargetFolderPath} สำเร็จแล้ว`,
+        'script-gdoc':
+          `บันทึกเอกสารบทพูดบรรยาย (Google Docs) เข้าโฟลเดอร์ ${driveTargetFolderPath} สำเร็จแล้ว`,
+        'heygen-script-txt':
+          `บันทึกไฟล์เฉพาะบทพูดใต้ Script (.txt) เข้าโฟลเดอร์ ${driveTargetFolderPath} สำเร็จแล้ว`,
+        'heygen-csv':
+          `บันทึกไฟล์ตาราง HeyGen (.csv) เข้าโฟลเดอร์ ${driveTargetFolderPath} สำเร็จแล้ว`,
+        'local-files':
+          `อัปโหลดไฟล์สื่อ/วิดีโอจากเครื่องจำนวน ${localFiles?.length || 0} ไฟล์เข้าโฟลเดอร์ ${driveTargetFolderPath} สำเร็จแล้ว`,
       };
       setDriveUploadSuccessMsg(successLabels[mode]);
     } catch (err) {
@@ -937,6 +984,7 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
   const weeklyDeliverables = [
     {
       stage: 5 as const,
+      displayStep: 5,
       title: 'เอกสารคำสอน (20+ หน้า)',
       icon: BookOpen,
       ready: !!weekBundle.stage5Textbook,
@@ -945,16 +993,8 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
         : 'ยังไม่ได้สร้าง',
     },
     {
-      stage: 6 as const,
-      title: 'สไลด์ประกอบการสอน 16:9',
-      icon: Presentation,
-      ready: !!weekBundle.stage6Slides,
-      meta: weekBundle.stage6Slides
-        ? `${weekBundle.stage6Slides.slides.length} สไลด์ · พร้อมส่งออก .pptx`
-        : 'ยังไม่ได้สร้าง',
-    },
-    {
       stage: 7 as const,
+      displayStep: 6,
       title: 'แผนการสอน 90 นาที',
       icon: CalendarClock,
       ready: !!weekBundle.stage7LessonPlan,
@@ -963,7 +1003,18 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
         : 'ยังไม่ได้สร้าง',
     },
     {
+      stage: 6 as const,
+      displayStep: 7,
+      title: 'สไลด์ประกอบการสอน 16:9',
+      icon: Presentation,
+      ready: !!weekBundle.stage6Slides,
+      meta: weekBundle.stage6Slides
+        ? `${weekBundle.stage6Slides.slides.length} สไลด์ · พร้อมส่งออก .pptx`
+        : 'ยังไม่ได้สร้าง',
+    },
+    {
       stage: 8 as const,
+      displayStep: 8,
       title: 'ข้อสอบ Pre-test & Post-test',
       icon: ClipboardCheck,
       ready: !!weekBundle.stage8Assessment,
@@ -973,6 +1024,7 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
     },
     {
       stage: 9 as const,
+      displayStep: 9,
       title: 'กิจกรรม & ใบงาน + รูบริก',
       icon: Puzzle,
       ready: !!weekBundle.stage9Activity,
@@ -982,6 +1034,7 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
     },
     {
       stage: 10 as const,
+      displayStep: 10,
       title: 'Storyboard Version B & บทพูด HeyGen',
       icon: Video,
       ready: true,
@@ -1041,7 +1094,7 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
             <Layers className="w-4 h-4" />
             สร้าง Storyboard ครบทุกสไลด์ (
             {slidesInStage6Count > 0
-              ? `ดึงจากสไลด์ขั้นตอนที่ 6 ทั้ง ${slidesInStage6Count} สไลด์`
+              ? `ดึงจากสไลด์ขั้นตอนที่ 7 ทั้ง ${slidesInStage6Count} สไลด์`
               : 'สร้างครบทุกสไลด์ของสัปดาห์นี้'}
             )
           </button>
@@ -1100,6 +1153,15 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
 
           <button
             type="button"
+            onClick={() => void handleDownloadAllStage10BundleZip()}
+            className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-300 text-xs font-bold transition-all cursor-pointer"
+          >
+            <Download className="w-4 h-4 text-teal-700" />
+            บันทึกไฟล์ทั้งหมดลงเครื่อง (.zip: Storyboard + HeyGen + บทพูด)
+          </button>
+
+          <button
+            type="button"
             onClick={() => void handleStage10DriveUpload('full-package')}
             disabled={uploadingDrive || isGenerating || isCapturingSlides}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold shadow-xs transition-all cursor-pointer"
@@ -1112,7 +1174,7 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
             <span>
               {uploadingDrive
                 ? `กำลังบันทึกเข้า Drive (${driveUploadPercent}%)...`
-                : 'บันทึกงาน + บทพูด HeyGen เข้า Google Drive'}
+                : 'บันทึก Storyboard + HeyGen + บทพูด ทั้งหมดเข้า Google Drive'}
             </span>
             {stage10DriveRecords.length > 0 && !uploadingDrive && (
               <span className="px-1.5 py-0.5 rounded-md bg-white/20 text-[10px] font-mono">
@@ -1450,6 +1512,15 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
               >
                 <FileText className="w-3 h-3 text-blue-200" />
                 HeyGen ฉบับขยาย (.txt)
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleStage10DriveUpload('script-gdoc')}
+                disabled={uploadingDrive}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 border border-white/25 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+              >
+                <FileText className="w-3 h-3 text-emerald-200" />
+                บทพูดบรรยาย (Google Docs)
               </button>
               <button
                 type="button"
@@ -2510,10 +2581,10 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
             </div>
             <div>
               <h3 className="text-sm sm:text-base font-bold text-slate-900">
-                บันทึกงานขั้นตอนที่ 10 เข้า Google Drive (Storyboard + HeyGen + ไฟล์วิดีโอ/สื่อประกอบ)
+                บันทึกงานขั้นตอนที่ 10 เข้า Google Drive (Storyboard + HeyGen + บทพูดทั้งหมด)
               </h3>
               <p className="text-xs text-slate-500">
-                จัดเก็บเอกสาร Storyboard Version B พร้อมภาพแคปสไลด์, เอกสาร HeyGen ฉบับขยาย (Google Docs / TXT / CSV), ภาพแคปสไลด์ PNG และไฟล์วิดีโอเข้าโฟลเดอร์รายวิชาอัตโนมัติ
+                จัดเก็บเอกสาร Storyboard Version B พร้อมภาพแคปสไลด์, เอกสาร HeyGen ฉบับขยาย (Google Docs / TXT / CSV), เอกสารบทพูดบรรยาย (Google Docs / TXT), ภาพแคปสไลด์ PNG และไฟล์วิดีโอเข้าโฟลเดอร์ประจำสัปดาห์ (week{weekPad}) อัตโนมัติ
               </p>
             </div>
           </div>
@@ -2641,7 +2712,7 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
               <span>
                 {uploadingDrive
                   ? `กำลังบันทึกเข้า Drive (${driveUploadPercent}%)...`
-                  : 'บันทึกชุดงานทั้งหมด + บทพูด HeyGen เข้า Google Drive (ครบชุด)'}
+                  : 'บันทึก Storyboard + HeyGen + บทพูดทั้งหมด เข้า Google Drive (ครบชุด)'}
               </span>
             </button>
 
@@ -2652,7 +2723,7 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
               className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white text-xs font-bold shadow-xs transition-all cursor-pointer"
             >
               <Mic className="w-3.5 h-3.5" />
-              <span>บันทึกชุดบทพูด HeyGen ครบ 4 ไฟล์ (Docs + 2 TXT + CSV)</span>
+              <span>บันทึกชุด HeyGen + บทพูด ครบ 5 ไฟล์ (2 Docs + 2 TXT + CSV)</span>
             </button>
 
             <button
@@ -2683,6 +2754,16 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
             >
               <FileText className="w-3.5 h-3.5 text-[#1e3a5f]" />
               <span>HeyGen ฉบับขยาย (.txt)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleStage10DriveUpload('script-gdoc')}
+              disabled={uploadingDrive || isGenerating || !activeClip}
+              className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl border border-teal-300 bg-teal-50 hover:bg-teal-100 disabled:opacity-50 text-teal-900 text-xs font-semibold transition-all cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>บทพูดบรรยาย (Google Docs)</span>
             </button>
 
             <button
@@ -2936,7 +3017,7 @@ export const Stage10VideoView: React.FC<Stage10VideoViewProps> = ({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-bold text-slate-300">
-                      ขั้นตอนที่ {item.stage}
+                      ขั้นตอนที่ {item.displayStep}
                     </span>
                     {item.ready ? (
                       <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300">

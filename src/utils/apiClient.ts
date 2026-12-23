@@ -252,6 +252,7 @@ export async function pollApiJob<T>(
     fallbackError: string;
     maxPolls?: number;
     intervalMs?: number;
+    signal?: AbortSignal;
   }
 ): Promise<{ data: T; extractedAt: string }> {
   const maxPolls = options.maxPolls ?? 180;
@@ -260,7 +261,27 @@ export async function pollApiJob<T>(
   const maxTransientErrors = 6;
 
   for (let i = 0; i < maxPolls; i++) {
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    if (options.signal?.aborted) {
+      throw new Error('ผู้ใช้ยกเลิกการประมวลผลแล้ว');
+    }
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, intervalMs);
+      if (options.signal) {
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        if (options.signal.aborted) {
+          clearTimeout(timer);
+          resolve();
+        } else {
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }
+    });
+    if (options.signal?.aborted) {
+      throw new Error('ผู้ใช้ยกเลิกการประมวลผลแล้ว');
+    }
     try {
       const job = await fetchApiJson<{
         status: 'processing' | 'completed' | 'error';

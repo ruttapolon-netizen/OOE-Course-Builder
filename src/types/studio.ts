@@ -18,7 +18,7 @@ export interface DriveSavedRecord {
   folderPath: string;
   stageNumber: StageNumber;
   weekNumber?: number;
-  fileFormat: 'gdoc' | 'pptx' | 'gslides' | 'docx' | 'md' | 'media' | 'csv' | 'txt';
+  fileFormat: 'gdoc' | 'gsheet' | 'pptx' | 'gslides' | 'docx' | 'md' | 'media' | 'csv' | 'txt';
   savedAt: string;
 }
 
@@ -1809,8 +1809,10 @@ export type SlideRoleType =
   | 'content'
   | 'case-study'
   | 'review'
+  | 'summary'
   | 'questions'
-  | 'back-cover';
+  | 'back-cover'
+  | 'image-sources';
 
 export type SlideSplitDirection = 'image-left' | 'image-right';
 
@@ -1869,19 +1871,21 @@ export interface SlideOutlineTemplateDefinition {
 }
 
 export const STAGE6_MAX_SLIDES = 100;
-export const STAGE6_MIN_SLIDES = 7;
-export const STAGE6_MAX_CONTENT_SLIDES = 90;
+export const STAGE6_MIN_SLIDES = 8;
+export const STAGE6_MAX_CONTENT_SLIDES = 88;
 export const STAGE6_MIN_CONTENT_SLIDES = 1;
 export const STAGE6_BODY_FONT_SIZE_PT = 16;
 
 export const SLIDE_ROLE_LABELS: Record<SlideRoleType, string> = {
-  cover: 'ปกหน้า (หัวข้อ + วิชา)',
-  outcomes: 'เรียนวิชานี้แล้วได้อะไร',
+  cover: 'ปกหน้า',
+  outcomes: 'ผลลัพธ์การเรียนรู้',
   content: 'เนื้อหาหลัก',
   'case-study': 'กรณีศึกษา',
   review: 'ทบทวนเนื้อหา',
+  summary: 'สรุปประเด็นสำคัญ',
   questions: 'คำถามท้ายบท พร้อมคำตอบ',
   'back-cover': 'ปกหลัง',
+  'image-sources': 'แหล่งที่มาของภาพ',
 };
 
 export interface SlideThemeConfig {
@@ -1894,8 +1898,158 @@ export interface SlideThemeConfig {
   fontFamily: SlideFontFamily;
 }
 
+export interface Stage6AudienceProfile {
+  id: 'Gen X' | 'Gen Y' | 'Gen Z' | 'Gen Alpha' | 'วิชาการ';
+  label: string;
+  shortHint: string;
+  defaultLanguageStyle: string;
+  promptGuidance: string;
+}
+
+export const STAGE6_AUDIENCE_PROFILES: Stage6AudienceProfile[] = [
+  {
+    id: 'Gen X',
+    label: 'Gen X',
+    shortHint: 'ชัดเจน ตรงประเด็น สุภาพ เชื่อมโยงประสบการณ์ทำงานจริง',
+    defaultLanguageStyle:
+      'ภาษาไทยชัดเจน ตรงประเด็น สุภาพ มีโครงสร้างเป็นลำดับขั้น เชื่อมโยงการทำงานจริงและผลลัพธ์ที่จับต้องได้',
+    promptGuidance:
+      'ผู้เรียนกลุ่ม Gen X: ใช้ภาษาไทยสุภาพ ชัดเจน ตรงประเด็น ไม่เยิ่นเย้อ ไม่มีศัพท์แสลงวัยรุ่น จัดโครงสร้างเป็นลำดับขั้นชัดเจน เชื่อมโยงกับประสบการณ์ทำงานจริง การตัดสินใจ และผลลัพธ์ที่นำไปใช้ได้ทันที',
+  },
+  {
+    id: 'Gen Y',
+    label: 'Gen Y',
+    shortHint: 'ร่วมสมัย กระชับ มืออาชีพ เน้นเหตุผลและกรณีศึกษาจริง',
+    defaultLanguageStyle:
+      'ภาษาไทยร่วมสมัย กระชับ เป็นมืออาชีพ เข้าใจง่าย เน้นเหตุผล (Why) และกรณีศึกษาการทำงานยุคใหม่',
+    promptGuidance:
+      'ผู้เรียนกลุ่ม Gen Y (Millennials): ใช้ภาษาไทยร่วมสมัย กระชับ เป็นกันเองอย่างมืออาชีพ อธิบายเหตุผลความสำคัญ (Why) ชัดเจน เชื่อมโยงกับการทำงานยุคใหม่ เทคโนโลยี และกรณีศึกษาที่เกิดขึ้นจริงในองค์กร',
+  },
+  {
+    id: 'Gen Z',
+    label: 'Gen Z',
+    shortHint: 'ทันสมัย สั้นคม ตรงจุด เห็นภาพไว ใกล้ตัวโลกดิจิทัล',
+    defaultLanguageStyle:
+      'ภาษาไทยทันสมัย กระชับ ตรงจุด อ่านปราดเดียวเข้าใจ ใช้ตัวอย่างใกล้ตัวและโลกดิจิทัล หลีกเลี่ยงศัพท์ซับซ้อน',
+    promptGuidance:
+      'ผู้เรียนกลุ่ม Gen Z: ใช้ภาษาไทยทันสมัย สั้นคม ตรงจุด สื่อสารแบบ Visual-first (อ่านปราดเดียวรู้เรื่องใน 3 วินาที) ยกตัวอย่างใกล้ตัวชีวิตประจำวัน ธุรกิจยุคใหม่ และโลกดิจิทัล หลีกเลี่ยงประโยคยืดเยื้อ หากมีศัพท์เทคนิคให้อธิบายสั้น ๆ เข้าใจทันที',
+  },
+  {
+    id: 'Gen Alpha',
+    label: 'Gen Alpha',
+    shortHint: 'เข้าใจง่ายมาก ประโยคสั้น สนุก ชวนคิด เห็นภาพเปรียบเทียบชัด',
+    defaultLanguageStyle:
+      'ภาษาไทยเข้าใจง่ายมาก ประโยคสั้นกระชับ สนุก ชวนคิด ใช้คำเปรียบเทียบเห็นภาพชัด หลีกเลี่ยงศัพท์ยาก',
+    promptGuidance:
+      'ผู้เรียนกลุ่ม Gen Alpha: ใช้ภาษาไทยที่เข้าใจง่ายที่สุด ประโยคสั้นมาก สดใส ชวนคิดชวนตั้งคำถาม ใช้การเปรียบเทียบเห็นภาพชัด (Analogy) ในชีวิตประจำวัน หลีกเลี่ยงศัพท์วิชาการยากหรือประโยคซ้อนยาว เพื่อให้จับใจความได้ทันที',
+  },
+  {
+    id: 'วิชาการ',
+    label: 'วิชาการ',
+    shortHint: 'ถูกต้องตามหลักวิชาการ เป็นระบบ ชัดเจน พร้อมศัพท์เฉพาะทาง',
+    defaultLanguageStyle:
+      'ภาษาไทยเชิงวิชาการที่ถูกต้อง สละสลวย ชัดเจน เป็นระบบ พร้อมศัพท์เทคนิคภาษาอังกฤษกำกับอย่างพอเหมาะ',
+    promptGuidance:
+      'กลุ่มเป้าหมายเชิงวิชาการ (Academic): ใช้ภาษาไทยเชิงวิชาการที่ถูกต้อง สละสลวย น่าเชื่อถือ เป็นระบบ มีคำศัพท์เฉพาะทางและศัพท์ภาษาอังกฤษกำกับอย่างแม่นยำ แต่ยังคงหลักการสื่อสารบนสไลด์ที่กระชับ อ่านเข้าใจง่าย ไม่เขียนเป็นย่อหน้ายาว',
+  },
+];
+
+export function resolveStage6AudienceLanguageGuidance(
+  audience?: string,
+  customRequirements?: string,
+  languageStyle?: string
+): {
+  audienceLabel: string;
+  languageStyleSummary: string;
+  detailedInstruction: string;
+} {
+  const cleanAudience = (audience || 'Gen Z').trim() || 'Gen Z';
+  const cleanCustom = (customRequirements || '').trim();
+  const matchedProfile = STAGE6_AUDIENCE_PROFILES.find(
+    (p) => p.id.toLowerCase() === cleanAudience.toLowerCase()
+  );
+  const styleText =
+    (languageStyle || '').trim() ||
+    matchedProfile?.defaultLanguageStyle ||
+    'ภาษาไทยชัดเจน สื่อสารเข้าใจง่าย กระชับ ตรงตามกลุ่มเป้าหมาย';
+
+  const baseGuidance = matchedProfile
+    ? matchedProfile.promptGuidance
+    : `กลุ่มเป้าหมาย "${cleanAudience}": ปรับระดับภาษา น้ำเสียง คำศัพท์ และตัวอย่างให้สอดคล้องกับกลุ่มเป้าหมายนี้อย่างเป็นธรรมชาติ`;
+
+  const customBlock = cleanCustom
+    ? `\n- ความต้องการเพิ่มเติมจากผู้สอน (บังคับปฏิบัติตามอย่างเคร่งครัด): ${cleanCustom}`
+    : '';
+
+  const detailedInstruction = `${baseGuidance}
+- หลักภาษาที่สื่อสารได้ง่ายและชัดเจน (บังคับทุกสไลด์):
+  1) ใช้ประโยคสั้น กระชับ ชัดเจน 1 ประเด็นต่อ 1 ข้อความ อ่านปราดเดียวเข้าใจทันที ไม่ใช้ประโยคซ้อนยาวหรือคำฟุ่มเฟือย
+  2) ใช้ภาษาไทยที่เป็นธรรมชาติ สื่อความหมายตรงไปตรงมา ไม่แปลตรงตัวแบบแข็งกระด้าง
+  3) เลือกคำศัพท์ น้ำเสียง และตัวอย่างประกอบให้ตรงกับกลุ่มเป้าหมาย "${cleanAudience}" อย่างสม่ำเสมอทั้งหัวข้อ การ์ดข้อความ และ Speaker Notes${customBlock}`;
+
+  return {
+    audienceLabel: cleanAudience,
+    languageStyleSummary: cleanCustom ? `${styleText} (${cleanCustom})` : styleText,
+    detailedInstruction,
+  };
+}
+
+export interface SlideTemplateReference {
+  fileName: string;
+  mimeType: string;
+  /** Base64 data URL (for PNG/JPEG/WEBP template image) or extracted notes */
+  dataUrl?: string;
+  /** Optional text instructions describing desired layout/layers from template */
+  notes?: string;
+}
+
+export interface Stage6ReadabilitySlideChange {
+  slideId: string;
+  slideNumber: number;
+  status: 'refined' | 'ok';
+  issueFound: string;
+  improvementSummary: string;
+  originalTitle?: string;
+  refinedTitle?: string;
+}
+
+export interface Stage6ReadabilityAnalysisResult {
+  audience: string;
+  audienceCustomRequirements?: string;
+  analyzedCount: number;
+  refinedCount: number;
+  roundsCompleted?: number;
+  overallSummary: string;
+  changes: Stage6ReadabilitySlideChange[];
+  slides: SlideItem[];
+  analyzedAt: string;
+}
+
+export type SlideBackgroundMode = 'theme' | 'solid' | 'gradient' | 'pattern' | 'image';
+export type SlideBackgroundPatternId =
+  | 'none'
+  | 'dots'
+  | 'grid'
+  | 'diagonal'
+  | 'waves'
+  | 'geometric';
+export type SlideBackgroundGradientId =
+  | 'ocean-breeze'
+  | 'sunset-warm'
+  | 'emerald-mist'
+  | 'royal-indigo'
+  | 'spu-rose'
+  | 'midnight-slate'
+  | 'golden-sand'
+  | 'mint-sky';
+export type SlideBackgroundGradientDirection = '135deg' | '90deg' | '180deg';
+export type SlideHeaderStyle = 'dark-band' | 'theme-band' | 'minimal-clean';
+export type SlideLogoPosition = 'top-right' | 'top-left' | 'hidden';
+export type SlideCardStyle = 'solid' | 'translucent';
+
 export interface SlideDesignConfig {
   audience: string;
+  audienceCustomRequirements?: string;
   languageStyle?: string;
   bloomLevels?: string[];
   durationMinutes: number;
@@ -1905,6 +2059,13 @@ export interface SlideDesignConfig {
   outlineSections?: SlideOutlineSection[];
   bodyFontSizePt?: number;
   theme: SlideThemeConfig;
+  slideTemplateReference?: SlideTemplateReference;
+  backgroundMode?: SlideBackgroundMode;
+  backgroundColorHex?: string;
+  backgroundGradientId?: SlideBackgroundGradientId;
+  backgroundGradientDirection?: SlideBackgroundGradientDirection;
+  backgroundPatternId?: SlideBackgroundPatternId;
+  backgroundImageFit?: 'cover' | 'contain';
   backgroundImageUrl?: string;
   backgroundImageCredit?: string;
   backgroundImageSourceType?: SlideMediaSourceType;
@@ -1913,6 +2074,10 @@ export interface SlideDesignConfig {
   backgroundImageFileName?: string;
   backgroundOverlayOpacity?: number;
   backgroundOverlayTone?: 'light' | 'dark';
+  headerStyle?: SlideHeaderStyle;
+  logoPosition?: SlideLogoPosition;
+  showPageNumber?: boolean;
+  cardStyle?: SlideCardStyle;
 }
 
 export type SlideMediaSourceType = 'ai-generated' | 'cc0' | 'upload' | 'url';
@@ -1941,6 +2106,7 @@ export interface Cc0ImageCandidate {
   credit: string;
   source: string;
   license: string;
+  sourceUrl?: string;
 }
 
 export interface Stage6ParsedWeekOption {
@@ -2042,11 +2208,11 @@ export const SLIDE_OUTLINE_TEMPLATES: Record<
 > = {
   'google-sites-blueprint': {
     id: 'google-sites-blueprint',
-    name: 'Slide Layout & Design Studio (10 เลย์เอาต์ + โครงสร้าง 7 ส่วน)',
+    name: 'Slide Layout & Design Studio (10 เลย์เอาต์ + โครงสร้าง 8 ส่วน)',
     shortName: 'Slide Studio 10 เลย์เอาต์',
-    sourceLabel: 'ปกหน้า · เรียนแล้วได้อะไร · เนื้อหา N หน้า (3..N+2) · กรณีศึกษา · ทบทวนเนื้อหา · คำถามท้ายบทพร้อมคำตอบ · ปกหลัง',
+    sourceLabel: 'ปกหน้า · เรียนแล้วได้อะไร · เนื้อหา N หน้า · กรณีศึกษา · ทบทวนเนื้อหา · สรุป (ตามเนื้อหา) · คำถามท้ายบทพร้อมคำตอบ · ปกหลัง',
     description:
-      'โครงสร้างสไลด์การสอนมาตรฐาน 7 ส่วน พร้อมสลับเลย์เอาต์ 16:9 ได้ 10 รูปแบบต่อหน้า แก้ไขข้อความสดบนสไลด์ ครบ 4 สไลด์ส่วนท้าย (กรณีศึกษา · ทบทวนเนื้อหา · คำถามท้ายบทพร้อมคำตอบ · ปกหลัง) และส่งออกโค้ด HTML ฝังใน Google Sites ได้ทันที',
+      'โครงสร้างสไลด์การสอนมาตรฐาน 8 ส่วน พร้อมสลับเลย์เอาต์ 16:9 ได้ 10 รูปแบบต่อหน้า แก้ไขข้อความสดบนสไลด์ ครบส่วนท้าย (กรณีศึกษา · ทบทวนเนื้อหา · สรุปประเด็นสำคัญแบบจำง่ายตามจำนวนเนื้อหา · คำถามท้ายบทพร้อมคำตอบ · ปกหลัง) และส่งออกได้ทันที',
     defaultThemePreset: 'minimal-clean',
     accentSwatches: ['#0F766E', '#7DD3FC', '#0F172A'],
     defaultSections: [
@@ -2089,6 +2255,14 @@ export const SLIDE_OUTLINE_TEMPLATES: Record<
         weight: 1,
         recommendedLayout: 'timeline-steps',
         description: 'สรุปลำดับแก่นความรู้สำคัญของบทเรียนทั้งสัปดาห์แบบเรียงลำดับขั้นตอนเพื่อทบทวนก่อนจบคาบ',
+      },
+      {
+        title: 'สไลด์สรุปประเด็นสำคัญแบบจำง่าย (Key Takeaways)',
+        phase: 'Wrap-up & Q&A',
+        slideRole: 'summary',
+        weight: 2,
+        recommendedLayout: 'four-col-grid',
+        description: 'สรุปประเด็นสำคัญของเนื้อหาทั้งหมดออกมาเป็นข้อสั้นกระชับ แบบจำง่าย แบ่งจำนวนหน้าตามปริมาณเนื้อหาที่สรุป',
       },
       {
         title: 'สไลด์คำถามท้ายบท พร้อมคำตอบ (End-of-Chapter Q&A)',
@@ -2175,6 +2349,14 @@ export const SLIDE_OUTLINE_TEMPLATES: Record<
         description: 'สรุปทบทวนสาระสำคัญทั้งหมดของบทเรียนแบบเรียงลำดับขั้นตอน',
       },
       {
+        title: 'สไลด์สรุปประเด็นสำคัญแบบจำง่าย (Key Takeaways)',
+        phase: 'Wrap-up & Q&A',
+        slideRole: 'summary',
+        weight: 2,
+        recommendedLayout: 'four-col-grid',
+        description: 'สรุปประเด็นสำคัญของเนื้อหาออกมาเป็นข้อสั้นกระชับ แบบจำง่าย จำนวนหน้าตามเนื้อหาที่สรุป',
+      },
+      {
         title: 'สไลด์คำถามท้ายบท พร้อมคำตอบ (End-of-Chapter Q&A)',
         phase: 'Wrap-up & Q&A',
         slideRole: 'questions',
@@ -2257,6 +2439,14 @@ export const SLIDE_OUTLINE_TEMPLATES: Record<
         weight: 1,
         recommendedLayout: 'timeline-steps',
         description: 'สรุปทบทวนขั้นตอนและประเด็นสำคัญครบทั้งบทเรียน',
+      },
+      {
+        title: 'สไลด์สรุปประเด็นสำคัญแบบจำง่าย (Key Takeaways)',
+        phase: 'Wrap-up & Q&A',
+        slideRole: 'summary',
+        weight: 2,
+        recommendedLayout: 'four-col-grid',
+        description: 'สรุปประเด็นสำคัญของเนื้อหาออกมาเป็นข้อสั้นกระชับ แบบจำง่าย จำนวนหน้าตามเนื้อหาที่สรุป',
       },
       {
         title: 'สไลด์คำถามท้ายบท พร้อมคำตอบ (End-of-Chapter Q&A)',
@@ -2343,6 +2533,14 @@ export const SLIDE_OUTLINE_TEMPLATES: Record<
         description: 'สรุปทบทวนสาระสำคัญทั้งบทเรียนแบบเรียงลำดับขั้นตอน',
       },
       {
+        title: 'สไลด์สรุปประเด็นสำคัญแบบจำง่าย (Key Takeaways)',
+        phase: 'Wrap-up & Q&A',
+        slideRole: 'summary',
+        weight: 2,
+        recommendedLayout: 'four-col-grid',
+        description: 'สรุปประเด็นสำคัญของเนื้อหาออกมาเป็นข้อสั้นกระชับ แบบจำง่าย จำนวนหน้าตามเนื้อหาที่สรุป',
+      },
+      {
         title: 'สไลด์คำถามท้ายบท พร้อมคำตอบ (End-of-Chapter Q&A)',
         phase: 'Wrap-up & Q&A',
         slideRole: 'questions',
@@ -2403,6 +2601,14 @@ export const SLIDE_OUTLINE_TEMPLATES: Record<
         description: 'สรุปทบทวนแก่นความรู้สำคัญของบทเรียนทั้งสัปดาห์แบบเรียงลำดับขั้นตอน',
       },
       {
+        title: 'สไลด์สรุปประเด็นสำคัญแบบจำง่าย (Key Takeaways)',
+        phase: 'Wrap-up & Q&A',
+        slideRole: 'summary',
+        weight: 2,
+        recommendedLayout: 'four-col-grid',
+        description: 'สรุปประเด็นสำคัญของเนื้อหาออกมาเป็นข้อสั้นกระชับ แบบจำง่าย จำนวนหน้าตามเนื้อหาที่สรุป',
+      },
+      {
         title: 'สไลด์คำถามท้ายบท พร้อมคำตอบ (End-of-Chapter Q&A)',
         phase: 'Wrap-up & Q&A',
         slideRole: 'questions',
@@ -2427,11 +2633,55 @@ export function clampStage6ContentSlideCount(n: number): number {
   return Math.min(STAGE6_MAX_CONTENT_SLIDES, Math.max(STAGE6_MIN_CONTENT_SLIDES, num));
 }
 
+export function computeStage6SummarySlideCount(contentSlideCountInput: number): number {
+  const safeN = clampStage6ContentSlideCount(contentSlideCountInput);
+  if (safeN <= 6) return 1;
+  if (safeN <= 14) return 2;
+  if (safeN <= 22) return 3;
+  if (safeN <= 32) return 4;
+  if (safeN <= 44) return 5;
+  return 6;
+}
+
+export function computeStage6BlueprintTotalSlides(
+  contentSlideCountInput: number,
+  explicitSummaryCount?: number
+): number {
+  const safeN = clampStage6ContentSlideCount(contentSlideCountInput);
+  const summaryCount =
+    typeof explicitSummaryCount === 'number' && Number.isFinite(explicitSummaryCount)
+      ? Math.min(8, Math.max(1, Math.round(explicitSummaryCount)))
+      : computeStage6SummarySlideCount(safeN);
+  return Math.min(STAGE6_MAX_SLIDES, safeN + 6 + summaryCount);
+}
+
+export function inferStage6ContentSlideCountFromTotal(totalSlidesInput: number): number {
+  const target = Math.min(
+    STAGE6_MAX_SLIDES,
+    Math.max(STAGE6_MIN_SLIDES, Math.round(totalSlidesInput) || 18)
+  );
+  for (let n = STAGE6_MAX_CONTENT_SLIDES; n >= STAGE6_MIN_CONTENT_SLIDES; n--) {
+    if (n + 6 + computeStage6SummarySlideCount(n) <= target) {
+      return n;
+    }
+  }
+  return STAGE6_MIN_CONTENT_SLIDES;
+}
+
 export function buildGoogleSitesBlueprintOutlineSections(
-  contentSlideCountInput: number
+  contentSlideCountInput: number,
+  explicitSummaryCount?: number
 ): SlideOutlineSection[] {
   const contentCount = clampStage6ContentSlideCount(contentSlideCountInput);
+  const summaryCount =
+    typeof explicitSummaryCount === 'number' && Number.isFinite(explicitSummaryCount)
+      ? Math.min(8, Math.max(1, Math.round(explicitSummaryCount)))
+      : computeStage6SummarySlideCount(contentCount);
   const contentEnd = 2 + contentCount;
+  const summaryStart = contentEnd + 3;
+  const summaryEnd = summaryStart + summaryCount - 1;
+  const summaryRangeLabel =
+    summaryCount > 1 ? `สไลด์ที่ ${summaryStart}–${summaryEnd}` : `สไลด์ที่ ${summaryStart}`;
   return [
     {
       id: 'gsb-sec-cover',
@@ -2479,8 +2729,17 @@ export function buildGoogleSitesBlueprintOutlineSections(
       description: 'ทบทวนสาระสำคัญทั้งหมดของบทเรียนแบบเรียงลำดับขั้นตอน Step-by-Step',
     },
     {
+      id: 'gsb-sec-summary',
+      title: `${summaryRangeLabel}: สไลด์สรุปประเด็นสำคัญแบบจำง่าย (${summaryCount} หน้า)`,
+      phase: 'Wrap-up & Q&A',
+      slideRole: 'summary',
+      slideCount: summaryCount,
+      recommendedLayout: 'four-col-grid',
+      description: `สรุปประเด็นสำคัญของเนื้อหาทั้งหมดออกมาเป็นข้อ แบบจำง่าย (${summaryCount} หน้า ตามปริมาณเนื้อหา ${contentCount} หน้า · หน้าละ 4 ข้อสั้นคมชัดพร้อมคีย์เวิร์ดช่วยจำ)`,
+    },
+    {
       id: 'gsb-sec-questions',
-      title: `สไลด์ที่ ${contentEnd + 3}: สไลด์คำถามท้ายบท พร้อมคำตอบ (Q&A)`,
+      title: `สไลด์ที่ ${summaryEnd + 1}: สไลด์คำถามท้ายบท พร้อมคำตอบ (Q&A)`,
       phase: 'Wrap-up & Q&A',
       slideRole: 'questions',
       slideCount: 1,
@@ -2489,7 +2748,7 @@ export function buildGoogleSitesBlueprintOutlineSections(
     },
     {
       id: 'gsb-sec-backcover',
-      title: `สไลด์ที่ ${contentEnd + 4}: สไลด์ปกหลัง (Back Cover)`,
+      title: `สไลด์ที่ ${summaryEnd + 2}: สไลด์ปกหลัง (Back Cover)`,
       phase: 'Wrap-up & Q&A',
       slideRole: 'back-cover',
       slideCount: 1,
@@ -2505,10 +2764,10 @@ export function buildScaledOutlineSections(
 ): SlideOutlineSection[] {
   const totalSlides = Math.min(
     STAGE6_MAX_SLIDES,
-    Math.max(STAGE6_MIN_SLIDES, Math.round(totalSlidesInput) || 16)
+    Math.max(STAGE6_MIN_SLIDES, Math.round(totalSlidesInput) || 18)
   );
   if (templateId === 'google-sites-blueprint') {
-    const contentCount = clampStage6ContentSlideCount(totalSlides - 6);
+    const contentCount = inferStage6ContentSlideCountFromTotal(totalSlides);
     return buildGoogleSitesBlueprintOutlineSections(contentCount);
   }
   const template = SLIDE_OUTLINE_TEMPLATES[templateId] || SLIDE_OUTLINE_TEMPLATES['google-sites-blueprint'];
@@ -2598,6 +2857,12 @@ export interface SlideItem {
   imageLicense?: string;
   imageFileName?: string;
   imageDriveLink?: string;
+  backgroundMode?: SlideBackgroundMode;
+  backgroundColorHex?: string;
+  backgroundGradientId?: SlideBackgroundGradientId;
+  backgroundGradientDirection?: SlideBackgroundGradientDirection;
+  backgroundPatternId?: SlideBackgroundPatternId;
+  backgroundImageFit?: 'cover' | 'contain';
   backgroundImageUrl?: string;
   backgroundImageCredit?: string;
   backgroundImageSourceType?: SlideMediaSourceType;
@@ -2616,6 +2881,8 @@ export interface SlideItem {
   videoDriveLink?: string;
   mediaDisplayMode?: 'image' | 'video';
   galleryItems?: SlideGalleryItem[];
+  cardImages?: SlideGalleryItem[];
+  cardImageKeywords?: string[];
   bigStatValue?: string;
   bigStatLabel?: string;
   bigStatValue2?: string;
@@ -2639,7 +2906,15 @@ export interface Stage6SlidesData {
   designConfig?: SlideDesignConfig;
   slides: SlideItem[];
   extraMediaAssets?: Stage6ExtraMediaAsset[];
+  attributionSheetUrl?: string;
+  assetFolderUrl?: string;
+  autoReadabilityReport?: Omit<Stage6ReadabilityAnalysisResult, 'slides'>;
   generatedAt: string;
+  deckVersion?: number;
+  syncedDocumentVersion?: number;
+  syncedDocumentHash?: string;
+  deckVersionHistory?: import('./instructorReview.ts').InstructorDeckVersionEntry[];
+  instructorReviewHistory?: import('./instructorReview.ts').InstructorReviewHistoryEntry[];
 }
 
 /* ============================================================
@@ -5007,7 +5282,7 @@ export const STUDIO_STAGES: StageMetaDefinition[] = [
     stage: 5,
     shortTitle: 'เนื้อหาแต่ละสัปดาห์ (20+ หน้า)',
     title: 'ขั้นตอนที่ 5: สร้างเอกสารประกอบการสอนประจำสัปดาห์',
-    subtitle: 'เนื้อหาละเอียด ≥ 90 นาที · เป้าหมาย ≥ 20 หน้า A4 · ภาพประกอบ 4–6 ภาพ · APA 7th ≥ 10 แหล่ง',
+    subtitle: 'เนื้อหาละเอียด ≥ 90 นาที · เป้าหมาย ≥ 20 หน้า A4 · ภาพประกอบ 4–6 ภาพ · ข้อมูลและอ้างอิง APA 7th ≥ 10 แหล่ง (ไม่เกิน 10 ปี)',
     group: 'weekly',
     hasDriveSave: true,
   },

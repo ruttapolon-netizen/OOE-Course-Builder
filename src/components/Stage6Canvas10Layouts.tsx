@@ -1,29 +1,212 @@
-import React, { useEffect, useState } from 'react';
-import { ExternalLink, Image as ImageIcon, Play, Quote, Sparkles, Video, X } from 'lucide-react';
-import {
-  SLIDE_ROLE_LABELS,
-  type SlideGalleryItem,
-  type SlideItem,
-  type SlideThemeConfig,
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ExternalLink, FolderOpen, Image as ImageIcon, Table2 } from 'lucide-react';
+import type {
+  SlideDesignConfig,
+  SlideGalleryItem,
+  SlideItem,
+  SlideLayoutType,
+  SlideThemeConfig,
 } from '../types/studio';
-import { parseSlideVideoUrl } from '../utils/stage6MediaAttribution';
+import { SpuSlideLogo } from '../utils/stage6SpuLogo';
+import { sanitizeStage6SlideCopy } from '../utils/stage6ExportAudit';
+import {
+  resolveEffectiveSlideBackground,
+  ResolvedSlideVisualStyle,
+} from '../utils/stage6Backgrounds';
+
+export interface SlideImageSourceEntry {
+  slideNumber: number;
+  slideTitle: string;
+  credit: string;
+  license?: string;
+  sourceUrl?: string;
+}
 
 interface Stage6Canvas10LayoutsProps {
   slide: SlideItem;
+  allSlides?: SlideItem[];
   totalSlides: number;
   weekLabel: string;
   topicTitle: string;
   courseLabel: string;
   theme: SlideThemeConfig;
+  designConfig?: Partial<SlideDesignConfig>;
   fontCss: string;
   deckBackgroundUrl?: string;
+  deckBackgroundCredit?: string;
+  deckBackgroundSourceUrl?: string;
   deckBackgroundOverlayOpacity?: number;
   deckBackgroundOverlayTone?: 'light' | 'dark';
+  attributionSheetUrl?: string;
+  assetFolderUrl?: string;
   onUpdateSlide: (patch: Partial<SlideItem>) => void;
 }
 
-function splitCardText(raw: string, fallbackHeading: string): { heading: string; body: string } {
-  const clean = (raw || '').trim();
+/**
+ * Auto-growing textarea that wraps Thai text cleanly with ZERO clipping or hidden lines.
+ */
+function AutoWrapTextarea({
+  value,
+  onChange,
+  placeholder,
+  className = '',
+  style,
+  title,
+  minRows = 1,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  placeholder?: string;
+  className?: string;
+  style?: React.CSSProperties;
+  title?: string;
+  minRows?: number;
+}) {
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, [value]);
+
+  return (
+    <textarea
+      ref={ref}
+      rows={minRows}
+      value={value}
+      placeholder={placeholder}
+      title={title}
+      onChange={(e) => onChange(e.target.value)}
+      className={`w-full resize-none overflow-hidden whitespace-pre-wrap break-words ${className}`}
+      style={style}
+    />
+  );
+}
+
+/**
+ * Strips any accidental course code (e.g. "วิชา: LSM13267", "LSM13267", "CMM11367")
+ * or top/bottom metadata noise so slides display ONLY clean teaching topics.
+ */
+export function sanitizeSlideTeachingTopic(raw?: string, fallbackTopic?: string): string {
+  const cleaned = sanitizeStage6SlideCopy(raw || '')
+    .replace(/(?:รายวิชา|วิชา)\s*[:：]?\s*[A-Za-z]{2,6}\s*-?\s*\d{3,6}[^\n·|]*/gi, '')
+    .replace(/\b[A-Z]{2,6}\s*-?\s*\d{3,6}\b/g, '')
+    .replace(/ปกหน้า\s*\([^)]*\)/g, '')
+    .replace(/SLO\s*[\d.,\s-]+/gi, '')
+    .replace(/\b\d+(?:\.\d+)?\s*นาที\b/g, '')
+    .replace(/สัปดาห์ที่\s*\d+\s*[:：-]?\s*/g, '')
+    .replace(/^\s*[·•|:\-–—]+\s*/g, '')
+    .replace(/\s*[·•|:\-–—]+\s*$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (cleaned) return cleaned;
+  const cleanFallback = sanitizeStage6SlideCopy(fallbackTopic || '')
+    .replace(/(?:รายวิชา|วิชา)\s*[:：]?\s*[A-Za-z]{2,6}\s*-?\s*\d{3,6}[^\n·|]*/gi, '')
+    .replace(/\b[A-Z]{2,6}\s*-?\s*\d{3,6}\b/g, '')
+    .replace(/สัปดาห์ที่\s*\d+\s*[:：-]?\s*/g, '')
+    .trim();
+  return cleanFallback || 'หัวข้อการเรียนรู้';
+}
+
+export function collectSlideImageSources(
+  slides: SlideItem[],
+  deckBackgroundUrl?: string,
+  deckBackgroundCredit?: string,
+  deckBackgroundSourceUrl?: string
+): SlideImageSourceEntry[] {
+  const entries: SlideImageSourceEntry[] = [];
+  const seen = new Set<string>();
+
+  if (deckBackgroundUrl?.trim()) {
+    const ref =
+      deckBackgroundSourceUrl?.trim() ||
+      (deckBackgroundUrl.startsWith('http') ? deckBackgroundUrl.trim() : '');
+    entries.push({
+      slideNumber: 0,
+      slideTitle: 'พื้นหลังชุดสไลด์',
+      credit: deckBackgroundCredit?.trim() || 'ภาพพื้นหลังชุดสไลด์',
+      sourceUrl: ref || undefined,
+    });
+  }
+
+  for (const s of slides || []) {
+    if (s.slideRole === 'image-sources') continue;
+    const primaryUrl = s.imageUrl?.trim();
+    if (primaryUrl) {
+      const credit =
+        s.imageCredit?.trim() ||
+        (s.imageSourceType === 'ai-generated'
+          ? 'AI Generated Illustration (Gemini)'
+          : s.imageSourceType === 'upload'
+            ? `ภาพอัปโหลดโดยผู้สอน${s.imageFileName ? ` (${s.imageFileName})` : ''}`
+            : 'Pixabay / Pexels (Free License)');
+      const sourceUrl =
+        s.imageSourceUrl?.trim() || (primaryUrl.startsWith('http') ? primaryUrl : undefined);
+      const dedupeKey = `${s.slideNumber}::${sourceUrl || credit}`;
+      if (!seen.has(dedupeKey)) {
+        seen.add(dedupeKey);
+        entries.push({
+          slideNumber: s.slideNumber,
+          slideTitle: sanitizeSlideTeachingTopic(s.title, `สไลด์ที่ ${s.slideNumber}`),
+          credit,
+          license: s.imageLicense?.trim() || undefined,
+          sourceUrl,
+        });
+      }
+    }
+
+    if (Array.isArray(s.galleryItems)) {
+      s.galleryItems.forEach((g, gIdx) => {
+        const gUrl = g?.url?.trim();
+        if (!gUrl || (gIdx === 0 && gUrl === primaryUrl)) return;
+        const credit = g.credit?.trim() || 'Pixabay / Pexels (Free License)';
+        const sourceUrl = g.sourceUrl?.trim() || (gUrl.startsWith('http') ? gUrl : undefined);
+        const dedupeKey = `${s.slideNumber}::g${gIdx}::${sourceUrl || credit}`;
+        if (!seen.has(dedupeKey)) {
+          seen.add(dedupeKey);
+          entries.push({
+            slideNumber: s.slideNumber,
+            slideTitle: sanitizeSlideTeachingTopic(s.title, `สไลด์ที่ ${s.slideNumber}`),
+            credit,
+            license: g.license?.trim() || undefined,
+            sourceUrl,
+          });
+        }
+      });
+    }
+
+    if (Array.isArray(s.cardImages)) {
+      s.cardImages.forEach((ci, cIdx) => {
+        const cUrl = ci?.url?.trim();
+        if (!cUrl) return;
+        const credit = ci.credit?.trim() || 'Pixabay / Pexels (Free License)';
+        const sourceUrl = ci.sourceUrl?.trim() || (cUrl.startsWith('http') ? cUrl : undefined);
+        const dedupeKey = `${s.slideNumber}::card${cIdx}::${sourceUrl || credit}`;
+        if (!seen.has(dedupeKey)) {
+          seen.add(dedupeKey);
+          entries.push({
+            slideNumber: s.slideNumber,
+            slideTitle: `${sanitizeSlideTeachingTopic(s.title, `สไลด์ที่ ${s.slideNumber}`)} (การ์ด ${cIdx + 1})`,
+            credit,
+            license: ci.license?.trim() || undefined,
+            sourceUrl,
+          });
+        }
+      });
+    }
+  }
+
+  return entries;
+}
+
+function splitCardText(
+  raw: string,
+  fallbackHeading: string,
+  isOutcomes = false
+): { heading: string; body: string } {
+  const clean = sanitizeStage6SlideCopy(raw || '', isOutcomes).trim();
   const colonIdx = clean.indexOf(':');
   if (colonIdx > 0 && colonIdx <= 44) {
     return {
@@ -31,8 +214,15 @@ function splitCardText(raw: string, fallbackHeading: string): { heading: string;
       body: clean.slice(colonIdx + 1).trim(),
     };
   }
+  const dashIdx = clean.indexOf('—');
+  if (dashIdx > 0 && dashIdx <= 44) {
+    return {
+      heading: clean.slice(0, dashIdx).trim(),
+      body: clean.slice(dashIdx + 1).trim(),
+    };
+  }
   return {
-    heading: fallbackHeading,
+    heading: isOutcomes ? '' : fallbackHeading,
     body: clean,
   };
 }
@@ -45,296 +235,313 @@ function combineCardText(heading: string, body: string): string {
   return `${h}: ${b}`;
 }
 
-function CanvasImageSlot({
-  src,
-  alt,
-  caption,
-  credit,
-  videoUrl,
-  videoTitle,
-  videoStartTime,
-  mediaDisplayMode,
-  onToggleMediaMode,
-  fallbackPrompt,
-  fallbackKeywords,
-  isDark,
-  surfaceBg,
-  accentHex,
-  onCaptionChange,
-  className = '',
-  compact = false,
-}: {
-  src?: string;
-  alt: string;
-  caption?: string;
-  credit?: string;
-  videoUrl?: string;
-  videoTitle?: string;
-  videoStartTime?: string;
-  mediaDisplayMode?: 'image' | 'video';
-  onToggleMediaMode?: (mode: 'image' | 'video') => void;
-  fallbackPrompt?: string;
-  fallbackKeywords?: string;
-  isDark: boolean;
-  surfaceBg: string;
-  accentHex: string;
-  onCaptionChange?: (nextCaption: string) => void;
-  className?: string;
-  compact?: boolean;
-}) {
+function normalizeToDemoLayout(layout?: SlideLayoutType): SlideLayoutType {
+  switch (layout) {
+    case 'title':
+      return 'title-hero';
+    case 'two-column':
+    case 'split-screen':
+      return 'split-left-right';
+    case 'card-grid':
+      return 'hero-3cards';
+    case 'process-steps':
+      return 'timeline-steps';
+    case 'dark-focus':
+      return 'visual-top-bottom';
+    default:
+      return layout || 'split-left-right';
+  }
+}
+
+/**
+ * Resolves remote image URLs resiliently: if direct browser loading fails (e.g., CDN/hotlink block),
+ * automatically falls back to `/api/studio/stage6-image-proxy` so slides NEVER show broken image boxes.
+ */
+function useResilientImageSrc(src?: string): {
+  resolvedSrc: string | undefined;
+  failed: boolean;
+  handleError: () => void;
+} {
+  const [proxySrc, setProxySrc] = useState<string | undefined>(undefined);
+  const [triedProxy, setTriedProxy] = useState(false);
   const [failed, setFailed] = useState(false);
+
   useEffect(() => {
+    setProxySrc(undefined);
+    setTriedProxy(false);
     setFailed(false);
   }, [src]);
 
-  const borderCls = isDark ? 'border-slate-700' : 'border-slate-200/90';
-  const parsedVideo = videoUrl ? parseSlideVideoUrl(videoUrl, videoStartTime) : null;
-  const showVideo = Boolean(parsedVideo) && (mediaDisplayMode === 'video' || !src || failed);
-  const hasBoth = Boolean(src && !failed && parsedVideo);
+  const handleError = () => {
+    if (!src) {
+      setFailed(true);
+      return;
+    }
+    if (!triedProxy && /^https:\/\//i.test(src)) {
+      setTriedProxy(true);
+      fetch(`/api/studio/stage6-image-proxy?url=${encodeURIComponent(src)}`, {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json: { dataUrl?: string } | null) => {
+          if (json?.dataUrl && json.dataUrl.startsWith('data:image/')) {
+            setProxySrc(json.dataUrl);
+          } else {
+            setFailed(true);
+          }
+        })
+        .catch(() => setFailed(true));
+      return;
+    }
+    setFailed(true);
+  };
 
-  if (showVideo && parsedVideo) {
-    return (
-      <div
-        className={`rounded-xl border ${borderCls} overflow-hidden flex flex-col bg-slate-950 ${className}`}
-      >
-        <div className="relative flex-1 min-h-0 bg-black flex items-center justify-center">
-          {parsedVideo.embedUrl ? (
-            <iframe
-              src={parsedVideo.embedUrl}
-              title={videoTitle || alt}
-              className="w-full h-full border-0"
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-              allowFullScreen
-            />
-          ) : parsedVideo.directVideoUrl ? (
-            <video
-              src={parsedVideo.directVideoUrl}
-              controls
-              playsInline
-              className="w-full h-full object-contain bg-black"
-            />
-          ) : (
-            <div className="p-4 text-center text-white space-y-2">
-              <Video className="w-7 h-7 mx-auto text-sky-400" />
-              <div className="text-xs font-bold line-clamp-2">
-                {videoTitle || 'วิดีโอประกอบเนื้อหา'}
-              </div>
-              <a
-                href={parsedVideo.originalUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-[11px] font-semibold text-white"
-              >
-                <ExternalLink className="w-3 h-3" />
-                <span>เปิดดูวิดีโอ</span>
-              </a>
-            </div>
-          )}
-        </div>
-        {!compact && (
-          <div
-            className={`px-2.5 py-1 border-t ${borderCls} flex items-center justify-between gap-2`}
-            style={{ backgroundColor: surfaceBg }}
-          >
-            <div className="flex items-center gap-1.5 min-w-0">
-              <Play className="w-3 h-3 shrink-0 text-rose-600" />
-              <span
-                className={`text-[10px] font-semibold truncate ${
-                  isDark ? 'text-slate-200' : 'text-slate-700'
-                }`}
-              >
-                {videoTitle || parsedVideo.providerLabel}
-                {videoStartTime ? ` · เริ่ม ${videoStartTime}` : ''}
-              </span>
-            </div>
-            {hasBoth && onToggleMediaMode && (
-              <button
-                type="button"
-                onClick={() => onToggleMediaMode('image')}
-                className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-800 text-white hover:bg-slate-700 shrink-0 cursor-pointer"
-              >
-                ดูภาพประกอบ
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  }
+  return {
+    resolvedSrc: proxySrc || src,
+    failed,
+    handleError,
+  };
+}
 
-  if (src && !failed) {
-    return (
-      <div
-        className={`rounded-xl border ${borderCls} overflow-hidden flex flex-col ${
-          isDark ? 'bg-slate-900' : 'bg-white'
-        } ${className}`}
-      >
-        <img
-          src={src}
-          alt={alt}
-          referrerPolicy="no-referrer"
-          onError={() => setFailed(true)}
-          className="w-full flex-1 object-cover min-h-0"
-        />
-        {!compact && (
-          <div
-            className={`px-2.5 py-1 border-t ${borderCls} flex items-center justify-between gap-2`}
-            style={{ backgroundColor: surfaceBg }}
-          >
-            {onCaptionChange ? (
-              <input
-                type="text"
-                value={caption || ''}
-                onChange={(e) => onCaptionChange(e.target.value)}
-                placeholder="คลิกเพื่อแก้ไขคำบรรยายภาพ..."
-                className={`w-full bg-transparent text-[10px] sm:text-[11px] focus:outline-none focus:ring-1 focus:ring-sky-500 rounded px-1 ${
-                  isDark ? 'text-slate-200 placeholder:text-slate-500' : 'text-slate-700 placeholder:text-slate-400'
-                }`}
-              />
-            ) : (
-              <span
-                className={`text-[10px] truncate ${isDark ? 'text-slate-300' : 'text-slate-600'}`}
-              >
-                {[caption, credit].filter(Boolean).join(' · ') || 'ภาพประกอบ'}
-              </span>
-            )}
-            {hasBoth && onToggleMediaMode && (
-              <button
-                type="button"
-                onClick={() => onToggleMediaMode('video')}
-                className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-600 text-white hover:bg-rose-700 shrink-0 cursor-pointer"
-              >
-                <Play className="w-2.5 h-2.5" />
-                <span>เล่นวิดีโอ</span>
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  }
+/**
+ * Renders the full-bleed background layer (Solid / Gradient / Pattern / Uploaded or CC0 Image + Scrim)
+ * underneath all slide content so every layout responds live to user background settings.
+ */
+function SlideBackgroundLayer({
+  bgStyle,
+  defaultDark = false,
+}: {
+  bgStyle: ResolvedSlideVisualStyle;
+  defaultDark?: boolean;
+}) {
+  const { resolvedSrc, failed, handleError } = useResilientImageSrc(bgStyle.imageUrl);
+  const useCustomBg = bgStyle.mode !== 'theme' || bgStyle.patternId !== 'none';
 
   return (
-    <div
-      className={`rounded-xl border border-dashed ${
-        isDark ? 'border-slate-600' : 'border-slate-300'
-      } p-3 flex flex-col items-center justify-center text-center gap-1.5 overflow-hidden ${className}`}
-      style={{ backgroundColor: surfaceBg }}
-    >
-      <ImageIcon className={compact ? 'w-4 h-4' : 'w-6 h-6'} style={{ color: accentHex }} />
-      <div
-        className={`${compact ? 'text-[10px]' : 'text-xs'} font-bold ${
-          isDark ? 'text-slate-100' : 'text-slate-800'
-        }`}
-      >
-        พื้นที่ภาพประกอบ / วิดีโอ (สร้างจาก AI · CC0 · อัปโหลด)
-      </div>
-      {!compact && fallbackKeywords && (
+    <div className="absolute inset-0 z-0 pointer-events-none overflow-hidden">
+      {/* Base solid or gradient fill */}
+      {useCustomBg ? (
         <div
-          className={`text-[10px] font-medium line-clamp-1 ${
-            isDark ? 'text-sky-300' : 'text-slate-700'
-          }`}
-        >
-          CC0: {fallbackKeywords}
-        </div>
-      )}
-      {!compact && fallbackPrompt && (
+          className="absolute inset-0"
+          style={{
+            backgroundColor: bgStyle.baseBgHex,
+            backgroundImage: bgStyle.gradientCss,
+          }}
+        />
+      ) : (
         <div
-          className={`text-[10px] line-clamp-2 leading-snug max-w-[92%] ${
-            isDark ? 'text-slate-400' : 'text-slate-500'
-          }`}
-        >
-          {fallbackPrompt}
-        </div>
+          className="absolute inset-0"
+          style={
+            defaultDark
+              ? {
+                  backgroundColor: bgStyle.heroBgHex,
+                  backgroundImage: `linear-gradient(135deg, ${bgStyle.heroBgHex} 0%, #1E293B 58%, #111827 100%)`,
+                }
+              : {
+                  backgroundColor: bgStyle.baseBgHex,
+                  backgroundImage: 'none',
+                }
+          }
+        />
       )}
-      {!compact && onCaptionChange && (
-        <input
-          type="text"
-          value={caption || ''}
-          onChange={(e) => onCaptionChange(e.target.value)}
-          placeholder="คำบรรยายภาพ..."
-          className={`mt-1 w-full max-w-[90%] text-center bg-transparent border-b border-dashed ${
-            isDark
-              ? 'border-slate-600 text-slate-200 placeholder:text-slate-500'
-              : 'border-slate-300 text-slate-700 placeholder:text-slate-400'
-          } text-[10px] focus:outline-none focus:border-sky-500`}
+
+      {/* Uploaded or CC0 Background Image */}
+      {bgStyle.mode === 'image' && resolvedSrc && !failed && (
+        <img
+          src={resolvedSrc}
+          alt=""
+          aria-hidden="true"
+          referrerPolicy="no-referrer"
+          onError={handleError}
+          className={`absolute inset-0 w-full h-full select-none ${
+            bgStyle.imageFit === 'contain' ? 'object-contain' : 'object-cover'
+          }`}
+        />
+      )}
+
+      {/* Translucent readability scrim over background image */}
+      {bgStyle.mode === 'image' && resolvedSrc && !failed && bgStyle.overlayOpacity > 0 && (
+        <div
+          className="absolute inset-0"
+          style={{
+            backgroundColor:
+              bgStyle.overlayTone === 'dark'
+                ? `rgba(11, 17, 32, ${bgStyle.overlayOpacity})`
+                : `rgba(255, 255, 255, ${bgStyle.overlayOpacity})`,
+          }}
+        />
+      )}
+
+      {/* Optional subtle vector pattern layer */}
+      {bgStyle.patternCss && (
+        <div
+          className="absolute inset-0"
+          style={{
+            backgroundImage: bgStyle.patternCss,
+            backgroundRepeat: 'repeat',
+          }}
         />
       )}
     </div>
   );
 }
 
+/**
+ * Clean proportional framed image container:
+ * Keeps natural aspect ratio (`object-contain`) inside a balanced frame so images NEVER
+ * stretch, crop, or overwhelm the text card, with ZERO caption text beneath the image.
+ */
+function NaturalImageFrame({
+  src,
+  alt,
+  className = '',
+  lightFrame = false,
+}: {
+  src?: string;
+  alt: string;
+  className?: string;
+  lightFrame?: boolean;
+}) {
+  const { resolvedSrc, failed, handleError } = useResilientImageSrc(src);
+
+  if (resolvedSrc && !failed) {
+    return (
+      <div
+        className={`w-full h-full flex items-center justify-center overflow-hidden rounded-2xl border p-2 shadow-lg ${
+          lightFrame
+            ? 'bg-white/95 border-slate-300/80'
+            : 'bg-[#12151E]/90 border-white/15'
+        } ${className}`}
+      >
+        <img
+          src={resolvedSrc}
+          alt={alt}
+          referrerPolicy="no-referrer"
+          onError={handleError}
+          className="max-w-full max-h-full w-auto h-auto object-contain rounded-xl select-none"
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`w-full h-full flex flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed ${
+        lightFrame
+          ? 'border-slate-300 bg-white/70 text-slate-600'
+          : 'border-white/20 bg-white/[0.04] text-slate-300'
+      } ${className}`}
+    >
+      <ImageIcon className="w-6 h-6 text-[#F2C96B]/85" />
+      <span className="text-xs font-semibold">พื้นที่ภาพประกอบ (Pixabay / Pexels)</span>
+    </div>
+  );
+}
+
+/**
+ * Checks whether a card has concise text that leaves open space suitable for an inline contextual illustration.
+ */
+export function hasSparseCardText(heading: string, body: string, maxChars = 175): boolean {
+  const combinedLen = `${heading || ''} ${body || ''}`.trim().length;
+  return combinedLen <= maxChars;
+}
+
+/**
+ * Compact aspect-ratio-preserved illustration embedded inside a card's spare space
+ * (matching reference slide style: clean framing, zero distortion, zero caption text).
+ */
+function CardInlineIllustration({
+  src,
+  alt,
+  className = '',
+  imgClassName = '',
+}: {
+  src?: string;
+  alt: string;
+  className?: string;
+  imgClassName?: string;
+}) {
+  const { resolvedSrc, failed, handleError } = useResilientImageSrc(src);
+
+  if (!resolvedSrc || failed) return null;
+
+  return (
+    <div className={`flex items-center justify-center overflow-hidden ${className}`}>
+      <img
+        src={resolvedSrc}
+        alt={alt}
+        referrerPolicy="no-referrer"
+        onError={handleError}
+        className={`max-w-full max-h-full w-auto h-auto object-contain rounded-lg select-none ${imgClassName}`}
+      />
+    </div>
+  );
+}
+
 export function Stage6Canvas10Layouts({
   slide,
+  allSlides,
   totalSlides,
-  weekLabel,
   topicTitle,
-  courseLabel,
   theme,
+  designConfig,
   fontCss,
   deckBackgroundUrl,
+  deckBackgroundCredit,
+  deckBackgroundSourceUrl,
   deckBackgroundOverlayOpacity,
   deckBackgroundOverlayTone,
+  attributionSheetUrl,
+  assetFolderUrl,
   onUpdateSlide,
 }: Stage6Canvas10LayoutsProps) {
-  const effectiveBgUrl = (slide.backgroundImageUrl ?? deckBackgroundUrl ?? '').trim();
-  const [bgFailed, setBgFailed] = useState(false);
-  const [videoModalOpen, setVideoModalOpen] = useState(false);
-  useEffect(() => {
-    setBgFailed(false);
-  }, [effectiveBgUrl]);
-  useEffect(() => {
-    setVideoModalOpen(false);
-  }, [slide.id]);
-
-  const layout = slide.layout || 'split-left-right';
-  const parsedSlideVideo = slide.videoUrl
-    ? parseSlideVideoUrl(slide.videoUrl, slide.videoStartTime)
-    : null;
-  const layoutHasPrimaryMediaSlot =
-    layout === 'title-hero' ||
-    layout === 'split-left-right' ||
-    layout === 'visual-top-bottom';
-
-  const hasBgImage = Boolean(effectiveBgUrl) && !bgFailed;
-  const bgOverlayOpacity = Math.min(
-    95,
-    Math.max(0, slide.backgroundOverlayOpacity ?? deckBackgroundOverlayOpacity ?? 72)
+  const bgStyle = useMemo(
+    () =>
+      resolveEffectiveSlideBackground({
+        slide,
+        designConfig,
+        theme,
+        deckBackgroundUrl,
+        deckBackgroundOverlayOpacity,
+        deckBackgroundOverlayTone,
+      }),
+    [
+      slide,
+      designConfig,
+      theme,
+      deckBackgroundUrl,
+      deckBackgroundOverlayOpacity,
+      deckBackgroundOverlayTone,
+    ]
   );
-  const bgOverlayTone: 'light' | 'dark' =
-    slide.backgroundOverlayTone ??
-    deckBackgroundOverlayTone ??
-    (theme.presetId === 'premium-dark' ? 'dark' : 'light');
 
-  const isDark = hasBgImage ? bgOverlayTone === 'dark' : theme.presetId === 'premium-dark';
-  const isPastel = theme.presetId === 'pastel-tri';
-  const roleDisplay = slide.slideRole
-    ? SLIDE_ROLE_LABELS[slide.slideRole]
-    : slide.sectionTag || slide.phase || 'เนื้อหา';
+  // Foreground photo strictly uses slide.imageUrl (background image is rendered as actual slide backdrop)
+  const effectivePhotoUrl = (slide.imageUrl || '').trim();
+  const layout = normalizeToDemoLayout(slide.layout);
+  const cleanTeachingTopic = sanitizeSlideTeachingTopic(topicTitle, slide.title);
+  const cleanTitleValue = sanitizeStage6SlideCopy(slide.title || '');
 
-  const pastelCards = [
-    { bg: '#E0F2FE', border: '#7DD3FC', label: '#0369A1', badge: '#0284C7' },
-    { bg: '#D1FAE5', border: '#6EE7B7', label: '#047857', badge: '#059669' },
-    { bg: '#FCE7F3', border: '#F9A8D4', label: '#BE185D', badge: '#DB2777' },
-    { bg: '#FEF3C7', border: '#FCD34D', label: '#B45309', badge: '#D97706' },
-  ];
+  const hasCustomBackdrop = bgStyle.mode !== 'theme';
+  const GOLD = bgStyle.heroGoldHex;
+  const PRIMARY = bgStyle.primaryHex;
+  const ACCENT = bgStyle.accentHex;
+  const HEADER_BG = bgStyle.headerBgHex;
+  const HEADER_TEXT = bgStyle.headerTextHex;
+  const HEADER_IS_DARK = bgStyle.headerIsDark;
+  const CARD_TRANSLUCENT_CLS = bgStyle.cardStyle === 'translucent' ? 'backdrop-blur-sm' : '';
 
-  const surfaceBg = isDark
-    ? hasBgImage
-      ? 'rgba(30, 41, 59, 0.86)'
-      : '#1E293B'
-    : hasBgImage
-      ? 'rgba(255, 255, 255, 0.88)'
-      : theme.surfaceHex;
-  const cardBorder = isDark ? '#334155' : '#E2E8F0';
-  const primaryText = isDark ? '#F8FAFC' : theme.textHex;
-  const mutedText = isDark ? '#CBD5E1' : '#64748B';
+  const darkInlineInputCls =
+    'bg-transparent rounded px-1 -mx-1 border border-transparent hover:border-dashed hover:border-[#F2C96B]/60 focus:border-[#F2C96B] focus:bg-black/35 focus:outline-none transition-colors';
+  const lightInlineInputCls =
+    'bg-transparent rounded px-1 -mx-1 border border-transparent hover:border-dashed hover:border-[#1E3A8A]/45 focus:border-[#1E3A8A] focus:bg-white/85 focus:outline-none transition-colors';
 
-  const inlineInputCls = `bg-transparent rounded px-1 -mx-1 border border-transparent hover:border-dashed ${
-    isDark
-      ? 'hover:border-sky-400/60 focus:border-sky-400 focus:bg-slate-800/70'
-      : 'hover:border-sky-400/70 focus:border-sky-500 focus:bg-white/80'
-  } focus:outline-none transition-colors`;
+  const headerSafePadCls =
+    bgStyle.logoPosition === 'top-right'
+      ? 'pr-44'
+      : bgStyle.logoPosition === 'top-left'
+        ? 'pl-44'
+        : '';
 
   const updateBulletAt = (index: number, nextValue: string, minLength = 3) => {
     const next = [...slide.bulletPoints];
@@ -350,1010 +557,1336 @@ export function Stage6Canvas10Layouts({
       return slide.galleryItems.slice(0, 3);
     }
     return [
-      {
-        url: slide.imageUrl,
-        caption: slide.imageCaption || slide.bulletPoints[0] || 'ภาพประกอบที่ 1 — คำอธิบายสั้นๆ',
-        credit: slide.imageCredit,
-      },
-      {
-        url: undefined,
-        caption: slide.bulletPoints[1] || 'ภาพประกอบที่ 2 — คำอธิบายสั้นๆ',
-      },
-      {
-        url: undefined,
-        caption: slide.bulletPoints[2] || 'ภาพประกอบที่ 3 — คำอธิบายสั้นๆ',
-      },
+      { url: slide.imageUrl, caption: '', credit: slide.imageCredit },
+      { url: undefined, caption: '' },
+      { url: undefined, caption: '' },
     ];
-  };
-
-  const updateGalleryCaption = (slotIdx: number, nextCaption: string) => {
-    const current = getGalleryItems();
-    const updated = current.map((item, idx) =>
-      idx === slotIdx ? { ...item, caption: nextCaption } : item
-    );
-    const patch: Partial<SlideItem> = { galleryItems: updated };
-    if (slotIdx === 0) patch.imageCaption = nextCaption;
-    onUpdateSlide(patch);
   };
 
   const getComparisonData = () => {
     const isQaSlide = slide.slideRole === 'questions';
-    const leftHeader =
-      slide.tableHeaders?.[0] ||
-      (isQaSlide ? 'คำถามท้ายบท (Questions)' : 'ข้อดี / จุดแข็ง (Pros)');
-    const rightHeader =
-      slide.tableHeaders?.[1] ||
-      (isQaSlide ? 'คำตอบ / เฉลย (Answers)' : 'ข้อควรระวัง / ข้อจำกัด (Cons)');
+    const leftHeader = sanitizeStage6SlideCopy(
+      slide.tableHeaders?.[0] || (isQaSlide ? 'คำถามท้ายบท' : 'ประเด็นที่ 1')
+    );
+    const rightHeader = sanitizeStage6SlideCopy(
+      slide.tableHeaders?.[1] || (isQaSlide ? 'แนวคำตอบ' : 'ประเด็นที่ 2')
+    );
     const baseRows =
       slide.tableRows && slide.tableRows.length > 0
-        ? slide.tableRows.map((r) => [r[0] || '', r[1] || r[r.length - 1] || ''])
-        : isQaSlide
-          ? [
-              [
-                slide.bulletPoints[0] || `หลักการสำคัญของ ${topicTitle || slide.title} คืออะไร?`,
-                'แนวคำตอบ: อธิบายนิยาม องค์ประกอบหลัก และเหตุผลสำคัญของหัวข้อนี้',
-              ],
-              [
-                slide.bulletPoints[1] || 'จากกรณีศึกษา ปัจจัยใดส่งผลต่อการตัดสินใจมากที่สุด?',
-                'แนวคำตอบ: การวิเคราะห์ข้อจำกัด ความเสี่ยง และหลักฐานประกอบก่อนสรุปผล',
-              ],
-              [
-                slide.bulletPoints[2] || 'จะนำความรู้บทนี้ไปประยุกต์ใช้ในงานจริงอย่างไร?',
-                'แนวคำตอบ: ใช้เป็นขั้นตอนตรวจสอบและวางแผนปฏิบัติงานอย่างเป็นระบบ',
-              ],
-            ]
-          : [
-              [
-                slide.bulletPoints[0] || 'ช่วยลดเวลาทำงานและจัดระเบียบเนื้อหาชัดเจน',
-                slide.bulletPoints[1] || 'ต้องตรวจสอบความถูกต้องของข้อมูลทุกครั้ง',
-              ],
-              [
-                slide.bulletPoints[2] || 'รองรับการปรับแต่งตามบริบทผู้เรียนได้รวดเร็ว',
-                slide.bulletPoints[3] || 'ไม่ควรใช้แทนการคิดวิเคราะห์ของผู้สอน',
-              ],
-              [
-                'เพิ่มการมีส่วนร่วมในชั้นเรียนด้วยสื่อภาพที่เข้าใจง่าย',
-                'ควรระบุแหล่งอ้างอิงและเงื่อนไขการใช้งานให้โปร่งใส',
-              ],
-            ];
-    return { leftHeader, rightHeader, rows: baseRows.slice(0, 4), isQaSlide };
+        ? slide.tableRows.map((r) => [
+            sanitizeStage6SlideCopy(r[0] || ''),
+            sanitizeStage6SlideCopy(r[1] || r[r.length - 1] || ''),
+          ])
+        : [
+            [
+              sanitizeStage6SlideCopy(
+                slide.bulletPoints[0] || (isQaSlide ? 'คำถามข้อที่ 1' : 'ข้อมูลฝั่งซ้าย')
+              ),
+              sanitizeStage6SlideCopy(
+                slide.bulletPoints[1] || (isQaSlide ? 'แนวคำตอบข้อที่ 1' : 'ข้อมูลฝั่งขวา')
+              ),
+            ],
+            [
+              sanitizeStage6SlideCopy(
+                slide.bulletPoints[2] || (isQaSlide ? 'คำถามข้อที่ 2' : 'ข้อมูลเพิ่มเติม')
+              ),
+              sanitizeStage6SlideCopy(
+                slide.bulletPoints[3] || (isQaSlide ? 'แนวคำตอบข้อที่ 2' : 'ข้อสังเกตเพิ่มเติม')
+              ),
+            ],
+          ];
+    return { leftHeader, rightHeader, rows: baseRows.slice(0, 3), isQaSlide };
   };
 
-  const renderHeader = () => (
-    <div
-      className="px-6 py-3 shrink-0 border-b flex items-end justify-between gap-3 backdrop-blur-[2px]"
-      style={{
-        backgroundColor: hasBgImage
-          ? isDark
-            ? 'rgba(15, 23, 42, 0.82)'
-            : 'rgba(255, 255, 255, 0.84)'
-          : isDark
-            ? '#111C33'
-            : isPastel
-              ? '#FFFFFF'
-              : surfaceBg,
-        borderColor: cardBorder,
-      }}
-    >
-      <div className="min-w-0 flex-1 space-y-0.5">
-        <div
-          className="text-[10px] sm:text-[11px] font-semibold tracking-wide truncate"
-          style={{ color: isDark ? '#38BDF8' : isPastel ? '#0369A1' : theme.accentHex }}
-        >
-          {roleDisplay} · {slide.alignedSlo || weekLabel} · {slide.durationMinutes} นาที
-        </div>
-        <input
-          type="text"
-          value={slide.title}
-          onChange={(e) => onUpdateSlide({ title: e.target.value })}
-          className={`w-full text-base sm:text-xl font-bold leading-tight ${inlineInputCls}`}
-          style={{ color: isDark ? '#FFFFFF' : theme.primaryHex }}
-          title="คลิกเพื่อแก้ไขหัวข้อสไลด์โดยตรง"
-        />
-      </div>
-      <span
-        className="text-[10px] font-medium shrink-0 hidden sm:inline"
-        style={{ color: mutedText }}
-      >
-        {weekLabel}
-      </span>
-    </div>
+  const imageSourcesList = useMemo(
+    () =>
+      collectSlideImageSources(
+        allSlides || [],
+        designConfig?.backgroundImageUrl || deckBackgroundUrl,
+        designConfig?.backgroundImageCredit || deckBackgroundCredit,
+        designConfig?.backgroundImageSourceUrl || deckBackgroundSourceUrl
+      ),
+    [
+      allSlides,
+      designConfig?.backgroundImageUrl,
+      designConfig?.backgroundImageCredit,
+      designConfig?.backgroundImageSourceUrl,
+      deckBackgroundUrl,
+      deckBackgroundCredit,
+      deckBackgroundSourceUrl,
+    ]
   );
 
-  const renderFooter = () => (
-    <div className="shrink-0">
-      {parsedSlideVideo && !layoutHasPrimaryMediaSlot && (
-        <div
-          className="px-6 py-1.5 border-t flex items-center justify-between gap-2 text-[11px]"
-          style={{
-            backgroundColor: isDark ? 'rgba(30, 41, 59, 0.92)' : 'rgba(255, 241, 242, 0.92)',
-            borderColor: cardBorder,
-          }}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <Video className="w-3.5 h-3.5 text-rose-600 shrink-0" />
-            <span
-              className="font-semibold truncate"
-              style={{ color: isDark ? '#F8FAFC' : '#9F1239' }}
-            >
-              วิดีโอประกอบ: {slide.videoTitle || parsedSlideVideo.providerLabel}
-              {slide.videoStartTime ? ` (เริ่ม ${slide.videoStartTime})` : ''}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setVideoModalOpen(true)}
-            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold shrink-0 cursor-pointer"
-          >
-            <Play className="w-2.5 h-2.5" />
-            <span>เล่นวิดีโอบนสไลด์</span>
-          </button>
-        </div>
-      )}
+  const spuCornerBadge = (surfaceIsDark: boolean) => {
+    if (bgStyle.logoPosition === 'hidden') return null;
+    const posCls =
+      bgStyle.logoPosition === 'top-left' ? 'top-2.5 left-3.5' : 'top-2.5 right-3.5';
+    return (
+      <div className={`absolute ${posCls} z-30`}>
+        <SpuSlideLogo variant={surfaceIsDark ? 'dark' : 'light'} />
+      </div>
+    );
+  };
+
+  const pageNumberBadge = (surfaceIsDark: boolean) => {
+    if (!bgStyle.showPageNumber) return null;
+    return (
       <div
-        className="px-6 py-1.5 flex items-center justify-between text-[10px] border-t backdrop-blur-[2px]"
-        style={{
-          backgroundColor: hasBgImage
-            ? isDark
-              ? 'rgba(11, 18, 32, 0.84)'
-              : 'rgba(255, 255, 255, 0.84)'
-            : isDark
-              ? '#0B1220'
-              : isPastel
-                ? 'rgba(255,255,255,0.85)'
-                : theme.bgHex,
-          borderColor: cardBorder,
-          color: mutedText,
-        }}
+        className={`absolute bottom-2 right-3.5 z-30 text-[10px] sm:text-[11px] font-bold tabular-nums px-2 py-0.5 rounded-md pointer-events-none select-none ${
+          surfaceIsDark
+            ? 'bg-black/35 text-slate-200 border border-white/10'
+            : 'bg-white/75 text-slate-600 border border-slate-300/70'
+        }`}
       >
-        <span className="truncate">
-          {courseLabel ? `${courseLabel} · ` : ''}
-          {topicTitle} · {roleDisplay}
-        </span>
-        <span
-          className="font-semibold tabular-nums shrink-0"
-          style={{ color: isDark ? '#E2E8F0' : primaryText }}
-        >
-          {slide.slideNumber} / {totalSlides}
-        </span>
+        {String(slide.slideNumber).padStart(2, '0')} / {String(totalSlides || 1).padStart(2, '0')}
       </div>
-      {isPastel && (
-        <div className="grid grid-cols-3 h-1.5 w-full">
-          <div className="bg-[#7DD3FC]" />
-          <div className="bg-[#6EE7B7]" />
-          <div className="bg-[#F9A8D4]" />
-        </div>
-      )}
-    </div>
-  );
+    );
+  };
 
-  return (
-    <div
-      className="w-full aspect-[16/9] rounded-xl overflow-hidden border shadow-sm relative flex flex-col select-text"
-      style={{
-        backgroundColor: theme.bgHex,
-        color: primaryText,
-        borderColor: cardBorder,
-        fontFamily: fontCss,
-      }}
-    >
-      {/* Custom Slide Background Image + Readability Overlay Scrim */}
-      {hasBgImage && (
-        <>
-          <img
-            src={effectiveBgUrl}
-            alt="ภาพพื้นหลังสไลด์"
-            referrerPolicy="no-referrer"
-            onError={() => setBgFailed(true)}
-            className="absolute inset-0 w-full h-full object-cover pointer-events-none z-0"
-          />
-          {bgOverlayOpacity > 0 && (
-            <div
-              className="absolute inset-0 pointer-events-none z-0 transition-colors duration-150"
-              style={{
-                backgroundColor:
-                  bgOverlayTone === 'dark'
-                    ? `rgba(15, 23, 42, ${(bgOverlayOpacity / 100).toFixed(2)})`
-                    : `rgba(255, 255, 255, ${(bgOverlayOpacity / 100).toFixed(2)})`,
-              }}
-            />
-          )}
-        </>
-      )}
+  const headerBandBorderStyle =
+    bgStyle.headerStyle === 'minimal-clean'
+      ? { borderBottom: `3px solid ${PRIMARY}` }
+      : undefined;
 
-      {/* Slide Content Foreground Layer */}
-      <div className="relative z-10 w-full h-full flex flex-col min-h-0">
-      {/* 1. TITLE HERO (สไลด์หน้าปก) */}
-      {layout === 'title-hero' && (
-        <div className="w-full h-full flex flex-col justify-between">
-          <div
-            className="flex-1 min-h-0 grid grid-cols-12 gap-5 items-center px-6 sm:px-9 py-6 overflow-hidden"
-            style={
-              hasBgImage
-                ? undefined
-                : {
-                    background: isDark
-                      ? 'linear-gradient(135deg, #0F172A 0%, #1E293B 100%)'
-                      : isPastel
-                        ? 'linear-gradient(120deg, #E0F2FE 0%, #D1FAE5 55%, #FCE7F3 100%)'
-                        : `linear-gradient(135deg, ${surfaceBg} 0%, ${theme.bgHex} 100%)`,
-                  }
-            }
+  // Helper: card surface styling for light-canvas vs dark-canvas layouts
+  const getSurfaceCardStyle = (darkCard: boolean): React.CSSProperties => {
+    const baseBorder = darkCard ? 'rgba(255,255,255,0.16)' : '#CBD5E1';
+    return {
+      backgroundColor:
+        bgStyle.cardStyle === 'translucent'
+          ? darkCard
+            ? 'rgba(22, 27, 40, 0.80)'
+            : 'rgba(255, 255, 255, 0.86)'
+          : darkCard
+            ? '#202636'
+            : '#FFFFFF',
+      borderTopColor: baseBorder,
+      borderRightColor: baseBorder,
+      borderBottomColor: baseBorder,
+      borderLeftColor: baseBorder,
+    };
+  };
+
+  // =========================================================================
+  // FINAL SLIDE: แหล่งที่มาของภาพและไฟล์ Asset (Compact — Zero Overflow + Sheet/Drive Links)
+  // =========================================================================
+  if (slide.slideRole === 'image-sources') {
+    const displayedSources = imageSourcesList.slice(0, 8);
+    const remainingCount = Math.max(0, imageSourcesList.length - displayedSources.length);
+    const bodyDark = bgStyle.isDarkCanvas;
+    return (
+      <div
+        className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-800 shadow-sm relative flex flex-col select-text"
+        style={{ fontFamily: fontCss }}
+      >
+        <SlideBackgroundLayer bgStyle={bgStyle} defaultDark={false} />
+        {spuCornerBadge(HEADER_IS_DARK)}
+        {pageNumberBadge(bodyDark)}
+
+        <div
+          className={`relative z-10 px-7 sm:px-9 py-4 shrink-0 flex flex-col gap-0.5 ${headerSafePadCls}`}
+          style={{ backgroundColor: HEADER_BG, ...headerBandBorderStyle }}
+        >
+          <span
+            className="text-xs font-bold tracking-wide"
+            style={{ color: HEADER_IS_DARK ? GOLD : PRIMARY }}
           >
-            <div className="col-span-7 flex flex-col justify-center gap-2.5 min-w-0">
-              <div
-                className="text-xs sm:text-sm font-semibold truncate"
-                style={{ color: isDark ? '#38BDF8' : theme.accentHex }}
-              >
-                {courseLabel || weekLabel} · {roleDisplay}
-              </div>
-              <textarea
-                rows={2}
-                value={slide.title}
-                onChange={(e) => onUpdateSlide({ title: e.target.value })}
-                className={`w-full resize-none text-xl sm:text-3xl font-bold leading-snug ${inlineInputCls}`}
-                style={{ color: isDark ? '#FFFFFF' : '#0F172A' }}
-                title="คลิกแก้ไขหัวข้อหน้าปก"
-              />
-              <textarea
-                rows={2}
-                value={slide.subtitle ?? slide.bulletPoints[0] ?? ''}
-                onChange={(e) => onUpdateSlide({ subtitle: e.target.value })}
-                placeholder="คลิกพิมพ์คำบรรยายสั้นๆ ใต้หัวข้อ..."
-                className={`w-full resize-none text-xs sm:text-sm leading-relaxed ${inlineInputCls}`}
-                style={{ color: isDark ? '#CBD5E1' : '#334155' }}
-              />
-              {slide.bulletPoints.length > 0 && (
-                <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1 text-[11px] sm:text-xs">
-                  {slide.bulletPoints.slice(0, 3).map((bp, idx) => (
-                    <span
-                      key={idx}
-                      className="truncate max-w-[240px]"
-                      style={{ color: isDark ? '#94A3B8' : '#475569' }}
-                    >
-                      • {bp}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="col-span-5 h-full max-h-[88%] flex flex-col">
-              <CanvasImageSlot
-                src={slide.imageUrl}
-                alt={slide.imageCaption || slide.title}
-                caption={slide.imageCaption}
-                credit={slide.imageCredit}
-                videoUrl={slide.videoUrl}
-                videoTitle={slide.videoTitle}
-                videoStartTime={slide.videoStartTime}
-                mediaDisplayMode={slide.mediaDisplayMode}
-                onToggleMediaMode={(mode) => onUpdateSlide({ mediaDisplayMode: mode })}
-                fallbackPrompt={slide.aiImagePrompt}
-                fallbackKeywords={slide.cc0SearchKeywords || slide.imageKeywords}
-                isDark={isDark}
-                surfaceBg={isDark ? '#0F172A' : '#FFFFFF'}
-                accentHex={theme.primaryHex}
-                onCaptionChange={(val) => onUpdateSlide({ imageCaption: val })}
-                className="flex-1 min-h-0"
-              />
-            </div>
-          </div>
-          {renderFooter()}
+            {cleanTeachingTopic} · แหล่งภาพ Pixabay &amp; Pexels ({imageSourcesList.length} ภาพ)
+          </span>
+          <input
+            type="text"
+            value={cleanTitleValue || 'แหล่งที่มาของภาพและไฟล์ Asset'}
+            onChange={(e) => onUpdateSlide({ title: e.target.value })}
+            className={`w-full text-xl sm:text-2xl font-extrabold leading-tight ${
+              HEADER_IS_DARK ? darkInlineInputCls : lightInlineInputCls
+            }`}
+            style={{ color: HEADER_TEXT }}
+          />
         </div>
-      )}
 
-      {/* 2. SPLIT LEFT/RIGHT (50/50 SWAPPABLE) */}
-      {layout === 'split-left-right' && (
-        <div className="w-full h-full flex flex-col">
-          {renderHeader()}
-          <div className="flex-1 min-h-0 grid grid-cols-12 gap-5 p-5 sm:p-6 overflow-hidden">
-            {(() => {
-              const imageOnRight = slide.splitDirection === 'image-right';
-              const mediaCol = (
-                <div className="col-span-6 min-h-0 flex flex-col">
-                  <CanvasImageSlot
-                    src={slide.imageUrl}
-                    alt={slide.imageCaption || slide.title}
-                    caption={slide.imageCaption}
-                    credit={slide.imageCredit}
-                    videoUrl={slide.videoUrl}
-                    videoTitle={slide.videoTitle}
-                    videoStartTime={slide.videoStartTime}
-                    mediaDisplayMode={slide.mediaDisplayMode}
-                    onToggleMediaMode={(mode) => onUpdateSlide({ mediaDisplayMode: mode })}
-                    fallbackPrompt={slide.aiImagePrompt}
-                    fallbackKeywords={slide.cc0SearchKeywords || slide.imageKeywords}
-                    isDark={isDark}
-                    surfaceBg={isPastel ? '#E0F2FE' : surfaceBg}
-                    accentHex={theme.primaryHex}
-                    onCaptionChange={(val) => onUpdateSlide({ imageCaption: val })}
-                    className="flex-1 min-h-0"
-                  />
-                </div>
-              );
-              const bullets =
-                slide.bulletPoints.length > 0
-                  ? slide.bulletPoints.slice(0, 4)
-                  : [
-                      'คลิกพิมพ์ประเด็นสำคัญที่ 1',
-                      'คลิกพิมพ์ประเด็นสำคัญที่ 2',
-                      'คลิกพิมพ์ประเด็นสำคัญที่ 3',
-                    ];
-              const textCol = (
+        {/* Clean 2-column compact summary (no overflowing raw URLs) */}
+        <div className="relative z-10 flex-1 min-h-0 px-7 sm:px-9 py-3.5 flex flex-col justify-between gap-2.5 overflow-hidden">
+          {displayedSources.length > 0 ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2">
+              {displayedSources.map((entry, idx) => (
                 <div
-                  className="col-span-6 min-h-0 rounded-xl border p-4 flex flex-col justify-between overflow-hidden"
-                  style={{
-                    backgroundColor: isDark ? '#1E293B' : '#FFFFFF',
-                    borderColor: cardBorder,
-                  }}
+                  key={`${entry.slideNumber}-${idx}`}
+                  className={`flex items-start gap-2.5 px-3 py-2 rounded-lg border min-w-0 ${CARD_TRANSLUCENT_CLS}`}
+                  style={getSurfaceCardStyle(bodyDark)}
                 >
-                  <div className="space-y-2.5 overflow-hidden">
-                    <div
-                      className="text-[11px] font-semibold"
-                      style={{ color: mutedText }}
-                    >
-                      ประเด็นสำคัญ (คลิกแก้ไขข้อความได้โดยตรง)
-                    </div>
-                    <div className="space-y-2">
-                      {bullets.map((bp, idx) => {
-                        const pStyle = pastelCards[idx % 3];
-                        return (
-                          <div key={idx} className="flex items-start gap-2.5">
-                            <span
-                              className="mt-1.5 w-2 h-2 rounded-full shrink-0"
-                              style={{
-                                backgroundColor: isPastel
-                                  ? pStyle.badge
-                                  : isDark
-                                    ? '#38BDF8'
-                                    : theme.primaryHex,
-                              }}
-                            />
-                            <textarea
-                              rows={2}
-                              value={bp}
-                              onChange={(e) => updateBulletAt(idx, e.target.value, bullets.length)}
-                              className={`w-full resize-none text-xs sm:text-[14px] leading-snug ${inlineInputCls}`}
-                              style={{ color: primaryText }}
-                            />
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                  <div
-                    className="pt-2 border-t text-[10px] truncate"
-                    style={{ borderColor: cardBorder, color: mutedText }}
-                  >
-                    {slide.visualCue}
-                  </div>
-                </div>
-              );
-              return imageOnRight ? (
-                <>
-                  {textCol}
-                  {mediaCol}
-                </>
-              ) : (
-                <>
-                  {mediaCol}
-                  {textCol}
-                </>
-              );
-            })()}
-          </div>
-          {renderFooter()}
-        </div>
-      )}
-
-      {/* 3. 3-COLUMN CARDS (การ์ด 3 คอลัมน์) */}
-      {layout === 'hero-3cards' && (
-        <div className="w-full h-full flex flex-col">
-          {renderHeader()}
-          <div className="flex-1 min-h-0 px-6 py-4 grid grid-cols-3 gap-3.5 items-stretch overflow-hidden">
-            {[0, 1, 2].map((idx) => {
-              const raw = slide.bulletPoints[idx] || `หัวข้อที่ ${idx + 1}: คลิกเพื่อเพิ่มคำอธิบายสั้นกระชับ`;
-              const parsed = splitCardText(raw, `ประเด็นที่ ${idx + 1}`);
-              const pStyle = pastelCards[idx % 3];
-              return (
-                <div
-                  key={idx}
-                  className="rounded-xl border p-4 flex flex-col gap-2 overflow-hidden"
-                  style={{
-                    backgroundColor: isDark ? '#1E293B' : isPastel ? pStyle.bg : surfaceBg,
-                    borderColor: isDark ? '#334155' : isPastel ? pStyle.border : cardBorder,
-                  }}
-                >
-                  <div className="flex items-center gap-2">
-                    <div
-                      className="w-7 h-7 rounded-lg text-xs font-bold flex items-center justify-center shrink-0 tabular-nums"
-                      style={{
-                        backgroundColor: isPastel
-                          ? pStyle.badge
-                          : isDark
-                            ? '#38BDF8'
-                            : theme.primaryHex,
-                        color: isDark ? '#0F172A' : '#FFFFFF',
-                      }}
-                    >
-                      0{idx + 1}
-                    </div>
-                    <input
-                      type="text"
-                      value={parsed.heading}
-                      onChange={(e) =>
-                        updateBulletAt(idx, combineCardText(e.target.value, parsed.body), 3)
-                      }
-                      className={`w-full text-xs sm:text-sm font-bold truncate ${inlineInputCls}`}
-                      style={{
-                        color: isDark ? '#FFFFFF' : isPastel ? pStyle.label : theme.primaryHex,
-                      }}
-                    />
-                  </div>
-                  <textarea
-                    rows={5}
-                    value={parsed.body}
-                    onChange={(e) =>
-                      updateBulletAt(idx, combineCardText(parsed.heading, e.target.value), 3)
-                    }
-                    className={`w-full flex-1 resize-none text-xs sm:text-[13.5px] leading-snug ${inlineInputCls}`}
-                    style={{ color: primaryText }}
-                  />
-                </div>
-              );
-            })}
-          </div>
-          {renderFooter()}
-        </div>
-      )}
-
-      {/* 4. 4-COLUMN GRID (ตาราง 4 ช่อง) */}
-      {layout === 'four-col-grid' && (
-        <div className="w-full h-full flex flex-col">
-          {renderHeader()}
-          <div className="flex-1 min-h-0 px-6 py-4 grid grid-cols-2 sm:grid-cols-4 gap-3 items-stretch overflow-hidden">
-            {[0, 1, 2, 3].map((idx) => {
-              const raw = slide.bulletPoints[idx] || `มิติที่ ${idx + 1}: คลิกแก้ไขรายละเอียดสั้นๆ`;
-              const parsed = splitCardText(raw, `มิติที่ ${idx + 1}`);
-              const pStyle = pastelCards[idx % 4];
-              return (
-                <div
-                  key={idx}
-                  className="rounded-xl border p-3.5 flex flex-col gap-1.5 overflow-hidden"
-                  style={{
-                    backgroundColor: isDark ? '#1E293B' : isPastel ? pStyle.bg : surfaceBg,
-                    borderColor: isDark ? '#334155' : isPastel ? pStyle.border : cardBorder,
-                  }}
-                >
-                  <div
-                    className="text-[11px] font-bold tabular-nums"
-                    style={{ color: isPastel ? pStyle.badge : theme.accentHex }}
-                  >
-                    0{idx + 1} · หมวดหมู่
-                  </div>
-                  <input
-                    type="text"
-                    value={parsed.heading}
-                    onChange={(e) =>
-                      updateBulletAt(idx, combineCardText(e.target.value, parsed.body), 4)
-                    }
-                    className={`w-full text-xs sm:text-sm font-bold leading-snug ${inlineInputCls}`}
-                    style={{ color: isDark ? '#FFFFFF' : '#0F172A' }}
-                  />
-                  <textarea
-                    rows={5}
-                    value={parsed.body}
-                    onChange={(e) =>
-                      updateBulletAt(idx, combineCardText(parsed.heading, e.target.value), 4)
-                    }
-                    className={`w-full flex-1 resize-none text-xs leading-snug ${inlineInputCls}`}
-                    style={{ color: primaryText }}
-                  />
-                </div>
-              );
-            })}
-          </div>
-          {renderFooter()}
-        </div>
-      )}
-
-      {/* 5. TIMELINE / PROCESS (เส้นทางขั้นตอน 1-2-3-4 แนวนอน) */}
-      {layout === 'timeline-steps' && (
-        <div className="w-full h-full flex flex-col">
-          {renderHeader()}
-          <div className="flex-1 min-h-0 px-6 py-4 flex flex-col justify-center overflow-hidden">
-            <div className="relative">
-              <div
-                className="hidden sm:block absolute top-5 left-12 right-12 h-0.5 z-0"
-                style={{ backgroundColor: isDark ? '#38BDF8' : theme.accentHex }}
-              />
-              <div className="relative z-10 grid grid-cols-2 sm:grid-cols-4 gap-3 items-stretch">
-                {[0, 1, 2, 3].map((idx) => {
-                  const raw =
-                    slide.bulletPoints[idx] ||
-                    `ขั้นที่ ${idx + 1}: อธิบายกิจกรรมหรือขั้นตอนสั้นๆ`;
-                  const parsed = splitCardText(raw, `ขั้นที่ ${idx + 1}`);
-                  const pStyle = pastelCards[idx % 4];
-                  return (
-                    <div key={idx} className="flex flex-col items-center gap-2">
-                      <div
-                        className="w-10 h-10 rounded-full font-bold text-sm flex items-center justify-center shrink-0 tabular-nums border-2"
-                        style={{
-                          backgroundColor: isPastel
-                            ? pStyle.badge
-                            : isDark
-                              ? '#38BDF8'
-                              : theme.primaryHex,
-                          color: isDark ? '#0F172A' : '#FFFFFF',
-                          borderColor: theme.bgHex,
-                        }}
-                      >
-                        0{idx + 1}
-                      </div>
-                      <div
-                        className="w-full flex-1 rounded-xl border p-3 flex flex-col gap-1"
-                        style={{
-                          backgroundColor: isDark ? '#1E293B' : isPastel ? pStyle.bg : surfaceBg,
-                          borderColor: isDark ? '#334155' : isPastel ? pStyle.border : cardBorder,
-                        }}
-                      >
-                        <input
-                          type="text"
-                          value={parsed.heading}
-                          onChange={(e) =>
-                            updateBulletAt(idx, combineCardText(e.target.value, parsed.body), 4)
-                          }
-                          className={`w-full text-xs font-bold leading-snug ${inlineInputCls}`}
-                          style={{
-                            color: isDark ? '#FFFFFF' : isPastel ? pStyle.label : theme.primaryHex,
-                          }}
-                        />
-                        <textarea
-                          rows={4}
-                          value={parsed.body}
-                          onChange={(e) =>
-                            updateBulletAt(idx, combineCardText(parsed.heading, e.target.value), 4)
-                          }
-                          className={`w-full flex-1 resize-none text-[11px] sm:text-xs leading-snug ${inlineInputCls}`}
-                          style={{ color: primaryText }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-          {renderFooter()}
-        </div>
-      )}
-
-      {/* 6. BIG NUMBER / STAT FOCUS (ตัวเลขสถิติเด่น 1-2 ค่า) */}
-      {layout === 'big-stat' && (
-        <div className="w-full h-full flex flex-col">
-          {renderHeader()}
-          <div className="flex-1 min-h-0 grid grid-cols-12 gap-4 px-6 py-4 items-center overflow-hidden">
-            <div className="col-span-7 grid grid-cols-2 gap-3 h-full max-h-[88%]">
-              <div
-                className="rounded-xl border p-4 flex flex-col items-center justify-center text-center gap-1.5"
-                style={{
-                  backgroundColor: isDark ? '#1E293B' : theme.primaryHex,
-                  borderColor: isDark ? '#38BDF8' : theme.primaryHex,
-                  color: '#FFFFFF',
-                }}
-              >
-                <input
-                  type="text"
-                  value={slide.bigStatValue || '85%'}
-                  onChange={(e) => onUpdateSlide({ bigStatValue: e.target.value })}
-                  className="w-full text-center bg-transparent text-3xl sm:text-5xl font-extrabold leading-none tabular-nums focus:outline-none focus:ring-1 focus:ring-white/60 rounded"
-                  style={{ color: isDark ? '#38BDF8' : '#FFFFFF' }}
-                />
-                <textarea
-                  rows={2}
-                  value={slide.bigStatLabel || 'อัตราความเข้าใจของผู้เรียนเมื่อใช้สื่อภาพ'}
-                  onChange={(e) => onUpdateSlide({ bigStatLabel: e.target.value })}
-                  className="w-full resize-none text-center bg-transparent text-xs sm:text-sm leading-snug text-white/90 focus:outline-none focus:ring-1 focus:ring-white/50 rounded"
-                />
-              </div>
-
-              <div
-                className="rounded-xl border p-4 flex flex-col items-center justify-center text-center gap-1.5"
-                style={{
-                  backgroundColor: isDark ? '#1E293B' : isPastel ? '#D1FAE5' : surfaceBg,
-                  borderColor: isDark ? '#334155' : isPastel ? '#6EE7B7' : cardBorder,
-                }}
-              >
-                <input
-                  type="text"
-                  value={slide.bigStatValue2 || '3x'}
-                  onChange={(e) => onUpdateSlide({ bigStatValue2: e.target.value })}
-                  className={`w-full text-center text-3xl sm:text-5xl font-extrabold leading-none tabular-nums ${inlineInputCls}`}
-                  style={{ color: isDark ? '#FBBF24' : theme.accentHex }}
-                />
-                <textarea
-                  rows={2}
-                  value={slide.bigStatLabel2 || 'ความเร็วในการเตรียมสื่อการสอน'}
-                  onChange={(e) => onUpdateSlide({ bigStatLabel2: e.target.value })}
-                  className={`w-full resize-none text-center text-xs sm:text-sm leading-snug ${inlineInputCls}`}
-                  style={{ color: primaryText }}
-                />
-              </div>
-            </div>
-
-            <div
-              className="col-span-5 h-full max-h-[88%] rounded-xl border p-4 flex flex-col justify-center gap-2 overflow-hidden"
-              style={{
-                backgroundColor: isDark ? '#1E293B' : '#FFFFFF',
-                borderColor: cardBorder,
-              }}
-            >
-              <div className="text-[11px] font-semibold" style={{ color: mutedText }}>
-                คำอธิบายประกอบสถิติ
-              </div>
-              {(slide.bulletPoints.length > 0
-                ? slide.bulletPoints.slice(0, 3)
-                : ['สรุปความหมายของตัวเลขสำคัญ', 'แหล่งที่มาหรือเงื่อนไขการวัดผล', 'ข้อเสนอแนะสำหรับนำไปปฏิบัติ']
-              ).map((bp, idx) => (
-                <div key={idx} className="flex items-start gap-2">
                   <span
-                    className="mt-1.5 w-1.5 h-1.5 rounded-full shrink-0"
-                    style={{ backgroundColor: theme.accentHex }}
-                  />
-                  <textarea
-                    rows={2}
-                    value={bp}
-                    onChange={(e) => updateBulletAt(idx, e.target.value, 3)}
-                    className={`w-full resize-none text-xs sm:text-[13px] leading-snug ${inlineInputCls}`}
-                    style={{ color: primaryText }}
-                  />
+                    className="text-xs font-extrabold tabular-nums shrink-0 px-1.5 py-0.5 rounded text-white"
+                    style={{ backgroundColor: PRIMARY }}
+                  >
+                    {entry.slideNumber > 0 ? `#${entry.slideNumber}` : 'BG'}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div
+                      className="text-xs sm:text-[13px] font-bold leading-snug line-clamp-1"
+                      style={{ color: bodyDark ? '#F8FAFC' : '#111827' }}
+                    >
+                      {entry.slideTitle}
+                    </div>
+                    <div
+                      className="text-[11px] font-semibold line-clamp-1"
+                      style={{ color: bodyDark ? '#CBD5E1' : '#475569' }}
+                    >
+                      {entry.credit}
+                    </div>
+                  </div>
                 </div>
               ))}
             </div>
-          </div>
-          {renderFooter()}
-        </div>
-      )}
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center text-center gap-2">
+              <div className="w-10 h-0.5" style={{ backgroundColor: PRIMARY }} />
+              <div
+                className="text-sm sm:text-base font-bold"
+                style={{ color: bodyDark ? '#F8FAFC' : PRIMARY }}
+              >
+                แหล่งที่มาภาพประกอบจะรวบรวมไว้อัตโนมัติใน Google Sheet และโฟลเดอร์ Asset
+              </div>
+            </div>
+          )}
 
-      {/* 7. IMAGE GALLERY + CAPTION (แกลเลอรีภาพประกอบ 2-3 ภาพ) */}
-      {layout === 'grid-gallery' && (
-        <div className="w-full h-full flex flex-col">
-          {renderHeader()}
-          <div className="flex-1 min-h-0 px-6 py-4 grid grid-cols-3 gap-3.5 overflow-hidden">
-            {getGalleryItems().map((item, idx) => {
-              const pStyle = pastelCards[idx % 3];
+          {/* Dedicated Google Sheet & Asset Folder bar */}
+          <div
+            className={`shrink-0 rounded-xl border-2 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 ${CARD_TRANSLUCENT_CLS}`}
+            style={{
+              ...getSurfaceCardStyle(bodyDark),
+              borderColor: bodyDark ? 'rgba(255,255,255,0.2)' : `${PRIMARY}33`,
+            }}
+          >
+            <div className="min-w-0 flex-1">
+              <div
+                className="text-xs sm:text-[13px] font-extrabold"
+                style={{ color: bodyDark ? GOLD : PRIMARY }}
+              >
+                รายการแหล่งที่มาฉบับเต็ม (Google Sheet) และไฟล์ภาพต้นฉบับทั้งหมดในโฟลเดอร์ Asset
+              </div>
+              <div
+                className="text-[11px] font-semibold"
+                style={{ color: bodyDark ? '#CBD5E1' : '#475569' }}
+              >
+                {remainingCount > 0
+                  ? `แสดงตัวอย่าง ${displayedSources.length} ภาพ (และอีก ${remainingCount} ภาพครบทุกหน้าใน Google Sheet)`
+                  : 'บันทึก URL ต้นฉบับ ชื่อผู้สร้าง และสิทธิ์ใช้งาน Pixabay/Pexels ครบทุกภาพใน Google Sheet'}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {attributionSheetUrl ? (
+                <a
+                  href={attributionSheetUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-600 text-white hover:bg-emerald-700"
+                >
+                  <Table2 className="w-3.5 h-3.5" />
+                  เปิด Google Sheet
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                  <Table2 className="w-3.5 h-3.5" />
+                  พร้อมส่งออก Google Sheet
+                </span>
+              )}
+              {assetFolderUrl && (
+                <a
+                  href={assetFolderUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-blue-600 text-white hover:bg-blue-700"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  โฟลเดอร์ Asset
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 1. COVER / BACK COVER HERO (Centered Text Card + Proportional Framed Photo + SPU Logo)
+  // =========================================================================
+  const isCoverOrBackCover =
+    layout === 'title-hero' ||
+    slide.slideRole === 'cover' ||
+    slide.slideRole === 'back-cover';
+
+  if (isCoverOrBackCover) {
+    const isBack = slide.slideRole === 'back-cover';
+    const rawSub = isBack
+      ? sanitizeStage6SlideCopy(slide.subtitle || `จบบทเรียน: ${cleanTeachingTopic}`)
+      : sanitizeSlideTeachingTopic(slide.subtitle, cleanTeachingTopic);
+    const canvasDark = hasCustomBackdrop ? bgStyle.isDarkCanvas : true;
+    const cardDark = canvasDark;
+
+    return (
+      <div
+        className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-800 shadow-sm relative flex items-center select-text"
+        style={{ fontFamily: fontCss }}
+      >
+        <SlideBackgroundLayer bgStyle={bgStyle} defaultDark={true} />
+        {spuCornerBadge(canvasDark)}
+        {pageNumberBadge(canvasDark)}
+
+        <div className="relative z-10 w-full h-full px-7 sm:px-11 py-9 pt-14 flex items-center gap-6 sm:gap-8">
+          {/* Enlarged centered headline card */}
+          <div
+            className={`flex-[1.18] min-w-0 flex flex-col justify-center gap-4 border rounded-2xl p-6 sm:p-8 shadow-2xl ${CARD_TRANSLUCENT_CLS}`}
+            style={getSurfaceCardStyle(cardDark)}
+          >
+            <div
+              className="w-14 h-1 rounded-full shrink-0"
+              style={{ backgroundColor: cardDark ? GOLD : PRIMARY }}
+            />
+            <AutoWrapTextarea
+              minRows={2}
+              value={cleanTitleValue}
+              onChange={(val) => onUpdateSlide({ title: val })}
+              className={`text-2xl sm:text-4xl lg:text-[40px] font-extrabold leading-[1.2] ${
+                cardDark ? darkInlineInputCls : lightInlineInputCls
+              }`}
+              style={{ color: cardDark ? '#FFFFFF' : '#0F172A' }}
+              title="คลิกเพื่อแก้ไขหัวข้อสไลด์"
+            />
+            <AutoWrapTextarea
+              minRows={1}
+              value={rawSub}
+              onChange={(val) => onUpdateSlide({ subtitle: val })}
+              placeholder={isBack ? `จบบทเรียน: ${cleanTeachingTopic}` : cleanTeachingTopic}
+              className={`text-base sm:text-xl font-bold leading-snug ${
+                cardDark ? darkInlineInputCls : lightInlineInputCls
+              }`}
+              style={{ color: cardDark ? GOLD : PRIMARY }}
+              title="คลิกเพื่อแก้ไขหัวข้อในการสอน"
+            />
+          </div>
+
+          {/* Balanced framed photo on right */}
+          {effectivePhotoUrl && (
+            <div className="flex-[0.82] h-[82%] min-w-0">
+              <NaturalImageFrame
+                src={effectivePhotoUrl}
+                alt={cleanTitleValue}
+                lightFrame={!canvasDark}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 2. HERO 3-CARDS (Outcomes & 3-Point Concepts — Tall Cards with Per-Card Contextual Images)
+  // =========================================================================
+  if (layout === 'hero-3cards') {
+    const isOutcomes = slide.slideRole === 'outcomes';
+    const items = [0, 1, 2].map((idx) => {
+      const raw =
+        slide.bulletPoints[idx] ||
+        (isOutcomes
+          ? `ประยุกต์ใช้ความรู้เรื่อง${cleanTeachingTopic}ในงานจริงได้`
+          : `ประเด็นที่ ${idx + 1}: ระบุรายละเอียดสั้นกระชับ`);
+      return splitCardText(raw, `ประเด็นที่ ${idx + 1}`, isOutcomes);
+    });
+    const cardUrls = [0, 1, 2].map((idx) => (slide.cardImages?.[idx]?.url || '').trim());
+    const hasPerCardImages = cardUrls.some(Boolean);
+    const bodyDark = bgStyle.isDarkCanvas;
+
+    if (hasPerCardImages) {
+      return (
+        <div
+          className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-800 shadow-sm relative flex flex-col select-text"
+          style={{ fontFamily: fontCss }}
+        >
+          <SlideBackgroundLayer bgStyle={bgStyle} defaultDark={false} />
+          {spuCornerBadge(HEADER_IS_DARK)}
+          {pageNumberBadge(bodyDark)}
+
+          <div
+            className={`relative z-10 px-7 sm:px-9 py-3.5 shrink-0 ${headerSafePadCls}`}
+            style={{ backgroundColor: HEADER_BG, ...headerBandBorderStyle }}
+          >
+            <AutoWrapTextarea
+              minRows={1}
+              value={
+                isOutcomes && /ผลลัพธ์การเรียนรู้|เรียนวิชานี้แล้วได้อะไร/i.test(cleanTitleValue)
+                  ? 'เมื่อเรียนสไลด์นี้จบแล้ว ผู้เรียนทำอะไรได้บ้าง?'
+                  : cleanTitleValue
+              }
+              onChange={(val) => onUpdateSlide({ title: val })}
+              className={`text-xl sm:text-2xl lg:text-[28px] font-extrabold leading-tight ${
+                HEADER_IS_DARK ? darkInlineInputCls : lightInlineInputCls
+              }`}
+              style={{ color: HEADER_TEXT }}
+            />
+          </div>
+
+          <div className="relative z-10 flex-1 min-h-0 px-6 sm:px-8 py-4 sm:py-5 grid grid-cols-3 gap-4 sm:gap-5">
+            {items.map((item, idx) => {
+              const cardImgUrl = cardUrls[idx];
+              const showCardImg = Boolean(cardImgUrl) && hasSparseCardText(item.heading, item.body, 210);
               return (
-                <CanvasImageSlot
+                <div
                   key={idx}
-                  src={item.url}
-                  alt={item.caption || `ภาพประกอบที่ ${idx + 1}`}
-                  caption={item.caption}
-                  credit={item.credit}
-                  fallbackPrompt={idx === 0 ? slide.aiImagePrompt : `ภาพประกอบที่ ${idx + 1} (${topicTitle || slide.title})`}
-                  fallbackKeywords={slide.cc0SearchKeywords || slide.imageKeywords}
-                  isDark={isDark}
-                  surfaceBg={isDark ? '#1E293B' : isPastel ? pStyle.bg : surfaceBg}
-                  accentHex={isPastel ? pStyle.badge : theme.primaryHex}
-                  onCaptionChange={(val) => updateGalleryCaption(idx, val)}
-                  className="h-full min-h-0"
-                />
+                  className={`min-w-0 h-full flex flex-col justify-between gap-2.5 rounded-2xl p-4 border shadow-sm overflow-hidden ${CARD_TRANSLUCENT_CLS}`}
+                  style={getSurfaceCardStyle(bodyDark)}
+                >
+                  <div className="flex flex-col gap-2 shrink-0">
+                    <div
+                      className="w-10 h-1 rounded-full"
+                      style={{ backgroundColor: bodyDark ? GOLD : PRIMARY }}
+                    />
+                    {item.heading ? (
+                      <>
+                        <input
+                          type="text"
+                          value={`${idx + 1}. ${item.heading.replace(/^\d+\.\s*/, '')}`}
+                          onChange={(e) =>
+                            updateBulletAt(
+                              idx,
+                              combineCardText(e.target.value.replace(/^\d+\.\s*/, ''), item.body),
+                              3
+                            )
+                          }
+                          className={`w-full text-sm sm:text-base font-extrabold leading-snug ${
+                            bodyDark ? darkInlineInputCls : lightInlineInputCls
+                          }`}
+                          style={{ color: bodyDark ? GOLD : PRIMARY }}
+                        />
+                        <AutoWrapTextarea
+                          minRows={2}
+                          value={item.body}
+                          onChange={(val) =>
+                            updateBulletAt(idx, combineCardText(item.heading, val), 3)
+                          }
+                          className={`text-xs sm:text-[15px] font-bold leading-snug ${
+                            bodyDark ? darkInlineInputCls : lightInlineInputCls
+                          }`}
+                          style={{ color: bodyDark ? '#F8FAFC' : '#111827' }}
+                        />
+                      </>
+                    ) : (
+                      <AutoWrapTextarea
+                        minRows={2}
+                        value={`${idx + 1}. ${item.body.replace(/^\d+\.\s*/, '')}`}
+                        onChange={(val) =>
+                          updateBulletAt(idx, val.replace(/^\d+\.\s*/, ''), 3)
+                        }
+                        className={`text-xs sm:text-[16px] font-extrabold leading-snug ${
+                          bodyDark ? darkInlineInputCls : lightInlineInputCls
+                        }`}
+                        style={{ color: bodyDark ? '#F8FAFC' : '#111827' }}
+                      />
+                    )}
+                  </div>
+
+                  {showCardImg && (
+                    <div className="flex-1 min-h-0 w-full flex items-end justify-center pt-1">
+                      <CardInlineIllustration
+                        src={cardImgUrl}
+                        alt={item.heading || item.body}
+                        className="w-full h-full max-h-[150px] sm:max-h-[185px]"
+                        imgClassName="shadow-sm border border-slate-200/70"
+                      />
+                    </div>
+                  )}
+                </div>
               );
             })}
           </div>
-          {renderFooter()}
         </div>
-      )}
+      );
+    }
 
-      {/* 8. COMPARISON TABLE / TWO-COLUMN PROS & CONS (ตารางเปรียบเทียบ 2 ฝั่ง) */}
-      {layout === 'comparison-table' && (
-        <div className="w-full h-full flex flex-col">
-          {renderHeader()}
-          {(() => {
-            const comp = getComparisonData();
-            const updateHeader = (side: 0 | 1, val: string) => {
-              const nextHeaders = [comp.leftHeader, comp.rightHeader];
-              nextHeaders[side] = val;
-              onUpdateSlide({ tableHeaders: nextHeaders, tableRows: comp.rows });
-            };
-            const updateCell = (rIdx: number, cIdx: 0 | 1, val: string) => {
-              const nextRows = comp.rows.map((r) => [...r]);
-              nextRows[rIdx][cIdx] = val;
-              onUpdateSlide({
-                tableHeaders: [comp.leftHeader, comp.rightHeader],
-                tableRows: nextRows,
-              });
-            };
-            const leftPanelBg = comp.isQaSlide
-              ? isDark
-                ? '#0C2D48'
-                : isPastel
-                  ? '#E0F2FE'
-                  : '#F0F9FF'
-              : isDark
-                ? '#064E3B'
-                : isPastel
-                  ? '#D1FAE5'
-                  : '#ECFDF5';
-            const leftPanelBorder = comp.isQaSlide
-              ? isDark
-                ? '#0284C7'
-                : '#7DD3FC'
-              : isDark
-                ? '#059669'
-                : '#6EE7B7';
-            const leftHeaderColor = comp.isQaSlide
-              ? isDark
-                ? '#7DD3FC'
-                : '#0369A1'
-              : isDark
-                ? '#6EE7B7'
-                : '#047857';
-            const rightPanelBg = comp.isQaSlide
-              ? isDark
-                ? '#064E3B'
-                : isPastel
-                  ? '#D1FAE5'
-                  : '#ECFDF5'
-              : isDark
-                ? '#4C1D3D'
-                : isPastel
-                  ? '#FCE7F3'
-                  : '#FFF1F2';
-            const rightPanelBorder = comp.isQaSlide
-              ? isDark
-                ? '#059669'
-                : '#6EE7B7'
-              : isDark
-                ? '#DB2777'
-                : '#FDA4AF';
-            const rightHeaderColor = comp.isQaSlide
-              ? isDark
-                ? '#6EE7B7'
-                : '#047857'
-              : isDark
-                ? '#F9A8D4'
-                : '#BE123C';
+    const legacyDark = hasCustomBackdrop ? bgStyle.isDarkCanvas : true;
+    return (
+      <div
+        className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-800 shadow-sm relative flex flex-col justify-between select-text"
+        style={{ fontFamily: fontCss }}
+      >
+        <SlideBackgroundLayer bgStyle={bgStyle} defaultDark={true} />
+        {spuCornerBadge(HEADER_IS_DARK)}
+        {pageNumberBadge(bodyDark)}
 
-            return (
-              <div className="flex-1 min-h-0 grid grid-cols-2 gap-4 px-6 py-4 overflow-hidden">
-                {/* Left Side: Questions or Pros */}
-                <div
-                  className="rounded-xl border p-4 flex flex-col gap-2.5 overflow-hidden"
-                  style={{
-                    backgroundColor: leftPanelBg,
-                    borderColor: leftPanelBorder,
-                  }}
-                >
-                  <input
-                    type="text"
-                    value={comp.leftHeader}
-                    onChange={(e) => updateHeader(0, e.target.value)}
-                    className={`w-full text-sm sm:text-base font-bold ${inlineInputCls}`}
-                    style={{ color: leftHeaderColor }}
-                  />
-                  <div className="space-y-2 flex-1 overflow-hidden">
-                    {comp.rows.map((row, rIdx) => (
-                      <div key={rIdx} className="flex items-start gap-2">
-                        <span
-                          className="text-[11px] font-bold mt-0.5 shrink-0"
-                          style={{ color: leftHeaderColor }}
-                        >
-                          {comp.isQaSlide ? `Q${rIdx + 1}` : '+'}
-                        </span>
-                        <textarea
-                          rows={2}
-                          value={row[0] || ''}
-                          onChange={(e) => updateCell(rIdx, 0, e.target.value)}
-                          className={`w-full resize-none text-xs sm:text-[13px] leading-snug ${inlineInputCls}`}
-                          style={{ color: isDark ? '#F0F9FF' : '#0F172A' }}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Right Side: Answers or Cons */}
-                <div
-                  className="rounded-xl border p-4 flex flex-col gap-2.5 overflow-hidden"
-                  style={{
-                    backgroundColor: rightPanelBg,
-                    borderColor: rightPanelBorder,
-                  }}
-                >
-                  <input
-                    type="text"
-                    value={comp.rightHeader}
-                    onChange={(e) => updateHeader(1, e.target.value)}
-                    className={`w-full text-sm sm:text-base font-bold ${inlineInputCls}`}
-                    style={{ color: rightHeaderColor }}
-                  />
-                  <div className="space-y-2 flex-1 overflow-hidden">
-                    {comp.rows.map((row, rIdx) => (
-                      <div key={rIdx} className="flex items-start gap-2">
-                        <span
-                          className="text-[11px] font-bold mt-0.5 shrink-0"
-                          style={{ color: rightHeaderColor }}
-                        >
-                          {comp.isQaSlide ? `A${rIdx + 1}` : '−'}
-                        </span>
-                        <textarea
-                          rows={2}
-                          value={row[1] || ''}
-                          onChange={(e) => updateCell(rIdx, 1, e.target.value)}
-                          className={`w-full resize-none text-xs sm:text-[13px] leading-snug ${inlineInputCls}`}
-                          style={{ color: isDark ? '#ECFDF5' : '#0F172A' }}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            );
-          })()}
-          {renderFooter()}
+        <div
+          className={`relative z-10 px-7 sm:px-9 py-3.5 shrink-0 ${headerSafePadCls}`}
+          style={{ backgroundColor: HEADER_BG, ...headerBandBorderStyle }}
+        >
+          <AutoWrapTextarea
+            minRows={1}
+            value={
+              isOutcomes && /ผลลัพธ์การเรียนรู้|เรียนวิชานี้แล้วได้อะไร/i.test(cleanTitleValue)
+                ? 'เมื่อเรียนสไลด์นี้จบแล้ว ผู้เรียนทำอะไรได้บ้าง?'
+                : cleanTitleValue
+            }
+            onChange={(val) => onUpdateSlide({ title: val })}
+            className={`text-xl sm:text-2xl lg:text-[28px] font-extrabold leading-tight ${
+              HEADER_IS_DARK ? darkInlineInputCls : lightInlineInputCls
+            }`}
+            style={{ color: HEADER_TEXT }}
+          />
         </div>
-      )}
 
-      {/* 9. QUOTE / KEY TAKEAWAY (คำคมหรือข้อสรุปสำคัญ) */}
-      {layout === 'quote-takeaway' && (
-        <div className="w-full h-full flex flex-col">
-          {renderHeader()}
-          <div className="flex-1 min-h-0 px-8 sm:px-12 py-5 flex items-center justify-center overflow-hidden">
+        {effectivePhotoUrl && (
+          <div className="relative z-10 px-7 sm:px-9 py-2.5 flex-1 min-h-0 flex items-center justify-center">
+            <div className="w-[62%] h-full max-h-full">
+              <NaturalImageFrame
+                src={effectivePhotoUrl}
+                alt={cleanTitleValue}
+                lightFrame={!legacyDark}
+              />
+            </div>
+          </div>
+        )}
+
+        <div
+          className="relative z-10 px-6 sm:px-8 py-4 shrink-0 grid grid-cols-3 gap-4 sm:gap-5"
+          style={
+            !hasCustomBackdrop && bgStyle.patternId === 'none'
+              ? { backgroundColor: bgStyle.baseBgHex }
+              : undefined
+          }
+        >
+          {items.map((item, idx) => (
             <div
-              className="w-full max-w-2xl rounded-2xl border p-6 sm:p-8 text-center flex flex-col items-center gap-3"
-              style={{
-                background: isDark
-                  ? 'linear-gradient(135deg, #1E293B 0%, #0F172A 100%)'
-                  : isPastel
-                    ? 'linear-gradient(120deg, #E0F2FE 0%, #D1FAE5 55%, #FCE7F3 100%)'
-                    : surfaceBg,
-                borderColor: isDark ? '#38BDF8' : isPastel ? '#7DD3FC' : cardBorder,
-              }}
+              key={idx}
+              className={`min-w-0 flex flex-col gap-1.5 rounded-xl p-3 border shadow-sm ${CARD_TRANSLUCENT_CLS}`}
+              style={getSurfaceCardStyle(bodyDark)}
             >
-              <Quote
-                className="w-7 h-7 opacity-80"
-                style={{ color: isDark ? '#FBBF24' : theme.accentHex }}
+              <div className="flex items-center gap-2">
+                <span
+                  className="w-6 h-6 rounded-md text-xs font-extrabold text-white flex items-center justify-center shrink-0"
+                  style={{ backgroundColor: PRIMARY }}
+                >
+                  {idx + 1}
+                </span>
+                {item.heading ? (
+                  <input
+                    type="text"
+                    value={item.heading}
+                    onChange={(e) =>
+                      updateBulletAt(idx, combineCardText(e.target.value, item.body), 3)
+                    }
+                    className={`w-full text-sm sm:text-base font-extrabold leading-snug ${
+                      bodyDark ? darkInlineInputCls : lightInlineInputCls
+                    }`}
+                    style={{ color: bodyDark ? GOLD : PRIMARY }}
+                  />
+                ) : (
+                  <div
+                    className="w-8 h-1 rounded-full"
+                    style={{ backgroundColor: bodyDark ? GOLD : PRIMARY }}
+                  />
+                )}
+              </div>
+              <AutoWrapTextarea
+                minRows={2}
+                value={item.body}
+                onChange={(val) =>
+                  updateBulletAt(idx, item.heading ? combineCardText(item.heading, val) : val, 3)
+                }
+                className={`text-xs sm:text-[15px] font-bold leading-snug ${
+                  bodyDark ? darkInlineInputCls : lightInlineInputCls
+                }`}
+                style={{ color: bodyDark ? '#F8FAFC' : '#111827' }}
               />
-              <textarea
-                rows={3}
-                value={slide.quoteText ?? slide.bulletPoints[0] ?? slide.title}
-                onChange={(e) => onUpdateSlide({ quoteText: e.target.value })}
-                placeholder="คลิกพิมพ์ข้อความสรุปใจความสำคัญหรือคำคม..."
-                className={`w-full resize-none text-center text-base sm:text-2xl font-semibold leading-snug ${inlineInputCls}`}
-                style={{ color: isDark ? '#FFFFFF' : '#0F172A' }}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 3. FOUR-COLUMN GRID (2x2 Spacious Bold Cards + Contextual Image in Spare Bottom-Right Space)
+  // =========================================================================
+  if (layout === 'four-col-grid') {
+    const items = [0, 1, 2, 3].map((idx) => {
+      const raw = slide.bulletPoints[idx] || `มิติที่ ${idx + 1}: สรุปรายละเอียดสั้นกระชับ`;
+      return splitCardText(raw, `มิติที่ ${idx + 1}`);
+    });
+    const bodyDark = bgStyle.isDarkCanvas;
+
+    return (
+      <div
+        className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-800 shadow-sm relative flex flex-col select-text"
+        style={{ fontFamily: fontCss }}
+      >
+        <SlideBackgroundLayer bgStyle={bgStyle} defaultDark={false} />
+        {spuCornerBadge(HEADER_IS_DARK)}
+        {pageNumberBadge(bodyDark)}
+
+        <div
+          className={`relative z-10 px-7 sm:px-9 py-3.5 shrink-0 ${headerSafePadCls}`}
+          style={{ backgroundColor: HEADER_BG, ...headerBandBorderStyle }}
+        >
+          <AutoWrapTextarea
+            minRows={1}
+            value={cleanTitleValue}
+            onChange={(val) => onUpdateSlide({ title: val })}
+            className={`text-xl sm:text-2xl lg:text-[28px] font-extrabold leading-tight ${
+              HEADER_IS_DARK ? darkInlineInputCls : lightInlineInputCls
+            }`}
+            style={{ color: HEADER_TEXT }}
+          />
+        </div>
+
+        <div className="relative z-10 flex-1 min-h-0 px-7 sm:px-9 py-4 sm:py-5 flex items-stretch">
+          <div className="w-full h-full grid grid-cols-2 grid-rows-2 gap-4">
+            {items.map((item, idx) => {
+              const accentColor =
+                idx % 2 === 0 ? (bodyDark ? GOLD : PRIMARY) : ACCENT;
+              const cardImgUrl = (slide.cardImages?.[idx]?.url || '').trim();
+              const showCardImg = Boolean(cardImgUrl) && hasSparseCardText(item.heading, item.body, 165);
+              return (
+                <div
+                  key={idx}
+                  className={`min-w-0 h-full flex flex-col justify-between gap-1.5 rounded-2xl p-3.5 sm:p-4 pl-4 border-l-[6px] shadow-sm border overflow-hidden ${CARD_TRANSLUCENT_CLS}`}
+                  style={{
+                    ...getSurfaceCardStyle(bodyDark),
+                    borderLeftColor: accentColor,
+                  }}
+                >
+                  <div className="flex flex-col gap-1 min-w-0 shrink-0">
+                    <input
+                      type="text"
+                      value={`${idx + 1}. ${item.heading.replace(/^\d+\.\s*/, '')}`}
+                      onChange={(e) =>
+                        updateBulletAt(
+                          idx,
+                          combineCardText(e.target.value.replace(/^\d+\.\s*/, ''), item.body),
+                          4
+                        )
+                      }
+                      className={`w-full text-sm sm:text-lg font-extrabold leading-snug ${
+                        bodyDark ? darkInlineInputCls : lightInlineInputCls
+                      }`}
+                      style={{ color: accentColor }}
+                    />
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <div className="flex-1 min-w-0">
+                        <AutoWrapTextarea
+                          minRows={1}
+                          value={item.body}
+                          onChange={(val) =>
+                            updateBulletAt(idx, combineCardText(item.heading, val), 4)
+                          }
+                          className={`text-xs sm:text-[15px] font-bold leading-snug ${
+                            bodyDark ? darkInlineInputCls : lightInlineInputCls
+                          }`}
+                          style={{ color: bodyDark ? '#F8FAFC' : '#111827' }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {showCardImg && (
+                    <div className="flex-1 min-h-0 w-full flex items-end justify-end pt-1">
+                      <CardInlineIllustration
+                        src={cardImgUrl}
+                        alt={item.heading}
+                        className="w-[42%] max-w-[148px] h-full max-h-[82px] sm:max-h-[96px] justify-end"
+                        imgClassName="border border-slate-200/70 shadow-xs"
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 4. COMPARISON TABLE / Q&A (Spacious Centered 2-Col Cards + Bold Fonts)
+  // =========================================================================
+  if (layout === 'comparison-table') {
+    const comp = getComparisonData();
+    const defaultDark = !comp.isQaSlide;
+    const bodyDark = hasCustomBackdrop ? bgStyle.isDarkCanvas : defaultDark;
+    const updateHeader = (side: 0 | 1, val: string) => {
+      const nextHeaders = [comp.leftHeader, comp.rightHeader];
+      nextHeaders[side] = val;
+      onUpdateSlide({ tableHeaders: nextHeaders, tableRows: comp.rows });
+    };
+    const updateCell = (rIdx: number, cIdx: 0 | 1, val: string) => {
+      const nextRows = comp.rows.map((r) => [...r]);
+      nextRows[rIdx][cIdx] = val;
+      onUpdateSlide({
+        tableHeaders: [comp.leftHeader, comp.rightHeader],
+        tableRows: nextRows,
+      });
+    };
+
+    return (
+      <div
+        className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-800 shadow-sm relative flex flex-col select-text"
+        style={{ fontFamily: fontCss }}
+      >
+        <SlideBackgroundLayer bgStyle={bgStyle} defaultDark={defaultDark} />
+        {spuCornerBadge(HEADER_IS_DARK)}
+        {pageNumberBadge(bodyDark)}
+
+        <div
+          className={`relative z-10 px-7 sm:px-9 py-3.5 shrink-0 ${headerSafePadCls}`}
+          style={{ backgroundColor: HEADER_BG, ...headerBandBorderStyle }}
+        >
+          <AutoWrapTextarea
+            minRows={1}
+            value={cleanTitleValue}
+            onChange={(val) => onUpdateSlide({ title: val })}
+            className={`text-xl sm:text-2xl lg:text-[28px] font-extrabold leading-tight ${
+              HEADER_IS_DARK ? darkInlineInputCls : lightInlineInputCls
+            }`}
+            style={{ color: HEADER_TEXT }}
+          />
+        </div>
+
+        <div className="relative z-10 flex-1 min-h-0 px-7 sm:px-9 py-4 flex items-stretch">
+          <div className="w-full h-full grid grid-cols-2 gap-5 sm:gap-6">
+            {[0, 1].map((side) => {
+              const cIdx = side as 0 | 1;
+              const colTitle = side === 0 ? comp.leftHeader : comp.rightHeader;
+              const colBodyJoined = comp.rows.map((r) => r[cIdx] || '').join(' ');
+              const colImgUrl = (slide.cardImages?.[side]?.url || (side === 1 ? effectivePhotoUrl : '')).trim();
+              const showColImg =
+                Boolean(colImgUrl) &&
+                !comp.isQaSlide &&
+                hasSparseCardText(colTitle, colBodyJoined, 240);
+              return (
+                <div
+                  key={side}
+                  className={`min-w-0 h-full flex flex-col justify-between gap-2.5 rounded-2xl p-5 border shadow-md overflow-hidden ${CARD_TRANSLUCENT_CLS}`}
+                  style={getSurfaceCardStyle(bodyDark)}
+                >
+                  <div className="flex flex-col gap-2 shrink-0">
+                    <div
+                      className="w-10 h-1 rounded-full shrink-0"
+                      style={{ backgroundColor: bodyDark ? GOLD : PRIMARY }}
+                    />
+                    <input
+                      type="text"
+                      value={colTitle}
+                      onChange={(e) => updateHeader(cIdx, e.target.value)}
+                      className={`w-full text-base sm:text-xl font-extrabold leading-snug ${
+                        bodyDark ? darkInlineInputCls : lightInlineInputCls
+                      }`}
+                      style={{ color: bodyDark ? GOLD : PRIMARY }}
+                    />
+                    <div className="space-y-2">
+                      {comp.rows.map((row, rIdx) => (
+                        <div key={rIdx} className="flex items-start gap-2">
+                          <span
+                            className="text-xs sm:text-sm font-extrabold shrink-0 pt-0.5"
+                            style={{ color: bodyDark ? GOLD : PRIMARY }}
+                          >
+                            {comp.isQaSlide ? (cIdx === 0 ? `Q${rIdx + 1}` : `A${rIdx + 1}`) : `${rIdx + 1}.`}
+                          </span>
+                          <AutoWrapTextarea
+                            minRows={1}
+                            value={row[cIdx] || ''}
+                            onChange={(val) => updateCell(rIdx, cIdx, val)}
+                            className={`text-xs sm:text-[15px] font-semibold leading-snug ${
+                              bodyDark ? darkInlineInputCls : lightInlineInputCls
+                            }`}
+                            style={{ color: bodyDark ? '#F8FAFC' : '#111827' }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  {showColImg && (
+                    <div className="flex-1 min-h-0 w-full flex items-end justify-center pt-1.5">
+                      <CardInlineIllustration
+                        src={colImgUrl}
+                        alt={colTitle}
+                        className="w-full h-full max-h-[110px] sm:max-h-[126px]"
+                        imgClassName="border border-white/15 shadow-sm"
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 5. TIMELINE / PROCESS STEPS (Bold Step Cards + Contextual Images)
+  // =========================================================================
+  if (layout === 'timeline-steps') {
+    const rawSteps = (
+      slide.bulletPoints.length > 0
+        ? slide.bulletPoints
+        : ['ขั้นที่ 1: กำหนดกรอบ', 'ขั้นที่ 2: ตรวจสอบข้อมูล', 'ขั้นที่ 3: ยืนยันข้อสรุป']
+    ).slice(0, 4);
+    const canvasDark = hasCustomBackdrop ? bgStyle.isDarkCanvas : true;
+
+    return (
+      <div
+        className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-800 shadow-sm relative flex flex-col justify-between select-text"
+        style={{ fontFamily: fontCss }}
+      >
+        <SlideBackgroundLayer bgStyle={bgStyle} defaultDark={true} />
+        {spuCornerBadge(canvasDark)}
+        {pageNumberBadge(canvasDark)}
+
+        <div className={`relative z-10 px-7 sm:px-9 pt-5 flex items-start justify-between gap-5 ${headerSafePadCls}`}>
+          <div className="flex-1 min-w-0 space-y-1.5">
+            <div
+              className="text-xs sm:text-sm font-bold"
+              style={{ color: canvasDark ? GOLD : PRIMARY }}
+            >
+              {cleanTeachingTopic}
+            </div>
+            <AutoWrapTextarea
+              minRows={1}
+              value={cleanTitleValue}
+              onChange={(val) => onUpdateSlide({ title: val })}
+              className={`text-xl sm:text-3xl font-extrabold leading-tight ${
+                canvasDark ? darkInlineInputCls : lightInlineInputCls
+              }`}
+              style={{ color: canvasDark ? '#FFFFFF' : '#0F172A' }}
+            />
+            <div
+              className="w-12 h-1 rounded-full"
+              style={{ backgroundColor: canvasDark ? GOLD : PRIMARY }}
+            />
+          </div>
+        </div>
+
+        <div className="relative z-10 px-7 sm:px-9 pb-5 pt-3 flex-1 min-h-0 flex items-stretch">
+          <div
+            className={`w-full h-full grid gap-3.5 sm:gap-4 ${
+              rawSteps.length === 4 ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'
+            }`}
+          >
+            {rawSteps.map((st, idx) => {
+              const parsed = splitCardText(st, `ขั้นที่ ${idx + 1}`);
+              const hasDistinctBody = parsed.body && parsed.body !== parsed.heading;
+              const stepImgUrl = (slide.cardImages?.[idx]?.url || '').trim();
+              const showStepImg =
+                Boolean(stepImgUrl) && hasSparseCardText(parsed.heading, parsed.body, 155);
+              return (
+                <div
+                  key={idx}
+                  className={`px-4 py-3.5 rounded-2xl border shadow-lg flex flex-col justify-between gap-2 overflow-hidden ${CARD_TRANSLUCENT_CLS}`}
+                  style={getSurfaceCardStyle(canvasDark)}
+                >
+                  <div className="flex flex-col gap-2 shrink-0">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="w-7 h-7 rounded-full text-xs sm:text-sm font-extrabold flex items-center justify-center shrink-0"
+                        style={{
+                          backgroundColor: canvasDark ? GOLD : PRIMARY,
+                          color: canvasDark ? '#161922' : '#FFFFFF',
+                        }}
+                      >
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      <div
+                        className="flex-1 h-0.5 rounded-full"
+                        style={{
+                          backgroundColor: canvasDark
+                            ? 'rgba(255,255,255,0.18)'
+                            : 'rgba(15,23,42,0.12)',
+                        }}
+                      />
+                    </div>
+                    <AutoWrapTextarea
+                      minRows={1}
+                      value={parsed.heading}
+                      onChange={(val) =>
+                        updateBulletAt(
+                          idx,
+                          hasDistinctBody ? combineCardText(val, parsed.body) : val,
+                          rawSteps.length
+                        )
+                      }
+                      className={`text-sm sm:text-base font-extrabold leading-snug ${
+                        canvasDark ? darkInlineInputCls : lightInlineInputCls
+                      }`}
+                      style={{ color: canvasDark ? '#FFFFFF' : PRIMARY }}
+                    />
+                    {hasDistinctBody && (
+                      <AutoWrapTextarea
+                        minRows={2}
+                        value={parsed.body}
+                        onChange={(val) =>
+                          updateBulletAt(idx, combineCardText(parsed.heading, val), rawSteps.length)
+                        }
+                        className={`text-xs sm:text-sm font-semibold leading-snug ${
+                          canvasDark ? darkInlineInputCls : lightInlineInputCls
+                        }`}
+                        style={{ color: canvasDark ? '#E2E8F0' : '#1E293B' }}
+                      />
+                    )}
+                  </div>
+
+                  {showStepImg && (
+                    <div className="flex-1 min-h-0 w-full flex items-end justify-center pt-1">
+                      <CardInlineIllustration
+                        src={stepImgUrl}
+                        alt={parsed.heading}
+                        className="w-full h-full max-h-[108px] sm:max-h-[124px]"
+                        imgClassName="border border-white/15"
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 6. VISUAL TOP + BOTTOM SUMMARY (Proportional Framed Photo + Bold Bottom Cards)
+  // =========================================================================
+  if (layout === 'visual-top-bottom') {
+    const items = (
+      slide.bulletPoints.length > 0
+        ? slide.bulletPoints
+        : ['ประเด็นที่ 1', 'ประเด็นที่ 2', 'ประเด็นที่ 3']
+    ).slice(0, 3);
+    const canvasDark = hasCustomBackdrop ? bgStyle.isDarkCanvas : true;
+    const bottomDark = bgStyle.isDarkCanvas;
+
+    return (
+      <div
+        className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-800 shadow-sm relative flex flex-col justify-between select-text"
+        style={{ fontFamily: fontCss }}
+      >
+        <SlideBackgroundLayer bgStyle={bgStyle} defaultDark={true} />
+        {spuCornerBadge(HEADER_IS_DARK)}
+        {pageNumberBadge(bottomDark)}
+
+        <div
+          className={`relative z-10 px-7 sm:px-9 py-3.5 shrink-0 ${headerSafePadCls}`}
+          style={{ backgroundColor: HEADER_BG, ...headerBandBorderStyle }}
+        >
+          <AutoWrapTextarea
+            minRows={1}
+            value={cleanTitleValue}
+            onChange={(val) => onUpdateSlide({ title: val })}
+            className={`text-xl sm:text-2xl lg:text-[28px] font-extrabold leading-tight ${
+              HEADER_IS_DARK ? darkInlineInputCls : lightInlineInputCls
+            }`}
+            style={{ color: HEADER_TEXT }}
+          />
+        </div>
+
+        {effectivePhotoUrl && (
+          <div className="relative z-10 flex-1 min-h-0 px-7 sm:px-9 py-2.5 flex items-center justify-center">
+            <div className="w-[62%] h-full">
+              <NaturalImageFrame
+                src={effectivePhotoUrl}
+                alt={cleanTitleValue}
+                lightFrame={!canvasDark}
               />
-              <div className="flex items-center justify-center gap-2 w-full max-w-md pt-1">
-                <Sparkles
-                  className="w-3.5 h-3.5 shrink-0"
-                  style={{ color: isDark ? '#38BDF8' : theme.primaryHex }}
-                />
+            </div>
+          </div>
+        )}
+
+        <div
+          className="relative z-10 px-6 sm:px-8 py-4 shrink-0 grid grid-cols-3 gap-4"
+          style={
+            !hasCustomBackdrop && bgStyle.patternId === 'none'
+              ? { backgroundColor: bgStyle.baseBgHex }
+              : undefined
+          }
+        >
+          {items.map((bp, idx) => (
+            <div
+              key={idx}
+              className={`rounded-xl p-3 border shadow-sm flex items-start gap-2.5 ${CARD_TRANSLUCENT_CLS}`}
+              style={getSurfaceCardStyle(bottomDark)}
+            >
+              <span
+                className="text-sm sm:text-base font-extrabold tabular-nums shrink-0"
+                style={{ color: bottomDark ? GOLD : PRIMARY }}
+              >
+                {String(idx + 1).padStart(2, '0')}
+              </span>
+              <AutoWrapTextarea
+                minRows={2}
+                value={sanitizeStage6SlideCopy(bp)}
+                onChange={(val) => updateBulletAt(idx, val, items.length)}
+                className={`text-xs sm:text-[15px] font-bold leading-snug ${
+                  bottomDark ? darkInlineInputCls : lightInlineInputCls
+                }`}
+                style={{ color: bottomDark ? '#F8FAFC' : '#111827' }}
+              />
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 7. BIG STAT / GOLD FOCAL CALLOUT (Centered Enlarged Stat Card + Proportional Framed Photo)
+  // =========================================================================
+  if (layout === 'big-stat') {
+    const focalValue = slide.bigStatValue || slide.bulletPoints[0] || '85%';
+    const focalDesc = sanitizeStage6SlideCopy(
+      slide.bigStatLabel || slide.bulletPoints[1] || 'ประเด็นสำคัญประจำหัวข้อนี้'
+    );
+    const canvasDark = hasCustomBackdrop ? bgStyle.isDarkCanvas : true;
+
+    return (
+      <div
+        className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-800 shadow-sm relative flex items-center select-text"
+        style={{ fontFamily: fontCss }}
+      >
+        <SlideBackgroundLayer bgStyle={bgStyle} defaultDark={true} />
+        {spuCornerBadge(canvasDark)}
+        {pageNumberBadge(canvasDark)}
+
+        <div className="relative z-10 w-full h-full px-7 sm:px-10 py-8 pt-14 flex items-center gap-6">
+          <div
+            className={`flex-[1.18] min-w-0 border rounded-2xl p-6 sm:p-7 shadow-xl flex flex-col justify-center gap-3 ${CARD_TRANSLUCENT_CLS}`}
+            style={getSurfaceCardStyle(canvasDark)}
+          >
+            <div
+              className="text-xs sm:text-sm font-bold"
+              style={{ color: canvasDark ? GOLD : PRIMARY }}
+            >
+              {cleanTeachingTopic}
+            </div>
+            <AutoWrapTextarea
+              minRows={1}
+              value={cleanTitleValue}
+              onChange={(val) => onUpdateSlide({ title: val })}
+              className={`text-xl sm:text-3xl font-extrabold leading-tight ${
+                canvasDark ? darkInlineInputCls : lightInlineInputCls
+              }`}
+              style={{ color: canvasDark ? '#FFFFFF' : '#0F172A' }}
+            />
+            <div
+              className="w-12 h-1 rounded-full shrink-0"
+              style={{ backgroundColor: canvasDark ? GOLD : PRIMARY }}
+            />
+
+            <div className="flex flex-wrap items-baseline gap-6 pt-1">
+              <input
+                type="text"
+                value={focalValue}
+                onChange={(e) => onUpdateSlide({ bigStatValue: e.target.value })}
+                className={`w-auto min-w-[110px] max-w-full text-3xl sm:text-5xl font-black tabular-nums leading-none ${
+                  canvasDark ? darkInlineInputCls : lightInlineInputCls
+                }`}
+                style={{ color: canvasDark ? GOLD : PRIMARY }}
+              />
+              {slide.bigStatValue2 && (
                 <input
                   type="text"
-                  value={slide.quoteAuthor ?? `ข้อสรุปสำคัญ · ${weekLabel}`}
-                  onChange={(e) => onUpdateSlide({ quoteAuthor: e.target.value })}
-                  className={`w-full text-center text-xs sm:text-sm font-medium ${inlineInputCls}`}
-                  style={{ color: mutedText }}
+                  value={slide.bigStatValue2}
+                  onChange={(e) => onUpdateSlide({ bigStatValue2: e.target.value })}
+                  className={`w-auto min-w-[90px] max-w-full text-2xl sm:text-4xl font-black tabular-nums leading-none ${
+                    canvasDark ? darkInlineInputCls : lightInlineInputCls
+                  }`}
+                  style={{ color: canvasDark ? '#FDE68A' : ACCENT }}
                 />
-              </div>
-            </div>
-          </div>
-          {renderFooter()}
-        </div>
-      )}
-
-      {/* 10. VISUAL TOP + TEXT BOTTOM (ภาพกว้างด้านบน - สรุปด้านล่าง) */}
-      {layout === 'visual-top-bottom' && (
-        <div className="w-full h-full flex flex-col">
-          {renderHeader()}
-          <div className="flex-1 min-h-0 px-6 py-3.5 flex flex-col gap-3 overflow-hidden">
-            <div className="h-[54%] min-h-0">
-              <CanvasImageSlot
-                src={slide.imageUrl}
-                alt={slide.imageCaption || slide.title}
-                caption={slide.imageCaption}
-                credit={slide.imageCredit}
-                videoUrl={slide.videoUrl}
-                videoTitle={slide.videoTitle}
-                videoStartTime={slide.videoStartTime}
-                mediaDisplayMode={slide.mediaDisplayMode}
-                onToggleMediaMode={(mode) => onUpdateSlide({ mediaDisplayMode: mode })}
-                fallbackPrompt={slide.aiImagePrompt}
-                fallbackKeywords={slide.cc0SearchKeywords || slide.imageKeywords}
-                isDark={isDark}
-                surfaceBg={isPastel ? '#E0F2FE' : surfaceBg}
-                accentHex={theme.primaryHex}
-                onCaptionChange={(val) => onUpdateSlide({ imageCaption: val })}
-                className="w-full h-full"
-              />
+              )}
             </div>
 
-            <div className="flex-1 min-h-0 grid grid-cols-3 gap-3 items-stretch">
-              {[0, 1, 2].map((idx) => {
-                const bp = slide.bulletPoints[idx] || `จุดสรุปสำคัญที่ ${idx + 1}`;
-                const pStyle = pastelCards[idx % 3];
-                return (
-                  <div
+            <AutoWrapTextarea
+              minRows={1}
+              value={focalDesc}
+              onChange={(val) => onUpdateSlide({ bigStatLabel: val })}
+              className={`text-sm sm:text-lg font-bold leading-snug ${
+                canvasDark ? darkInlineInputCls : lightInlineInputCls
+              }`}
+              style={{ color: canvasDark ? '#FFFFFF' : '#0F172A' }}
+            />
+
+            {slide.bulletPoints.length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                {slide.bulletPoints.slice(0, 2).map((bp, idx) => (
+                  <AutoWrapTextarea
                     key={idx}
-                    className="rounded-xl border px-3 py-2 flex flex-col gap-1 overflow-hidden"
-                    style={{
-                      backgroundColor: isDark ? '#1E293B' : isPastel ? pStyle.bg : surfaceBg,
-                      borderColor: isDark ? '#334155' : isPastel ? pStyle.border : cardBorder,
-                    }}
-                  >
-                    <div
-                      className="text-[10px] font-bold"
-                      style={{ color: isPastel ? pStyle.label : theme.accentHex }}
-                    >
-                      จุดเน้นที่ {idx + 1}
-                    </div>
-                    <textarea
-                      rows={2}
-                      value={bp}
-                      onChange={(e) => updateBulletAt(idx, e.target.value, 3)}
-                      className={`w-full flex-1 resize-none text-xs leading-snug ${inlineInputCls}`}
-                      style={{ color: primaryText }}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-          {renderFooter()}
-        </div>
-      )}
-      </div>
-
-      {/* Inline Slide Video Overlay Player (for text-focused layouts with attached video) */}
-      {videoModalOpen && parsedSlideVideo && (
-        <div className="absolute inset-0 z-30 bg-slate-950/90 backdrop-blur-xs p-4 flex flex-col gap-2">
-          <div className="flex items-center justify-between text-white text-xs">
-            <div className="flex items-center gap-2 min-w-0">
-              <Video className="w-4 h-4 text-rose-400 shrink-0" />
-              <span className="font-bold truncate">
-                {slide.videoTitle || parsedSlideVideo.providerLabel}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setVideoModalOpen(false)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white/15 hover:bg-white/25 text-white text-[11px] font-semibold cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-              <span>ปิดวิดีโอ</span>
-            </button>
-          </div>
-          <div className="flex-1 min-h-0 rounded-lg overflow-hidden bg-black flex items-center justify-center">
-            {parsedSlideVideo.embedUrl ? (
-              <iframe
-                src={parsedSlideVideo.embedUrl}
-                title={slide.videoTitle || slide.title}
-                className="w-full h-full border-0"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowFullScreen
-              />
-            ) : parsedSlideVideo.directVideoUrl ? (
-              <video
-                src={parsedSlideVideo.directVideoUrl}
-                controls
-                autoPlay
-                playsInline
-                className="w-full h-full object-contain bg-black"
-              />
-            ) : (
-              <a
-                href={parsedSlideVideo.originalUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-bold hover:bg-rose-700"
-              >
-                <ExternalLink className="w-4 h-4" />
-                <span>เปิดดูวิดีโอภายนอก</span>
-              </a>
+                    minRows={1}
+                    value={sanitizeStage6SlideCopy(bp)}
+                    onChange={(val) => updateBulletAt(idx, val, 2)}
+                    className={`text-xs sm:text-[15px] font-semibold leading-snug ${
+                      canvasDark ? darkInlineInputCls : lightInlineInputCls
+                    }`}
+                    style={{ color: canvasDark ? '#E2E8F0' : '#334155' }}
+                  />
+                ))}
+              </div>
             )}
           </div>
+
+          {effectivePhotoUrl && (
+            <div className="flex-[0.82] h-[82%] min-w-0">
+              <NaturalImageFrame
+                src={effectivePhotoUrl}
+                alt={cleanTitleValue}
+                lightFrame={!canvasDark}
+              />
+            </div>
+          )}
         </div>
-      )}
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 8. IMAGE GALLERY (Clean Framed Natural-Ratio Photos, ZERO Captions Underneath)
+  // =========================================================================
+  if (layout === 'grid-gallery') {
+    const gallery = getGalleryItems();
+    const canvasDark = hasCustomBackdrop ? bgStyle.isDarkCanvas : true;
+    return (
+      <div
+        className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-800 shadow-sm relative flex flex-col select-text"
+        style={{ fontFamily: fontCss }}
+      >
+        <SlideBackgroundLayer bgStyle={bgStyle} defaultDark={true} />
+        {spuCornerBadge(HEADER_IS_DARK)}
+        {pageNumberBadge(canvasDark)}
+
+        <div
+          className={`relative z-10 px-7 sm:px-9 py-3.5 shrink-0 ${headerSafePadCls}`}
+          style={{ backgroundColor: HEADER_BG, ...headerBandBorderStyle }}
+        >
+          <AutoWrapTextarea
+            minRows={1}
+            value={cleanTitleValue}
+            onChange={(val) => onUpdateSlide({ title: val })}
+            className={`text-xl sm:text-2xl lg:text-[28px] font-extrabold leading-tight ${
+              HEADER_IS_DARK ? darkInlineInputCls : lightInlineInputCls
+            }`}
+            style={{ color: HEADER_TEXT }}
+          />
+        </div>
+
+        <div className="relative z-10 flex-1 min-h-0 px-7 sm:px-9 py-5 grid grid-cols-3 gap-4 overflow-hidden">
+          {gallery.map((item, idx) => (
+            <NaturalImageFrame
+              key={idx}
+              src={item.url}
+              alt={cleanTitleValue || `ภาพประกอบที่ ${idx + 1}`}
+              lightFrame={!canvasDark}
+            />
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 9. QUOTE / KEY TAKEAWAY (Enlarged Centered Quote Card + Proportional Framed Photo)
+  // =========================================================================
+  if (layout === 'quote-takeaway') {
+    const summaryPoints = slide.bulletPoints.slice(0, 3);
+    const canvasDark = hasCustomBackdrop ? bgStyle.isDarkCanvas : true;
+    return (
+      <div
+        className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-800 shadow-sm relative flex items-center select-text"
+        style={{ fontFamily: fontCss }}
+      >
+        <SlideBackgroundLayer bgStyle={bgStyle} defaultDark={true} />
+        {spuCornerBadge(canvasDark)}
+        {pageNumberBadge(canvasDark)}
+
+        <div className="relative z-10 w-full h-full px-7 sm:px-10 py-8 pt-14 flex items-center gap-6">
+          <div
+            className={`flex-[1.18] min-w-0 border border-l-4 rounded-2xl p-6 sm:p-8 shadow-xl flex flex-col justify-center gap-3.5 ${CARD_TRANSLUCENT_CLS}`}
+            style={{
+              ...getSurfaceCardStyle(canvasDark),
+              borderLeftColor: canvasDark ? GOLD : PRIMARY,
+            }}
+          >
+            <AutoWrapTextarea
+              minRows={1}
+              value={cleanTitleValue}
+              onChange={(val) => onUpdateSlide({ title: val })}
+              className={`text-xl sm:text-3xl font-extrabold leading-tight ${
+                canvasDark ? darkInlineInputCls : lightInlineInputCls
+              }`}
+              style={{ color: canvasDark ? '#FFFFFF' : '#0F172A' }}
+            />
+            <div
+              className="w-12 h-1 rounded-full shrink-0"
+              style={{ backgroundColor: canvasDark ? GOLD : PRIMARY }}
+            />
+
+            {slide.quoteText ? (
+              <AutoWrapTextarea
+                minRows={2}
+                value={sanitizeStage6SlideCopy(slide.quoteText)}
+                onChange={(val) => onUpdateSlide({ quoteText: val })}
+                className={`text-base sm:text-2xl font-extrabold leading-snug ${
+                  canvasDark ? darkInlineInputCls : lightInlineInputCls
+                }`}
+                style={{ color: canvasDark ? GOLD : PRIMARY }}
+              />
+            ) : (
+              <div className="space-y-2.5">
+                {summaryPoints.map((bp, idx) => (
+                  <div key={idx} className="flex items-start gap-3">
+                    <span
+                      className="text-sm sm:text-lg font-extrabold tabular-nums shrink-0 leading-snug"
+                      style={{ color: canvasDark ? GOLD : PRIMARY }}
+                    >
+                      {String(idx + 1).padStart(2, '0')}
+                    </span>
+                    <AutoWrapTextarea
+                      minRows={1}
+                      value={sanitizeStage6SlideCopy(bp)}
+                      onChange={(val) => updateBulletAt(idx, val, summaryPoints.length)}
+                      className={`text-xs sm:text-base font-bold leading-snug ${
+                        canvasDark ? darkInlineInputCls : lightInlineInputCls
+                      }`}
+                      style={{ color: canvasDark ? '#FFFFFF' : '#0F172A' }}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {effectivePhotoUrl && (
+            <div className="flex-[0.82] h-[82%] min-w-0">
+              <NaturalImageFrame
+                src={effectivePhotoUrl}
+                alt={cleanTitleValue}
+                lightFrame={!canvasDark}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 10. SPLIT LEFT/RIGHT — ENLARGED CENTERED TEXT CARD + PROPORTIONAL FRAMED PHOTO
+  // =========================================================================
+  const imageOnLeft = slide.splitDirection === 'image-left';
+  const bullets = (
+    slide.bulletPoints.length > 0
+      ? slide.bulletPoints
+      : ['สรุปแนวคิดสำคัญประจำหัวข้อนี้', 'ประเด็นสำคัญที่ควรตรวจสอบก่อนตัดสินใจ']
+  ).slice(0, 4);
+  const canvasDark = hasCustomBackdrop ? bgStyle.isDarkCanvas : true;
+
+  const kickerLabel =
+    slide.slideRole === 'case-study'
+      ? 'กรณีศึกษา'
+      : slide.slideRole === 'review'
+        ? 'สรุปทบทวน'
+        : slide.slideRole === 'summary'
+          ? 'สรุปประเด็นสำคัญ (จำง่าย)'
+          : cleanTeachingTopic;
+
+  const textCardEl = (
+    <div
+      className={`flex-[1.22] min-w-0 border border-t-4 rounded-2xl p-6 sm:p-7 shadow-xl flex flex-col justify-center gap-3 ${CARD_TRANSLUCENT_CLS}`}
+      style={{
+        ...getSurfaceCardStyle(canvasDark),
+        borderTopColor: canvasDark ? GOLD : PRIMARY,
+      }}
+    >
+      <div
+        className="text-xs sm:text-sm font-extrabold tracking-wide"
+        style={{ color: canvasDark ? GOLD : PRIMARY }}
+      >
+        {kickerLabel}
+      </div>
+      <AutoWrapTextarea
+        minRows={1}
+        value={cleanTitleValue}
+        onChange={(val) => onUpdateSlide({ title: val })}
+        className={`text-xl sm:text-3xl font-extrabold leading-tight ${
+          canvasDark ? darkInlineInputCls : lightInlineInputCls
+        }`}
+        style={{ color: canvasDark ? '#FFFFFF' : '#0F172A' }}
+        title="คลิกเพื่อแก้ไขหัวข้อสไลด์"
+      />
+      <div
+        className="w-12 h-1 rounded-full shrink-0"
+        style={{ backgroundColor: canvasDark ? GOLD : PRIMARY }}
+      />
+
+      <div className="space-y-2.5 pt-1">
+        {bullets.map((bp, idx) => (
+          <div key={idx} className="flex items-start gap-2.5">
+            <span
+              className="w-6 h-6 rounded-md text-xs font-extrabold flex items-center justify-center shrink-0 mt-0.5"
+              style={{
+                backgroundColor: canvasDark ? GOLD : PRIMARY,
+                color: canvasDark ? '#161922' : '#FFFFFF',
+              }}
+            >
+              {idx + 1}
+            </span>
+            <AutoWrapTextarea
+              minRows={1}
+              value={sanitizeStage6SlideCopy(bp)}
+              onChange={(val) => updateBulletAt(idx, val, bullets.length)}
+              className={`text-xs sm:text-[16px] font-bold leading-snug ${
+                canvasDark ? darkInlineInputCls : lightInlineInputCls
+              }`}
+              style={{ color: canvasDark ? '#F8FAFC' : '#111827' }}
+            />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
+  const imageFrameEl = effectivePhotoUrl ? (
+    <div className="flex-[0.78] h-[82%] min-w-0">
+      <NaturalImageFrame
+        src={effectivePhotoUrl}
+        alt={cleanTitleValue}
+        lightFrame={!canvasDark}
+      />
+    </div>
+  ) : null;
+
+  return (
+    <div
+      className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-800 shadow-sm relative flex items-center select-text"
+      style={{ fontFamily: fontCss }}
+    >
+      <SlideBackgroundLayer bgStyle={bgStyle} defaultDark={true} />
+      {spuCornerBadge(canvasDark)}
+      {pageNumberBadge(canvasDark)}
+
+      <div className="relative z-10 w-full h-full px-7 sm:px-10 py-8 pt-14 flex items-center gap-6">
+        {imageOnLeft ? (
+          <>
+            {imageFrameEl}
+            {textCardEl}
+          </>
+        ) : (
+          <>
+            {textCardEl}
+            {imageFrameEl}
+          </>
+        )}
+      </div>
     </div>
   );
 }
+

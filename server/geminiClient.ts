@@ -66,11 +66,13 @@ export function getGeminiClient(): GoogleGenAI {
   });
 }
 
-export const RESILIENT_MODEL_CASCADE: ReadonlyArray<{
+export interface ModelCascadeEntry {
   model: string;
   level: ThinkingLevel;
   label: string;
-}> = [
+}
+
+export const RESILIENT_MODEL_CASCADE: ReadonlyArray<ModelCascadeEntry> = [
   { model: 'gemini-4-hydrogen', level: ThinkingLevel.LOW, label: 'โมเดลหลัก' },
   { model: 'gemini-3.6-flash', level: ThinkingLevel.LOW, label: 'โมเดล Flash 3.6' },
   { model: 'gemini-3.5-flash', level: ThinkingLevel.LOW, label: 'โมเดล Flash 3.5' },
@@ -78,6 +80,30 @@ export const RESILIENT_MODEL_CASCADE: ReadonlyArray<{
   { model: 'gemini-3.1-flash-lite', level: ThinkingLevel.LOW, label: 'โมเดลสำรอง Flash Lite 3.1' },
   { model: 'gemini-3.8-flash', level: ThinkingLevel.LOW, label: 'โมเดล Flash 3.8' },
   { model: 'gemini-3.7-flash', level: ThinkingLevel.LOW, label: 'โมเดล Flash 3.7' },
+];
+
+// Dedicated Stage 6 model cascades that prioritize high-quota Free Tier models
+// (gemini-helium & gemini-3.5-flash-lite) and avoid hitting gemini-3.6-flash's 20 RPD Free Tier ceiling.
+export const STAGE6_SLIDE_MODEL_CASCADE: ReadonlyArray<ModelCascadeEntry> = [
+  { model: 'gemini-helium', level: ThinkingLevel.LOW, label: 'Gemini Helium (หลัก)' },
+  { model: 'gemini-3.5-flash-lite', level: ThinkingLevel.MINIMAL, label: 'Gemini Flash Lite 3.5' },
+  { model: 'gemini-4-hydrogen', level: ThinkingLevel.LOW, label: 'Gemini 4 Hydrogen' },
+  { model: 'gemini-3.1-flash-lite', level: ThinkingLevel.LOW, label: 'Gemini Flash Lite 3.1' },
+  { model: 'gemini-3.8-flash', level: ThinkingLevel.LOW, label: 'Gemini Flash 3.8' },
+  { model: 'gemini-3.7-flash', level: ThinkingLevel.LOW, label: 'Gemini Flash 3.7' },
+  { model: 'gemini-3.5-flash', level: ThinkingLevel.LOW, label: 'Gemini Flash 3.5' },
+  { model: 'gemini-3.6-flash', level: ThinkingLevel.LOW, label: 'Gemini Flash 3.6 (สำรอง)' },
+];
+
+export const STAGE6_READABILITY_MODEL_CASCADE: ReadonlyArray<ModelCascadeEntry> = [
+  { model: 'gemini-3.5-flash-lite', level: ThinkingLevel.MINIMAL, label: 'Gemini Flash Lite 3.5' },
+  { model: 'gemini-helium', level: ThinkingLevel.LOW, label: 'Gemini Helium' },
+  { model: 'gemini-3.1-flash-lite', level: ThinkingLevel.LOW, label: 'Gemini Flash Lite 3.1' },
+  { model: 'gemini-4-hydrogen', level: ThinkingLevel.LOW, label: 'Gemini 4 Hydrogen' },
+  { model: 'gemini-3.8-flash', level: ThinkingLevel.LOW, label: 'Gemini Flash 3.8' },
+  { model: 'gemini-3.7-flash', level: ThinkingLevel.LOW, label: 'Gemini Flash 3.7' },
+  { model: 'gemini-3.5-flash', level: ThinkingLevel.LOW, label: 'Gemini Flash 3.5' },
+  { model: 'gemini-3.6-flash', level: ThinkingLevel.LOW, label: 'Gemini Flash 3.6 (สำรอง)' },
 ];
 
 // Temporary in-memory cooldown per (model, search) so exhausted/overloaded models
@@ -149,15 +175,50 @@ export function isRetryableGeminiError(err: unknown): boolean {
   );
 }
 
+function isDailyQuotaExhaustedError(raw: string): boolean {
+  return (
+    raw.includes('PerDay') ||
+    raw.includes('per day') ||
+    raw.includes('GenerateRequestsPerDay') ||
+    raw.includes('free_tier_requests')
+  );
+}
+
+function parseRetryDelayMs(raw: string): number | null {
+  const hms = raw.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s/i);
+  if (hms) {
+    const hours = Number(hms[1] || 0);
+    const mins = Number(hms[2] || 0);
+    const secs = Number(hms[3] || 0);
+    const totalMs = Math.round((hours * 3600 + mins * 60 + secs) * 1000);
+    if (totalMs > 0) return totalMs;
+  }
+  const jsonDelay = raw.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+  if (jsonDelay) {
+    const secs = Number(jsonDelay[1] || 0);
+    if (secs > 0) return secs * 1000;
+  }
+  return null;
+}
+
 function recordModelFailureCooldown(model: string, enableSearch: boolean, err: unknown): void {
   const raw = getErrorRawMessage(err);
   const key = cooldownKey(model, enableSearch);
   if (raw.includes('404') || raw.includes('NOT_FOUND')) {
     modelCooldownUntil.set(key, Date.now() + 60 * 60 * 1000); // 1 hour for unsupported/deprecated model
   } else if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
-    modelCooldownUntil.set(key, Date.now() + 90 * 1000); // 90s for rate/quota limit
+    if (isDailyQuotaExhaustedError(raw)) {
+      const parsedMs = parseRetryDelayMs(raw);
+      // Skip daily-exhausted models for at least 30 minutes (up to 60 minutes) so we never keep hammering them
+      const cooldownMs = Math.min(60 * 60 * 1000, Math.max(30 * 60 * 1000, parsedMs || 45 * 60 * 1000));
+      modelCooldownUntil.set(key, Date.now() + cooldownMs);
+    } else {
+      modelCooldownUntil.set(key, Date.now() + 90 * 1000); // 90s for per-minute rate/quota burst
+    }
   } else if (raw.includes('503') || raw.includes('UNAVAILABLE') || raw.includes('high demand')) {
     modelCooldownUntil.set(key, Date.now() + 30 * 1000); // 30s for demand spike
+  } else if (raw.includes('ETIMEDOUT')) {
+    modelCooldownUntil.set(key, Date.now() + 45 * 1000); // 45s for slow/stalled model
   }
 }
 
@@ -170,6 +231,8 @@ export async function generateWithResilientFallback<T>(params: {
   onStage?: (stage: string) => void;
   logTag?: string;
   preferredThinkingLevel?: ThinkingLevel;
+  attemptTimeoutMs?: number;
+  modelCascade?: ReadonlyArray<ModelCascadeEntry>;
   parseResponse: (response: GenerateContentResponse) => T;
 }): Promise<T> {
   const {
@@ -181,8 +244,14 @@ export async function generateWithResilientFallback<T>(params: {
     onStage,
     logTag = 'gemini',
     preferredThinkingLevel,
+    attemptTimeoutMs,
+    modelCascade,
     parseResponse,
   } = params;
+
+  const activeCascade =
+    modelCascade && modelCascade.length > 0 ? modelCascade : RESILIENT_MODEL_CASCADE;
+  const usingCustomCascade = Boolean(modelCascade && modelCascade.length > 0);
 
   interface AttemptPlan {
     model: string;
@@ -196,7 +265,7 @@ export async function generateWithResilientFallback<T>(params: {
     const plans: AttemptPlan[] = [];
 
     if (useGoogleSearch) {
-      for (const item of RESILIENT_MODEL_CASCADE.slice(0, 4)) {
+      for (const item of activeCascade.slice(0, 4)) {
         if (!isModelInCooldown(item.model, true)) {
           plans.push({
             model: item.model,
@@ -209,9 +278,9 @@ export async function generateWithResilientFallback<T>(params: {
       }
     }
 
-    const healthyStandard = RESILIENT_MODEL_CASCADE.filter((item) => !isModelInCooldown(item.model, false));
-    const cooledStandard = RESILIENT_MODEL_CASCADE.filter((item) => isModelInCooldown(item.model, false));
-    const orderedStandard = healthyStandard.length > 0 ? healthyStandard : RESILIENT_MODEL_CASCADE;
+    const healthyStandard = activeCascade.filter((item) => !isModelInCooldown(item.model, false));
+    const cooledStandard = activeCascade.filter((item) => isModelInCooldown(item.model, false));
+    const orderedStandard = healthyStandard.length > 0 ? healthyStandard : activeCascade;
 
     orderedStandard.forEach((item, idx) => {
       plans.push({
@@ -226,9 +295,25 @@ export async function generateWithResilientFallback<T>(params: {
       });
     });
 
-    // If some models were skipped due to earlier cooldown, keep the top flash ones as a delayed final safety pass
-    if (healthyStandard.length > 0 && cooledStandard.length > 0) {
-      for (const item of RESILIENT_MODEL_CASCADE.slice(1, 5)) {
+    if (usingCustomCascade) {
+      // For custom cascades (Stage 6), never append legacy hardcoded gemini-3.6-flash retries
+      // that would re-trigger daily 20-RPD errors. Only try one brief retry on the top 2 healthy models.
+      const quickRetryModels = healthyStandard.slice(0, 2);
+      quickRetryModels.forEach((item, idx) => {
+        plans.push({
+          model: item.model,
+          level: preferredThinkingLevel ?? item.level,
+          enableSearch: false,
+          stageText:
+            idx === 0
+              ? `${stageLabel} (รอจังหวะเชื่อมต่อ ${item.label} ใหม่สักครู่)...`
+              : `${stageLabel} (ลองเชื่อมต่อ ${item.label} อีกครั้ง)...`,
+          delayAfterFailMs: idx === 0 ? 2200 : 0,
+        });
+      });
+    } else if (healthyStandard.length > 0 && cooledStandard.length > 0) {
+      // If some models were skipped due to earlier cooldown, keep the top flash ones as a delayed final safety pass
+      for (const item of activeCascade.slice(1, 5)) {
         if (isModelInCooldown(item.model, false)) {
           plans.push({
             model: item.model,
@@ -270,7 +355,7 @@ export async function generateWithResilientFallback<T>(params: {
     onStage?.(plan.stageText);
 
     const runSingle = async (includeThinking: boolean): Promise<T> => {
-      const response = await ai.models.generateContent({
+      const apiPromise = ai.models.generateContent({
         model: plan.model,
         contents,
         config: {
@@ -279,6 +364,30 @@ export async function generateWithResilientFallback<T>(params: {
           ...(plan.enableSearch ? { tools: [{ googleSearch: {} }] } : {}),
         },
       });
+      const response =
+        attemptTimeoutMs && attemptTimeoutMs > 0
+          ? await new Promise<GenerateContentResponse>((resolve, reject) => {
+              const timer = setTimeout(
+                () =>
+                  reject(
+                    new Error(
+                      `ETIMEDOUT: โมเดล ${plan.model} ใช้เวลาตอบกลับนานเกิน ${Math.round(attemptTimeoutMs / 1000)} วินาที`
+                    )
+                  ),
+                attemptTimeoutMs
+              );
+              apiPromise.then(
+                (val) => {
+                  clearTimeout(timer);
+                  resolve(val);
+                },
+                (err) => {
+                  clearTimeout(timer);
+                  reject(err);
+                }
+              );
+            })
+          : await apiPromise;
       return parseResponse(response);
     };
 
@@ -337,8 +446,21 @@ export function formatGeminiErrorMessage(err: unknown, fallbackMessage: string):
   if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || raw.includes('403')) {
     return 'API Key ไม่ถูกต้องหรือไม่มีสิทธิ์เข้าถึง กรุณาตรวจสอบ GEMINI_API_KEY ใน Settings > Secrets';
   }
-  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
-    return 'โควตาการใช้งาน Gemini API เต็มชั่วคราว กรุณารอสักครู่แล้วลองใหม่อีกครั้ง หรือตรวจสอบ API Key ใน Settings > Secrets';
+  if (
+    raw.includes('RESOURCE_EXHAUSTED') ||
+    raw.includes('429') ||
+    raw.toLowerCase().includes('quota')
+  ) {
+    if (isDailyQuotaExhaustedError(raw)) {
+      const retryMs = parseRetryDelayMs(raw);
+      const waitHint = retryMs
+        ? retryMs >= 3600 * 1000
+          ? `ประมาณ ${Math.ceil(retryMs / (60 * 1000))} นาที`
+          : `ประมาณ ${Math.max(1, Math.ceil(retryMs / (60 * 1000)))} นาที`
+        : 'สักครู่';
+      return `โควตาการใช้งาน Gemini API แบบฟรี (Free Tier) ประจำวันเต็มชั่วคราว ระบบได้ลองสลับโมเดลสำรองทั้งหมดแล้ว กรุณารอรีเซ็ตโควตา (${waitHint}) แล้วลองใหม่อีกครั้ง หรือเลือกใช้ API Key แบบเปิด Billing ในเมนู Settings > Secrets เพื่อเพิ่มโควตาการใช้งาน`;
+    }
+    return 'โควตาการใช้งาน Gemini API เต็มชั่วคราว กรุณารอสักครู่แล้วลองใหม่อีกครั้ง หรือเลือกใช้ API Key แบบเปิด Billing ในเมนู Settings > Secrets';
   }
   if (raw.includes('UNAVAILABLE') || raw.includes('503')) {
     return 'โมเดล AI กำลังมีผู้ใช้งานหนาแน่นชั่วคราว กรุณาลองใหม่อีกครั้งในอีกสักครู่';

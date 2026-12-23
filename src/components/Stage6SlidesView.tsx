@@ -13,7 +13,6 @@ import {
   Clock,
   Cloud,
   CloudUpload,
-  Code2,
   Columns2,
   Copy,
   Download,
@@ -25,6 +24,7 @@ import {
   Image as ImageIcon,
   LayoutGrid,
   LayoutTemplate,
+  Layers,
   Link2,
   ListOrdered,
   Loader2,
@@ -37,7 +37,9 @@ import {
   RotateCcw,
   Search,
   Settings,
+  ShieldCheck,
   Sparkles,
+  Square,
   Table2,
   Trash2,
   Type as TypeIcon,
@@ -50,9 +52,13 @@ import {
   buildGoogleSitesBlueprintOutlineSections,
   buildScaledOutlineSections,
   clampStage6ContentSlideCount,
+  computeStage6BlueprintTotalSlides,
+  computeStage6SummarySlideCount,
+  inferStage6ContentSlideCountFromTotal,
   SLIDE_OUTLINE_TEMPLATES,
   SLIDE_ROLE_LABELS,
   SLIDE_THEME_PRESETS,
+  STAGE6_AUDIENCE_PROFILES,
   STAGE6_BODY_FONT_SIZE_PT,
   STAGE6_MAX_CONTENT_SLIDES,
   STAGE6_MAX_SLIDES,
@@ -74,14 +80,13 @@ import {
   type SlideThemePresetId,
   type Stage6ExtraMediaAsset,
   type Stage6ParsedWeekOption,
+  type Stage6ReadabilityAnalysisResult,
   type Stage6SlidesData,
 } from '../types/studio';
 import { fetchApiJson, pollApiJob } from '../utils/apiClient';
 import { downloadTextFile } from '../utils/exportHelpers';
 import type { GoogleAccountProfile } from '../utils/googleDriveDocs';
 import {
-  buildStage6HtmlEmbedCode,
-  buildStage6TextStructure,
   getStage6LayoutLabel,
   STAGE6_TEN_LAYOUTS,
 } from '../utils/stage6GoogleSitesExport';
@@ -92,7 +97,26 @@ import {
   collectStage6MediaAttribution,
   parseSlideVideoUrl,
 } from '../utils/stage6MediaAttribution';
+import {
+  auditStage6BeforeExport,
+  autoArrangeStage6Layouts,
+  preserveDataOnLayoutChange,
+  verifyStage6ExportedBlob,
+  type Stage6PostExportVerifyResult,
+  type Stage6PreExportAuditResult,
+} from '../utils/stage6ExportAudit';
+import { buildStage6DemoPptxBlob } from '../utils/stage6PptxExport';
+import { compressBackgroundImageFile } from '../utils/stage6Backgrounds';
 import { Stage6Canvas10Layouts } from './Stage6Canvas10Layouts';
+import { Stage6BasicAndBackgroundPanel } from './Stage6BasicAndBackgroundPanel';
+import { InstructorReviewPanel } from './InstructorReviewPanel';
+import { AudienceComprehensionTab } from './AudienceComprehensionTab';
+import type {
+  SyllabusExtractedData,
+  TextbookGeneratedData,
+  TqfExtractedData,
+} from '../types/document';
+import type { Stage3MappingData } from '../types/studio';
 
 export interface Stage6GenerateRequest {
   weekNumber: number;
@@ -110,12 +134,22 @@ export interface Stage6OutlineGenerateRequest {
   customSubtopics?: string[];
   customSourceText?: string;
   audience?: string;
+  audienceCustomRequirements?: string;
   bloomLevels?: string[];
   onStage?: (msg: string) => void;
 }
 
 export interface Stage6DriveUploadRequest {
-  mode: 'pptx' | 'gslides' | 'attribution-gdoc' | 'media-files' | 'full-bundle';
+  mode:
+    | 'pptx'
+    | 'gslides'
+    | 'attribution-gdoc'
+    | 'attribution-gsheet'
+    | 'asset-folder'
+    | 'media-files'
+    | 'full-bundle';
+  weekNumber?: number;
+  slidesDataOverride?: Stage6SlidesData;
   bundleSlideFormat?: 'pptx' | 'gslides';
   customFileName?: string;
   localFile?: File;
@@ -123,7 +157,46 @@ export interface Stage6DriveUploadRequest {
   localVideoFiles?: Map<string, File>;
   extraLocalFiles?: Map<string, File>;
   onUploadedLinks?: (links: Record<string, string>) => void;
+  onBundleMeta?: (meta: { attributionSheetUrl?: string; assetFolderUrl?: string }) => void;
+  onResultMeta?: (meta: {
+    slidesUrl?: string;
+    attributionSheetUrl?: string;
+    assetFolderUrl?: string;
+    uploadedCount?: number;
+  }) => void;
   onProgress?: (percent: number, statusText: string) => void;
+}
+
+export interface Stage6BatchWeekResult {
+  weekNumber: number;
+  weekLabel: string;
+  topicTitle: string;
+  status: 'completed' | 'failed';
+  slideCount?: number;
+  reusedExistingSlides?: boolean;
+  slidesUrl?: string;
+  assetFolderUrl?: string;
+  sheetUrl?: string;
+  error?: string;
+}
+
+export interface Stage6BatchGenerateAndSaveRequest {
+  weekNumbers: number[];
+  designConfig: SlideDesignConfig;
+  weekTopicsByNumber: Record<number, { mainTopic: string; subtopics: string[] }>;
+  customSourceText?: string;
+  skipExistingSlides: boolean;
+  bundleSlideFormat: 'gslides' | 'pptx';
+  shouldCancel: () => boolean;
+  onProgress: (info: {
+    currentIndex: number;
+    totalWeeks: number;
+    weekNumber: number;
+    percent: number;
+    phase: 'auth' | 'generating' | 'uploading' | 'done';
+    message: string;
+    results: Stage6BatchWeekResult[];
+  }) => void;
 }
 
 interface Stage6SlidesViewProps {
@@ -151,18 +224,21 @@ interface Stage6SlidesViewProps {
   driveAuthLoading: boolean;
   driveTargetFolderPath: string;
   stage6DriveRecords: DriveSavedRecord[];
+  generatedWeekNumbers?: number[];
+  savedDriveWeekNumbers?: number[];
   onDriveSignIn: (forceConsent?: boolean) => Promise<void>;
   onOpenDriveSettings: () => void;
   onUploadToDrive: (req: Stage6DriveUploadRequest) => Promise<void>;
+  onBatchGenerateAndSaveToDrive?: (
+    req: Stage6BatchGenerateAndSaveRequest
+  ) => Promise<Stage6BatchWeekResult[]>;
   onDeleteDriveRecord: (record: DriveSavedRecord, deleteRemoteFile: boolean) => Promise<void>;
+  tqfData?: TqfExtractedData | null;
+  syllabusData?: SyllabusExtractedData | null;
+  stage3Mapping?: Stage3MappingData | null;
+  stage5Textbook?: TextbookGeneratedData | null;
+  onUpdateStage5Textbook?: (updated: TextbookGeneratedData) => void;
 }
-
-const AUDIENCE_PRESETS = [
-  'Gen Z ปริญญาตรี ปี 1',
-  'นักศึกษามหาวิทยาลัย',
-  'วัยทำงาน',
-  'ผู้บริหาร',
-];
 
 const BLOOM_TAXONOMY_OPTIONS = [
   { id: 'Remember (จำ)', short: 'Remember', th: 'จำ' },
@@ -180,10 +256,10 @@ const DEFAULT_SLIDE_BLOOM_LEVELS = [
 ];
 
 const SLIDE_LANGUAGE_STYLE_PRESETS = [
-  'ภาษาไทยร่วมสมัย กระชับ เข้าใจง่าย เหมาะกับกลุ่มเป้าหมาย',
-  'ภาษาไทยเชิงวิชาการ เป็นระบบ พร้อมศัพท์เทคนิคภาษาอังกฤษกำกับ',
-  'ภาษาไทยเชิงปฏิบัติการ ตรงประเด็น เหมาะกับวัยทำงาน/ผู้บริหาร',
-  'สองภาษา (ไทย–อังกฤษ) เน้นคำศัพท์สากลในสายอาชีพ',
+  'ภาษาไทยชัดเจน สื่อสารง่าย กระชับ อ่านปราดเดียวเข้าใจ ตรงตามกลุ่มเป้าหมาย',
+  'ภาษาไทยร่วมสมัย เป็นกันเอง เข้าถึงง่าย ยกตัวอย่างใกล้ตัวและโลกดิจิทัล',
+  'ภาษาไทยเชิงวิชาการ ถูกต้อง เป็นระบบ พร้อมศัพท์เฉพาะทางภาษาอังกฤษกำกับ',
+  'ภาษาไทยเชิงปฏิบัติการ ตรงประเด็น เชื่อมโยงการทำงานจริงและกรณีศึกษา',
 ];
 
 const STUDIO_TEN_LAYOUT_IDS = new Set<SlideLayoutType>(STAGE6_TEN_LAYOUTS.map((o) => o.id));
@@ -207,7 +283,7 @@ const OUTLINE_TEMPLATE_ORDER: SlideOutlineTemplateId[] = [
 ];
 
 const CONTENT_SLIDE_COUNT_PRESETS = [5, 10, 20, 30, 50];
-const SLIDE_COUNT_PRESETS = [16, 26, 36, 56, 76, 96];
+const SLIDE_COUNT_PRESETS = [18, 29, 40, 62, 82, 96];
 
 const SLIDE_ROLE_OPTIONS: SlideRoleType[] = [
   'cover',
@@ -215,8 +291,10 @@ const SLIDE_ROLE_OPTIONS: SlideRoleType[] = [
   'content',
   'case-study',
   'review',
+  'summary',
   'questions',
   'back-cover',
+  'image-sources',
 ];
 
 const PHASE_OPTIONS: SlidePhaseType[] = [
@@ -251,8 +329,6 @@ function clampStage6SlideCount(n: number): number {
 function SlideImageBox({
   src,
   alt,
-  caption,
-  credit,
   fallbackPrompt,
   fallbackKeywords,
   surfaceHex,
@@ -279,23 +355,15 @@ function SlideImageBox({
   if (src && !failed) {
     return (
       <div
-        className={`rounded-xl border border-slate-200/90 overflow-hidden flex flex-col bg-white ${className}`}
+        className={`rounded-xl overflow-hidden flex items-center justify-center bg-[#181A20] ${className}`}
       >
         <img
           src={src}
           alt={alt}
           referrerPolicy="no-referrer"
           onError={() => setFailed(true)}
-          className="w-full flex-1 object-cover min-h-0"
+          className="max-w-full max-h-full w-auto h-auto object-contain"
         />
-        {!compact && (caption || credit) && (
-          <div
-            className="px-2.5 py-1 text-[10px] text-slate-600 truncate border-t border-slate-100"
-            style={{ backgroundColor: surfaceHex }}
-          >
-            {[caption, credit].filter(Boolean).join(' · ')}
-          </div>
-        )}
       </div>
     );
   }
@@ -307,20 +375,17 @@ function SlideImageBox({
     >
       <ImageIcon className={compact ? 'w-4 h-4' : 'w-6 h-6'} style={{ color: accentHex }} />
       <div className={`${compact ? 'text-[10px]' : 'text-xs'} font-bold text-slate-800`}>
-        พื้นที่ภาพประกอบ (AI Prompt / CC0)
+        พื้นที่ภาพประกอบ (AI / CC0)
       </div>
       {!compact && fallbackKeywords && (
         <div className="text-[10px] text-slate-700 font-medium line-clamp-1">
-          CC0: {fallbackKeywords}
+          {fallbackKeywords}
         </div>
       )}
       {!compact && fallbackPrompt && (
         <div className="text-[10px] text-slate-500 line-clamp-2 leading-snug max-w-[92%]">
           {fallbackPrompt}
         </div>
-      )}
-      {!compact && caption && (
-        <div className="text-[10px] text-slate-600 pt-0.5 truncate max-w-full">{caption}</div>
       )}
     </div>
   );
@@ -345,7 +410,8 @@ function buildInstantBlueprintDeck(params: {
     designConfig,
   } = params;
   const safeN = clampStage6ContentSlideCount(contentSlideCount);
-  const totalSlides = safeN + 6;
+  const summaryCount = computeStage6SummarySlideCount(safeN);
+  const totalSlides = computeStage6BlueprintTotalSlides(safeN, summaryCount);
   const contentEnd = 2 + safeN;
   const duration = designConfig.durationMinutes || 90;
   const perSlideMin = Number((duration / Math.max(1, totalSlides)).toFixed(1));
@@ -363,7 +429,7 @@ function buildInstantBlueprintDeck(params: {
     'quote-takeaway',
   ];
 
-  // Slide 1: Cover (หัวข้อเรื่อง + วิชา)
+  // Slide 1: Cover (หัวข้อในการสอน)
   slides.push({
     id: `slide-${weekNumber}-${ts}-1`,
     slideNumber: 1,
@@ -372,19 +438,18 @@ function buildInstantBlueprintDeck(params: {
     sectionTag: SLIDE_ROLE_LABELS.cover,
     layout: 'title-hero',
     splitDirection: 'image-right',
-    title: topicTitle || `บทเรียนสัปดาห์ที่ ${weekNumber}`,
-    subtitle: `${courseLabel || 'รายวิชาระดับอุดมศึกษา'} · ${weekLabel} · เนื้อหาหลัก ${safeN} หน้า (หน้า 3–${contentEnd})`,
+    title: topicTitle || `บทเรียนประจำสัปดาห์`,
+    subtitle: topicTitle || `หัวข้อการเรียนรู้`,
     bulletPoints: [
-      `รายวิชา: ${courseLabel || 'รายวิชาระดับอุดมศึกษา'}`,
-      `กลุ่มเป้าหมาย: ${designConfig.audience || 'นักศึกษาระดับปริญญาตรี'}`,
-      `ครบ 7 ส่วน: ปกหน้า · ได้อะไร · เนื้อหา ${safeN} หน้า · กรณีศึกษา · ทบทวน · คำถาม · ปกหลัง`,
+      `เข้าใจแก่นหลักของ ${topicTitle || 'บทเรียนนี้'}`,
+      `วิเคราะห์และประยุกต์ใช้จากกรณีศึกษาจริง`,
     ],
-    visualCue: 'สไลด์หน้าปก Title Hero ขนาดใหญ่พร้อมคำบรรยายสั้นและภาพประกอบหลัก',
-    aiImagePrompt: `Clean modern presentation cover hero illustration for "${topicTitle}", minimalist educational aesthetic, balanced white space, crisp editorial style`,
-    cc0SearchKeywords: 'university lecture modern presentation',
-    imageKeywords: 'university lecture modern presentation',
-    imageCaption: `หน้าปกบทเรียน ${weekLabel}: ${topicTitle}`,
-    speakerNotes: `สวัสดีครับ ยินดีต้อนรับเข้าสู่ ${weekLabel} เรื่อง ${topicTitle} ในรายวิชา ${courseLabel || 'ของเรา'} วันนี้เราจะเรียนรู้ครบทั้งหลักการ ตัวอย่าง กรณีศึกษา และคำถามทบทวนท้ายบท`,
+    visualCue: 'สไลด์หน้าปก Editorial ภาพเต็มจอด้านหลังคู่หัวข้อหลักและหัวข้อในการสอน',
+    aiImagePrompt: `Editorial warm-lit photography representing "${topicTitle}", clean composition with natural lighting, 16:9 widescreen`,
+    cc0SearchKeywords: 'desk notebook planning documents',
+    imageKeywords: 'desk notebook planning documents',
+    imageCaption: '',
+    speakerNotes: `สวัสดีครับ ยินดีต้อนรับเข้าสู่บทเรียนเรื่อง ${topicTitle} วันนี้เราจะเรียนรู้ครบทั้งหลักการ ตัวอย่าง กรณีศึกษา และคำถามทบทวนท้ายบท`,
     durationMinutes: perSlideMin,
     alignedSlo: `SLO สัปดาห์ที่ ${weekNumber}`,
   });
@@ -495,17 +560,19 @@ function buildInstantBlueprintDeck(params: {
     });
   }
 
-  const closing4 = buildClosing4Slides({
+  const contentOnlySlides = slides.filter((s) => s.slideRole === 'content');
+  const closingSlides = buildClosing4Slides({
     weekNumber,
     weekLabel,
     topicTitle,
     courseLabel,
     contentCount: safeN,
+    contentSlides: contentOnlySlides,
     startSlideNumber: contentEnd + 1,
     perSlideMin,
     ts,
   });
-  slides.push(...closing4);
+  slides.push(...closingSlides);
 
   return {
     weekNumber,
@@ -519,19 +586,19 @@ function buildInstantBlueprintDeck(params: {
       outlineTemplateId: 'google-sites-blueprint',
       contentSlideCount: safeN,
       targetSlideCount: totalSlides,
-      outlineSections: buildGoogleSitesBlueprintOutlineSections(safeN),
+      outlineSections: buildGoogleSitesBlueprintOutlineSections(safeN, summaryCount),
     },
     slides,
     generatedAt: new Date().toISOString(),
   };
 }
 
-function buildClosing4Slides(params: {
+function buildSummarySlidesFromContent(params: {
   weekNumber: number;
   weekLabel: string;
   topicTitle: string;
-  courseLabel: string;
   contentCount?: number;
+  contentSlides?: SlideItem[];
   startSlideNumber: number;
   perSlideMin?: number;
   ts?: number;
@@ -540,15 +607,115 @@ function buildClosing4Slides(params: {
     weekNumber,
     weekLabel,
     topicTitle,
-    courseLabel,
     contentCount,
+    contentSlides = [],
     startSlideNumber,
     perSlideMin = 4,
     ts = Date.now(),
   } = params;
   const safeTopic = topicTitle?.trim() || `บทเรียนสัปดาห์ที่ ${weekNumber}`;
-  const safeCourse = courseLabel?.trim() || 'รายวิชาระดับอุดมศึกษา';
+  const effectiveContentCount = Math.max(
+    1,
+    contentCount || contentSlides.length || 10
+  );
+  const summaryCount = computeStage6SummarySlideCount(effectiveContentCount);
+  const totalPoints = summaryCount * 4;
+
+  // Build concise, memorable numbered points distilled from actual lesson content slides
+  const distilledPoints: string[] = [];
+  if (contentSlides.length > 0) {
+    for (let idx = 0; idx < totalPoints; idx++) {
+      const srcIdx = Math.min(
+        contentSlides.length - 1,
+        Math.floor((idx * contentSlides.length) / totalPoints)
+      );
+      const src = contentSlides[srcIdx];
+      const rawTitle = (src?.title || '')
+        .replace(/^\d+[\.\)]\s*/, '')
+        .trim();
+      const firstBullet = (src?.bulletPoints?.[0] || '')
+        .replace(/^(?:ข้อที่|ขั้นที่|มิติที่|ประเด็นหลักที่)?\s*\d+\s*[:：\-–—]?\s*/, '')
+        .trim();
+      const shortHead = rawTitle.slice(0, 42) || `แก่นสำคัญข้อที่ ${idx + 1}`;
+      const shortBody = (firstBullet || `ทบทวนหลักการและวิธีประยุกต์ใช้ของ ${shortHead}`).slice(0, 95);
+      distilledPoints.push(`ข้อที่ ${idx + 1} — ${shortHead}: ${shortBody}`);
+    }
+  } else {
+    const defaultKeys = [
+      ['จับแก่นหลักให้ชัด', `เข้าใจความหมายและขอบเขตสำคัญของ ${safeTopic} เพื่อวางพื้นฐานได้ถูกต้อง`],
+      ['เชื่อมโยงองค์ประกอบ', `แยกแยะปัจจัยและขั้นตอนหลักที่ส่งผลต่อการตัดสินใจใน ${safeTopic}`],
+      ['ถอดบทเรียนกรณีศึกษา', `นำแนวทางจากกรณีศึกษามาปรับใช้ลดความเสี่ยงและข้อผิดพลาดในงานจริง`],
+      ['เช็กลิสต์พร้อมใช้งาน', `ตรวจสอบความถูกต้องตามหลักการก่อนลงมือปฏิบัติจริงทุกครั้ง`],
+    ];
+    for (let idx = 0; idx < totalPoints; idx++) {
+      const [kw, desc] = defaultKeys[idx % defaultKeys.length];
+      distilledPoints.push(`ข้อที่ ${idx + 1} — ${kw}: ${desc}`);
+    }
+  }
+
+  return Array.from({ length: summaryCount }, (_, sIdx) => {
+    const pageBullets = distilledPoints.slice(sIdx * 4, sIdx * 4 + 4);
+    const partSuffix = summaryCount > 1 ? ` (${sIdx + 1}/${summaryCount})` : '';
+    return {
+      id: `slide-${weekNumber}-${ts}-closing-summary-${sIdx + 1}`,
+      slideNumber: startSlideNumber + sIdx,
+      slideRole: 'summary' as SlideRoleType,
+      phase: 'Wrap-up & Q&A' as SlidePhaseType,
+      sectionTag:
+        summaryCount > 1
+          ? `${SLIDE_ROLE_LABELS.summary} (${sIdx + 1}/${summaryCount})`
+          : SLIDE_ROLE_LABELS.summary,
+      layout: 'four-col-grid' as SlideLayoutType,
+      splitDirection: (sIdx % 2 === 0 ? 'image-left' : 'image-right') as 'image-left' | 'image-right',
+      title: `สรุปประเด็นสำคัญ (จำง่าย)${partSuffix}: ${safeTopic}`,
+      bulletPoints: pageBullets,
+      visualCue: `การ์ดสรุป 4 ข้อจำง่าย${partSuffix} พร้อมคีย์เวิร์ดหลักของบทเรียน`,
+      aiImagePrompt: `Minimalist visual summary note cards highlighting key takeaways for "${safeTopic}", clean editorial infographic style, bright balanced layout`,
+      cc0SearchKeywords: sIdx % 2 === 0 ? 'summary checklist study notes' : 'key points notebook highlight desk',
+      imageKeywords: sIdx % 2 === 0 ? 'summary checklist study notes' : 'key points notebook highlight desk',
+      imageCaption: `สรุปประเด็นสำคัญประจำ ${weekLabel}${partSuffix}`,
+      speakerNotes: `หน้านี้สรุปประเด็นสำคัญของเรื่อง ${safeTopic}${partSuffix} ออกมาเป็น 4 ข้อสั้น ๆ แบบจำง่าย เพื่อให้ผู้เรียนทบทวนและนำไปใช้ได้ทันทีครับ`,
+      durationMinutes: perSlideMin,
+      alignedSlo: `SLO สัปดาห์ที่ ${weekNumber}`,
+    };
+  });
+}
+
+function buildClosing4Slides(params: {
+  weekNumber: number;
+  weekLabel: string;
+  topicTitle: string;
+  courseLabel: string;
+  contentCount?: number;
+  contentSlides?: SlideItem[];
+  startSlideNumber: number;
+  perSlideMin?: number;
+  ts?: number;
+}): SlideItem[] {
+  const {
+    weekNumber,
+    weekLabel,
+    topicTitle,
+    contentCount,
+    contentSlides,
+    startSlideNumber,
+    perSlideMin = 4,
+    ts = Date.now(),
+  } = params;
+  const safeTopic = topicTitle?.trim() || `บทเรียนสัปดาห์ที่ ${weekNumber}`;
   const summaryCountText = contentCount ? `ครบทั้ง ${contentCount} หน้า` : 'ครบทุกประเด็นสำคัญ';
+
+  const summarySlides = buildSummarySlidesFromContent({
+    weekNumber,
+    weekLabel,
+    topicTitle: safeTopic,
+    contentCount,
+    contentSlides,
+    startSlideNumber: startSlideNumber + 2,
+    perSlideMin,
+    ts,
+  });
+  const afterSummaryNo = startSlideNumber + 2 + summarySlides.length;
 
   return [
     // 1. สไลด์กรณีศึกษา (Case Study)
@@ -601,10 +768,12 @@ function buildClosing4Slides(params: {
       durationMinutes: perSlideMin,
       alignedSlo: `SLO สัปดาห์ที่ ${weekNumber}`,
     },
-    // 3. สไลด์คำถามท้ายบท พร้อมคำตอบ (End-of-Chapter Q&A)
+    // 3. สไลด์สรุปประเด็นสำคัญแบบจำง่าย (1..K หน้า ตามปริมาณเนื้อหา)
+    ...summarySlides,
+    // 4. สไลด์คำถามท้ายบท พร้อมคำตอบ (End-of-Chapter Q&A)
     {
       id: `slide-${weekNumber}-${ts}-closing-qa`,
-      slideNumber: startSlideNumber + 2,
+      slideNumber: afterSummaryNo,
       slideRole: 'questions',
       phase: 'Wrap-up & Q&A',
       sectionTag: SLIDE_ROLE_LABELS.questions,
@@ -640,30 +809,49 @@ function buildClosing4Slides(params: {
       durationMinutes: perSlideMin,
       alignedSlo: `SLO สัปดาห์ที่ ${weekNumber}`,
     },
-    // 4. สไลด์ปกหลัง (Back Cover)
+    // 5. สไลด์ปกหลัง (Back Cover)
     {
       id: `slide-${weekNumber}-${ts}-closing-back`,
-      slideNumber: startSlideNumber + 3,
+      slideNumber: afterSummaryNo + 1,
       slideRole: 'back-cover',
       phase: 'Wrap-up & Q&A',
       sectionTag: SLIDE_ROLE_LABELS['back-cover'],
+      layout: 'title-hero',
+      splitDirection: 'image-right',
+      title: `สรุปและนำไปใช้ได้จริง`,
+      subtitle: `จบบท: ${safeTopic}`,
+      quoteText: `การเรียนรู้ที่ดีที่สุด เริ่มจากการเข้าใจแก่นหลักและนำ ${safeTopic} ไปลงมือทำจริง`,
+      quoteAuthor: `จบบท: ${safeTopic}`,
+      bulletPoints: [
+        `จบบท: ${safeTopic}`,
+        `ทบทวนสไลด์และกรณีศึกษาเพิ่มเติมได้ตามลำดับบทเรียน`,
+      ],
+      visualCue: 'หน้าปกหลังปิดบทเรียนสไตล์ Editorial พร้อมหัวข้อในการสอน',
+      aiImagePrompt: `Warm minimalist closing scene representing "${safeTopic}", natural window light, calm editorial photography, 16:9`,
+      cc0SearchKeywords: 'warm desk notebook pen window light',
+      imageKeywords: 'warm desk notebook pen window light',
+      imageCaption: '',
+      speakerNotes: `ขอบคุณผู้เรียนทุกคนที่ตั้งใจเรียนเรื่อง ${safeTopic} วันนี้ครับ แล้วพบกันใหม่ในบทเรียนถัดไปครับ`,
+      durationMinutes: perSlideMin,
+      alignedSlo: `SLO สัปดาห์ที่ ${weekNumber}`,
+    },
+    // 6. สไลด์ท้ายสุด: แหล่งที่มาของภาพ (Image Sources)
+    {
+      id: `slide-${weekNumber}-${ts}-image-sources`,
+      slideNumber: afterSummaryNo + 2,
+      slideRole: 'image-sources',
+      phase: 'Wrap-up & Q&A',
+      sectionTag: SLIDE_ROLE_LABELS['image-sources'],
       layout: 'quote-takeaway',
       splitDirection: 'image-right',
-      title: `ปกหลัง — ขอบคุณและพบกันใหม่ในสัปดาห์ถัดไป`,
-      quoteText: `การเรียนรู้ที่ดีที่สุด เริ่มจากการเข้าใจแก่นหลักและกล้านำไปลงมือทำจริง — ขอบคุณที่ร่วมเรียนรู้เรื่อง ${safeTopic}`,
-      quoteAuthor: `${safeCourse} · ${weekLabel} · ติดต่อผู้สอนผ่าน LMS / Google Sites`,
+      title: 'แหล่งที่มาของภาพ',
+      subtitle: safeTopic,
       bulletPoints: [
-        `รายวิชา: ${safeCourse} · ${weekLabel}: ${safeTopic}`,
-        `ทบทวนสไลด์และกรณีศึกษาเพิ่มเติมได้บน Google Sites / LMS ของรายวิชา`,
-        `ช่องทางสอบถาม: ติดต่ออาจารย์ผู้สอนได้ในช่วง Q&A หรือข้อความในระบบเรียนออนไลน์`,
+        'แสดงรายการแหล่งที่มาและลิขสิทธิ์ของภาพประกอบทุกสไลด์โดยอัตโนมัติ',
       ],
-      visualCue: 'หน้าปกหลังปิดบทเรียนแบบ Quote / Key Takeaway',
-      aiImagePrompt: `Warm minimalist closing thank-you banner illustration for modern digital course, subtle geometric shapes, clean presentation aesthetic`,
-      cc0SearchKeywords: 'modern university library study desk',
-      imageKeywords: 'modern university library study desk',
-      imageCaption: `ปกหลังบทเรียน ${weekLabel}`,
-      speakerNotes: `ขอบคุณผู้เรียนทุกคนที่ตั้งใจเรียนวันนี้ครับ หากมีคำถามเพิ่มเติมสามารถติดต่อผ่าน LMS ได้เลย แล้วพบกันใหม่สัปดาห์หน้าครับ`,
-      durationMinutes: perSlideMin,
+      visualCue: 'สไลด์ท้ายสุดแสดงรายการแหล่งที่มาของภาพประกอบทั้งหมด',
+      speakerNotes: `สไลด์หน้าสุดท้ายนี้รวบรวมแหล่งที่มาและเครดิตของภาพประกอบทุกภาพที่ใช้ในบทเรียนเรื่อง ${safeTopic}`,
+      durationMinutes: 1,
       alignedSlo: `SLO สัปดาห์ที่ ${weekNumber}`,
     },
   ];
@@ -689,7 +877,7 @@ function buildStarterDemoDeck(params: {
       layout: 'title-hero',
       splitDirection: 'image-right',
       title: demoTopic,
-      subtitle: `${courseLabel || 'ต้นแบบสไลด์การสอน 16:9'} · ทดลองสลับเลย์เอาต์ 10 แบบและคลิกแก้ไขข้อความสดบนสไลด์`,
+      subtitle: demoTopic,
       bulletPoints: [
         'กระชับ อ่านง่าย แบบสไลด์นำเสนอจริง',
         'รองรับ 3 โทนสี (สว่าง · พาสเทล · เข้มพรีเมียม)',
@@ -803,7 +991,7 @@ function buildStarterDemoDeck(params: {
     topicTitle: demoTopic,
     totalDurationMinutes: 60,
     targetSlideCount: slides.length,
-    themeNote: `สไลด์ตัวอย่างพร้อมส่วนท้ายครบ 4 หน้า · Slide Layout & Design Studio (10 เลย์เอาต์)`,
+    themeNote: `สไลด์ตัวอย่างพร้อมส่วนท้ายครบ 5 ส่วน (รวมสไลด์สรุป) · Slide Layout & Design Studio (10 เลย์เอาต์)`,
     designConfig: {
       ...designConfig,
       outlineTemplateId: 'google-sites-blueprint',
@@ -991,16 +1179,20 @@ function OutlineTemplateMiniPreview({ templateId }: { templateId: SlideOutlineTe
 }
 
 function getDefaultDesignConfig(slideCount: number): SlideDesignConfig {
-  const contentCount = clampStage6ContentSlideCount(
-    slideCount && slideCount >= 7 ? slideCount - 6 : 10
-  );
-  const safeCount = clampStage6SlideCount(contentCount + 6);
+  const contentCount =
+    slideCount && slideCount >= STAGE6_MIN_SLIDES
+      ? inferStage6ContentSlideCountFromTotal(slideCount)
+      : 10;
+  const safeCount = computeStage6BlueprintTotalSlides(contentCount);
   const templateId: SlideOutlineTemplateId = 'google-sites-blueprint';
   const presetId = SLIDE_OUTLINE_TEMPLATES[templateId].defaultThemePreset;
   const preset = SLIDE_THEME_PRESETS[presetId];
+  const defaultAudienceProfile =
+    STAGE6_AUDIENCE_PROFILES.find((p) => p.id === 'Gen Z') || STAGE6_AUDIENCE_PROFILES[0];
   return {
-    audience: 'Gen Z ปริญญาตรี ปี 1',
-    languageStyle: SLIDE_LANGUAGE_STYLE_PRESETS[0],
+    audience: defaultAudienceProfile.id,
+    audienceCustomRequirements: '',
+    languageStyle: defaultAudienceProfile.defaultLanguageStyle,
     bloomLevels: [...DEFAULT_SLIDE_BLOOM_LEVELS],
     durationMinutes: 90,
     targetSlideCount: safeCount,
@@ -1025,19 +1217,30 @@ function estimateGenerationProgress(stageMessage: string): {
   stepIndex: number;
 } {
   const msg = stageMessage || '';
-  if (msg.includes('CC0') || msg.includes('รูปภาพ')) {
+  if (
+    msg.includes('ตรวจภาษา') ||
+    msg.includes('ตรวจซ้ำ') ||
+    msg.includes('กลุ่มเป้าหมาย') ||
+    msg.includes('วิเคราะห์ความเข้าใจง่าย') ||
+    msg.includes('ปรับภาษา')
+  ) {
+    if (msg.includes('รอบที่ 3')) return { percent: 96, stepIndex: 3 };
+    if (msg.includes('รอบที่ 2')) return { percent: 92, stepIndex: 3 };
+    return { percent: 85, stepIndex: 3 };
+  }
+  if (msg.includes('CC0') || msg.includes('รูปภาพ') || msg.includes('Pixabay')) {
     const match = msg.match(/\((\d+)\/(\d+)/);
     if (match) {
       const done = Number(match[1]) || 0;
       const total = Math.max(1, Number(match[2]) || 1);
-      return { percent: Math.min(95, 60 + Math.round((done / total) * 35)), stepIndex: 2 };
+      return { percent: Math.min(78, 52 + Math.round((done / total) * 26)), stepIndex: 2 };
     }
-    return { percent: 68, stepIndex: 2 };
+    return { percent: 62, stepIndex: 2 };
   }
   if (msg.includes('ร่างเนื้อหา') || msg.includes('ออกแบบสไลด์') || msg.includes('โมเดล')) {
-    return { percent: 38, stepIndex: 1 };
+    return { percent: 34, stepIndex: 1 };
   }
-  return { percent: 18, stepIndex: 0 };
+  return { percent: 15, stepIndex: 0 };
 }
 
 export function Stage6SlidesView({
@@ -1062,11 +1265,22 @@ export function Stage6SlidesView({
   driveAuthLoading,
   driveTargetFolderPath,
   stage6DriveRecords,
+  generatedWeekNumbers = [],
+  savedDriveWeekNumbers = [],
   onDriveSignIn,
   onOpenDriveSettings,
   onUploadToDrive,
+  onBatchGenerateAndSaveToDrive,
   onDeleteDriveRecord,
+  tqfData = null,
+  syllabusData = null,
+  stage3Mapping = null,
+  stage5Textbook = null,
+  onUpdateStage5Textbook,
 }: Stage6SlidesViewProps) {
+  const [instructorReviewTriggerCount, setInstructorReviewTriggerCount] = useState(0);
+  const [activeStage6SubTab, setActiveStage6SubTab] = useState<'studio' | 'audience-check'>('studio');
+  const [audienceCheckImportCount, setAudienceCheckImportCount] = useState(0);
   // Design Configuration State
   const [designConfig, setDesignConfig] = useState<SlideDesignConfig>(() => {
     if (data?.designConfig) {
@@ -1077,17 +1291,32 @@ export function Stage6SlidesView({
           : 'google-sites-blueprint';
       const contentCount = clampStage6ContentSlideCount(
         data.designConfig.contentSlideCount ??
-          Math.max(1, (data.designConfig.targetSlideCount || data.slides.length || 16) - 6)
+          inferStage6ContentSlideCountFromTotal(
+            data.designConfig.targetSlideCount || data.slides.length || 18
+          )
       );
+      const savedSummarySec = Array.isArray(data.designConfig.outlineSections)
+        ? data.designConfig.outlineSections.find(
+            (s) => s.slideRole === 'summary' || s.id === 'gsb-sec-summary'
+          )
+        : undefined;
+      const summaryCount =
+        savedSummarySec && Number.isFinite(Number(savedSummarySec.slideCount)) && Number(savedSummarySec.slideCount) >= 1
+          ? Math.min(8, Math.max(1, Math.round(Number(savedSummarySec.slideCount))))
+          : computeStage6SummarySlideCount(contentCount);
       const safeCount =
         tplId === 'google-sites-blueprint'
-          ? clampStage6SlideCount(contentCount + 6)
-          : clampStage6SlideCount(data.designConfig.targetSlideCount || targetSlideCount || 16);
+          ? computeStage6BlueprintTotalSlides(contentCount, summaryCount)
+          : clampStage6SlideCount(data.designConfig.targetSlideCount || targetSlideCount || 18);
+      const hasSummarySection = Boolean(savedSummarySec);
       const existingSections =
         Array.isArray(data.designConfig.outlineSections) &&
-        data.designConfig.outlineSections.length > 0
+        data.designConfig.outlineSections.length > 0 &&
+        (tplId !== 'google-sites-blueprint' || hasSummarySection)
           ? data.designConfig.outlineSections.map((s) => ({ ...s }))
-          : buildScaledOutlineSections(tplId, safeCount);
+          : tplId === 'google-sites-blueprint'
+            ? buildGoogleSitesBlueprintOutlineSections(contentCount, summaryCount)
+            : buildScaledOutlineSections(tplId, safeCount);
       return {
         ...data.designConfig,
         targetSlideCount: safeCount,
@@ -1103,7 +1332,7 @@ export function Stage6SlidesView({
         theme: { ...data.designConfig.theme },
       };
     }
-    return getDefaultDesignConfig(targetSlideCount || 16);
+    return getDefaultDesignConfig(targetSlideCount || 18);
   });
 
   // Content Slide Count (N) & Total Slide Count free-typing states + Outline Editor state
@@ -1111,17 +1340,16 @@ export function Stage6SlidesView({
     String(
       clampStage6ContentSlideCount(
         data?.designConfig?.contentSlideCount ??
-          Math.max(1, (data?.designConfig?.targetSlideCount || targetSlideCount || 16) - 6)
+          inferStage6ContentSlideCountFromTotal(
+            data?.designConfig?.targetSlideCount || targetSlideCount || 18
+          )
       )
     )
   );
   const [slideCountInput, setSlideCountInput] = useState<string>(() =>
-    String(clampStage6SlideCount(data?.designConfig?.targetSlideCount || targetSlideCount || 16))
+    String(clampStage6SlideCount(data?.designConfig?.targetSlideCount || targetSlideCount || 18))
   );
   const [copiedField, setCopiedField] = useState<'prompt' | 'cc0' | 'text' | 'html' | null>(null);
-  const [embedPanelOpen, setEmbedPanelOpen] = useState(false);
-  const [embedScope, setEmbedScope] = useState<'current' | 'all'>('all');
-  const [embedTab, setEmbedTab] = useState<'html' | 'text'>('html');
   const [outlineEditorOpen, setOutlineEditorOpen] = useState<boolean>(false);
   const [isDraftingOutline, setIsDraftingOutline] = useState(false);
   const [outlineDraftMsg, setOutlineDraftMsg] = useState('');
@@ -1150,6 +1378,7 @@ export function Stage6SlidesView({
   const [cc0Results, setCc0Results] = useState<Cc0ImageCandidate[]>([]);
   const [cc0Loading, setCc0Loading] = useState(false);
   const [cc0Error, setCc0Error] = useState<string | null>(null);
+  const [refreshingAllImages, setRefreshingAllImages] = useState(false);
 
   // Slide Background Image Customizer State (Upload / CC0 Search / URL / Scrim)
   const [bgScope, setBgScope] = useState<'current' | 'all'>('current');
@@ -1177,14 +1406,26 @@ export function Stage6SlidesView({
   const [newMediaLicense, setNewMediaLicense] = useState('CC0 / เพื่อการศึกษา');
   const [newMediaSlideNum, setNewMediaSlideNum] = useState('');
 
-  // PPTX Export Progress State
+  // PPTX Export & Pre/Post Verification State
   const [exportingPptx, setExportingPptx] = useState(false);
   const [exportPercent, setExportPercent] = useState(0);
   const [exportStatusText, setExportStatusText] = useState('');
   const [exportError, setExportError] = useState<string | null>(null);
+  const [auditingSlides, setAuditingSlides] = useState(false);
+  const [preAuditReport, setPreAuditReport] = useState<Stage6PreExportAuditResult | null>(null);
+  const [postVerifyReport, setPostVerifyReport] = useState<Stage6PostExportVerifyResult | null>(null);
+  const [autoLayoutMsg, setAutoLayoutMsg] = useState<string | null>(null);
 
-  // Google Drive Upload Panel State (Stage 6 Only)
-  const [driveUploadMode, setDriveUploadMode] = useState<'pptx' | 'gslides'>('pptx');
+  // AI Target-Audience Readability Analyzer State (Stage 6)
+  const [analyzingReadability, setAnalyzingReadability] = useState(false);
+  const [readabilityStatusMsg, setReadabilityStatusMsg] = useState('');
+  const [readabilityError, setReadabilityError] = useState<string | null>(null);
+  const [readabilityResult, setReadabilityResult] =
+    useState<Stage6ReadabilityAnalysisResult | null>(null);
+  const [readabilityReportOpen, setReadabilityReportOpen] = useState(true);
+
+  // Google Drive Upload Panel State (Stage 6 Only — Default to Google Slides)
+  const [driveUploadMode, setDriveUploadMode] = useState<'pptx' | 'gslides'>('gslides');
   const [driveCustomFileName, setDriveCustomFileName] = useState('');
   const [uploadingDrive, setUploadingDrive] = useState(false);
   const [driveUploadPercent, setDriveUploadPercent] = useState(0);
@@ -1194,11 +1435,30 @@ export function Stage6SlidesView({
   const [pendingDeleteRecord, setPendingDeleteRecord] = useState<DriveSavedRecord | null>(null);
   const [deletingRecordId, setDeletingRecordId] = useState<string | null>(null);
 
+  // Batch Generate All Weeks + Full Bundle Save to Google Drive (Stage 6 Only)
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [batchSelectedWeeks, setBatchSelectedWeeks] = useState<number[]>(() =>
+    Array.from({ length: 15 }, (_, i) => i + 1)
+  );
+  const [batchSkipExisting, setBatchSkipExisting] = useState(false);
+  const [batchSlideFormat, setBatchSlideFormat] = useState<'gslides' | 'pptx'>('gslides');
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchPercent, setBatchPercent] = useState(0);
+  const [batchMessage, setBatchMessage] = useState('');
+  const [batchCurrentWeek, setBatchCurrentWeek] = useState<number | null>(null);
+  const [batchTotalTargetWeeks, setBatchTotalTargetWeeks] = useState(0);
+  const [batchResults, setBatchResults] = useState<Stage6BatchWeekResult[]>([]);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const [batchCancelled, setBatchCancelled] = useState(false);
+  const batchCancelRef = useRef(false);
+  const batchProgressRef = useRef<HTMLDivElement | null>(null);
+
   const localImageInputRef = useRef<HTMLInputElement | null>(null);
   const localBgImageInputRef = useRef<HTMLInputElement | null>(null);
   const extraMediaFileInputRef = useRef<HTMLInputElement | null>(null);
   const multiDriveFilesInputRef = useRef<HTMLInputElement | null>(null);
   const docFileInputRef = useRef<HTMLInputElement | null>(null);
+  const slideTemplateFileInputRef = useRef<HTMLInputElement | null>(null);
   const localPptxDriveInputRef = useRef<HTMLInputElement | null>(null);
   const driveSectionRef = useRef<HTMLDivElement | null>(null);
   const extraLocalFilesRef = useRef<Map<string, File>>(new Map());
@@ -1213,19 +1473,34 @@ export function Stage6SlidesView({
           : 'google-sites-blueprint';
       const contentCount = clampStage6ContentSlideCount(
         data.designConfig.contentSlideCount ??
-          Math.max(1, (data.designConfig.targetSlideCount || data.slides.length || 16) - 6)
+          inferStage6ContentSlideCountFromTotal(
+            data.designConfig.targetSlideCount || data.slides.length || 18
+          )
       );
+      const savedSummarySec = Array.isArray(data.designConfig.outlineSections)
+        ? data.designConfig.outlineSections.find(
+            (s) => s.slideRole === 'summary' || s.id === 'gsb-sec-summary'
+          )
+        : undefined;
+      const summaryCount =
+        savedSummarySec && Number.isFinite(Number(savedSummarySec.slideCount)) && Number(savedSummarySec.slideCount) >= 1
+          ? Math.min(8, Math.max(1, Math.round(Number(savedSummarySec.slideCount))))
+          : computeStage6SummarySlideCount(contentCount);
       const safeCount =
         tplId === 'google-sites-blueprint'
-          ? clampStage6SlideCount(contentCount + 6)
+          ? computeStage6BlueprintTotalSlides(contentCount, summaryCount)
           : clampStage6SlideCount(
-              data.designConfig.targetSlideCount || data.slides.length || targetSlideCount || 16
+              data.designConfig.targetSlideCount || data.slides.length || targetSlideCount || 18
             );
+      const hasSummarySection = Boolean(savedSummarySec);
       const existingSections =
         Array.isArray(data.designConfig.outlineSections) &&
-        data.designConfig.outlineSections.length > 0
+        data.designConfig.outlineSections.length > 0 &&
+        (tplId !== 'google-sites-blueprint' || hasSummarySection)
           ? data.designConfig.outlineSections.map((s) => ({ ...s }))
-          : buildScaledOutlineSections(tplId, safeCount);
+          : tplId === 'google-sites-blueprint'
+            ? buildGoogleSitesBlueprintOutlineSections(contentCount, summaryCount)
+            : buildScaledOutlineSections(tplId, safeCount);
       setDesignConfig({
         ...data.designConfig,
         targetSlideCount: safeCount,
@@ -1248,6 +1523,15 @@ export function Stage6SlidesView({
     setDriveUploadSuccessMsg(null);
     setDriveUploadError(null);
     setOutlineDraftError(null);
+    if (data?.autoReadabilityReport) {
+      setReadabilityResult({
+        ...data.autoReadabilityReport,
+        slides: data.slides || [],
+      });
+      setReadabilityReportOpen(true);
+    } else {
+      setReadabilityResult(null);
+    }
   }, [data?.generatedAt, weekNumber]);
 
   const activeTemplateId: SlideOutlineTemplateId =
@@ -1257,14 +1541,28 @@ export function Stage6SlidesView({
       : 'google-sites-blueprint';
 
   const activeContentSlideCount = clampStage6ContentSlideCount(
-    designConfig.contentSlideCount ?? Math.max(1, (designConfig.targetSlideCount || 16) - 6)
+    designConfig.contentSlideCount ??
+      inferStage6ContentSlideCountFromTotal(designConfig.targetSlideCount || 18)
+  );
+  const customSummarySection = Array.isArray(designConfig.outlineSections)
+    ? designConfig.outlineSections.find((s) => s.slideRole === 'summary' || s.id === 'gsb-sec-summary')
+    : undefined;
+  const activeSummarySlideCount =
+    customSummarySection &&
+    Number.isFinite(Number(customSummarySection.slideCount)) &&
+    Number(customSummarySection.slideCount) >= 1
+      ? Math.min(8, Math.max(1, Math.round(Number(customSummarySection.slideCount))))
+      : computeStage6SummarySlideCount(activeContentSlideCount);
+  const activeBlueprintTotalSlides = computeStage6BlueprintTotalSlides(
+    activeContentSlideCount,
+    activeSummarySlideCount
   );
 
   const outlineSections: SlideOutlineSection[] = useMemo(() => {
     if (Array.isArray(designConfig.outlineSections) && designConfig.outlineSections.length > 0) {
       return designConfig.outlineSections;
     }
-    return buildScaledOutlineSections(activeTemplateId, designConfig.targetSlideCount || 16);
+    return buildScaledOutlineSections(activeTemplateId, designConfig.targetSlideCount || 18);
   }, [designConfig.outlineSections, activeTemplateId, designConfig.targetSlideCount]);
 
   const outlineTotalSlides = useMemo(
@@ -1353,9 +1651,67 @@ export function Stage6SlidesView({
     }));
   };
 
+  // Sync diverse basic settings & deck-wide background changes into both designConfig and active Stage6SlidesData
+  const updateDeckDesignConfig = (patch: Partial<SlideDesignConfig>) => {
+    setDesignConfig((prev) => {
+      const nextCfg: SlideDesignConfig = {
+        ...prev,
+        ...patch,
+      };
+      if (data) {
+        const clearsPerSlideBg =
+          'backgroundMode' in patch ||
+          'backgroundColorHex' in patch ||
+          'backgroundGradientId' in patch ||
+          'backgroundGradientDirection' in patch ||
+          'backgroundPatternId' in patch ||
+          'backgroundImageUrl' in patch ||
+          'backgroundImageFit' in patch ||
+          'backgroundOverlayOpacity' in patch ||
+          'backgroundOverlayTone' in patch;
+
+        const nextSlides = clearsPerSlideBg
+          ? data.slides.map((s) => ({
+              ...s,
+              ...('backgroundMode' in patch ? { backgroundMode: undefined } : {}),
+              ...('backgroundColorHex' in patch ? { backgroundColorHex: undefined } : {}),
+              ...('backgroundGradientId' in patch ? { backgroundGradientId: undefined } : {}),
+              ...('backgroundGradientDirection' in patch
+                ? { backgroundGradientDirection: undefined }
+                : {}),
+              ...('backgroundPatternId' in patch ? { backgroundPatternId: undefined } : {}),
+              ...('backgroundImageFit' in patch ? { backgroundImageFit: undefined } : {}),
+              ...('backgroundImageUrl' in patch ? { backgroundImageUrl: undefined } : {}),
+              ...('backgroundImageCredit' in patch ? { backgroundImageCredit: undefined } : {}),
+              ...('backgroundImageSourceType' in patch
+                ? { backgroundImageSourceType: undefined }
+                : {}),
+              ...('backgroundImageSourceUrl' in patch
+                ? { backgroundImageSourceUrl: undefined }
+                : {}),
+              ...('backgroundImageLicense' in patch ? { backgroundImageLicense: undefined } : {}),
+              ...('backgroundImageFileName' in patch ? { backgroundImageFileName: undefined } : {}),
+              ...('backgroundOverlayOpacity' in patch
+                ? { backgroundOverlayOpacity: undefined }
+                : {}),
+              ...('backgroundOverlayTone' in patch ? { backgroundOverlayTone: undefined } : {}),
+            }))
+          : data.slides;
+
+        onChange({
+          ...data,
+          designConfig: nextCfg,
+          slides: nextSlides,
+        });
+      }
+      return nextCfg;
+    });
+  };
+
   const applyContentSlideCount = (nextN: number) => {
     const safeN = clampStage6ContentSlideCount(nextN);
-    const total = clampStage6SlideCount(safeN + 6);
+    const summaryCount = computeStage6SummarySlideCount(safeN);
+    const total = computeStage6BlueprintTotalSlides(safeN, summaryCount);
     setContentCountInput(String(safeN));
     setSlideCountInput(String(total));
     setDesignConfig((prev) => ({
@@ -1363,7 +1719,7 @@ export function Stage6SlidesView({
       outlineTemplateId: 'google-sites-blueprint',
       contentSlideCount: safeN,
       targetSlideCount: total,
-      outlineSections: buildGoogleSitesBlueprintOutlineSections(safeN),
+      outlineSections: buildGoogleSitesBlueprintOutlineSections(safeN, summaryCount),
       bodyFontSizePt: STAGE6_BODY_FONT_SIZE_PT,
     }));
     onChangeTargetSlideCount(total);
@@ -1373,16 +1729,19 @@ export function Stage6SlidesView({
     const safe = clampStage6SlideCount(nextCount);
     setSlideCountInput(String(safe));
     if (activeTemplateId === 'google-sites-blueprint') {
-      const safeN = clampStage6ContentSlideCount(safe - 6);
+      const safeN = inferStage6ContentSlideCountFromTotal(safe);
+      const summaryCount = computeStage6SummarySlideCount(safeN);
+      const total = computeStage6BlueprintTotalSlides(safeN, summaryCount);
       setContentCountInput(String(safeN));
+      setSlideCountInput(String(total));
       setDesignConfig((prev) => ({
         ...prev,
         contentSlideCount: safeN,
-        targetSlideCount: safeN + 6,
-        outlineSections: buildGoogleSitesBlueprintOutlineSections(safeN),
+        targetSlideCount: total,
+        outlineSections: buildGoogleSitesBlueprintOutlineSections(safeN, summaryCount),
         bodyFontSizePt: STAGE6_BODY_FONT_SIZE_PT,
       }));
-      onChangeTargetSlideCount(safeN + 6);
+      onChangeTargetSlideCount(total);
       return;
     }
     setDesignConfig((prev) => {
@@ -1394,7 +1753,7 @@ export function Stage6SlidesView({
       return {
         ...prev,
         targetSlideCount: safe,
-        contentSlideCount: clampStage6ContentSlideCount(safe - 6),
+        contentSlideCount: inferStage6ContentSlideCountFromTotal(safe),
         outlineSections: scaled,
         bodyFontSizePt: STAGE6_BODY_FONT_SIZE_PT,
       };
@@ -1408,12 +1767,12 @@ export function Stage6SlidesView({
     setOutlineDraftError(null);
     setDesignConfig((prev) => {
       const safeN = clampStage6ContentSlideCount(
-        prev.contentSlideCount ?? Math.max(1, (prev.targetSlideCount || 16) - 6)
+        prev.contentSlideCount ?? inferStage6ContentSlideCountFromTotal(prev.targetSlideCount || 18)
       );
       const safeCount =
         templateId === 'google-sites-blueprint'
-          ? clampStage6SlideCount(safeN + 6)
-          : clampStage6SlideCount(prev.targetSlideCount || 16);
+          ? computeStage6BlueprintTotalSlides(safeN)
+          : clampStage6SlideCount(prev.targetSlideCount || 18);
       const nextSections =
         templateId === 'google-sites-blueprint'
           ? buildGoogleSitesBlueprintOutlineSections(safeN)
@@ -1567,6 +1926,7 @@ export function Stage6SlidesView({
           ? `${customParsedDoc.courseTitle}\n\n${customParsedDoc.extractedSummary}`
           : pastedText.trim() || undefined,
         audience: designConfig.audience,
+        audienceCustomRequirements: designConfig.audienceCustomRequirements,
         bloomLevels: designConfig.bloomLevels,
         onStage: setOutlineDraftMsg,
       });
@@ -1636,7 +1996,7 @@ export function Stage6SlidesView({
       }>(startJson.jobId, {
         onStageUpdate: setParseStageMsg,
         fallbackError: 'ไม่สามารถตรวจสอบสถานะการวิเคราะห์เอกสารได้',
-        maxPolls: 180,
+        maxPolls: 360,
         intervalMs: 1500,
       });
 
@@ -1654,19 +2014,18 @@ export function Stage6SlidesView({
     }
   };
 
-  // Trigger Stage 6 AI Slide Generation
-  const handleTriggerGenerate = () => {
+  const buildFinalDesignConfigForGeneration = (): SlideDesignConfig => {
     const isBlueprint = activeTemplateId === 'google-sites-blueprint';
     const safeN = clampStage6ContentSlideCount(activeContentSlideCount);
     const desiredCount = isBlueprint
-      ? clampStage6SlideCount(safeN + 6)
+      ? computeStage6BlueprintTotalSlides(safeN, activeSummarySlideCount)
       : clampStage6SlideCount(
           outlineTotalSlides >= STAGE6_MIN_SLIDES && outlineTotalSlides <= STAGE6_MAX_SLIDES
             ? outlineTotalSlides
-            : designConfig.targetSlideCount || 16
+            : designConfig.targetSlideCount || 18
         );
     const normalizedSections = isBlueprint
-      ? buildGoogleSitesBlueprintOutlineSections(safeN)
+      ? buildGoogleSitesBlueprintOutlineSections(safeN, activeSummarySlideCount)
       : scaleSectionsPreservingContent(outlineSections, desiredCount);
     const finalConfig: SlideDesignConfig = {
       ...designConfig,
@@ -1680,6 +2039,12 @@ export function Stage6SlidesView({
     setSlideCountInput(String(desiredCount));
     setContentCountInput(String(safeN));
     onChangeTargetSlideCount(desiredCount);
+    return finalConfig;
+  };
+
+  // Trigger Stage 6 AI Slide Generation
+  const handleTriggerGenerate = () => {
+    const finalConfig = buildFinalDesignConfigForGeneration();
 
     const req: Stage6GenerateRequest = {
       weekNumber: selectedWeekOption.weekNumber,
@@ -1691,6 +2056,100 @@ export function Stage6SlidesView({
         : pastedText.trim() || undefined,
     };
     onGenerate(req);
+  };
+
+  const generatedWeekSet = useMemo(() => new Set(generatedWeekNumbers), [generatedWeekNumbers]);
+  const savedDriveWeekSet = useMemo(() => new Set(savedDriveWeekNumbers), [savedDriveWeekNumbers]);
+
+  const openBatchGenerateModal = () => {
+    const allNums = availableWeeks.map((w) => w.weekNumber);
+    setBatchSelectedWeeks(allNums.length > 0 ? allNums : Array.from({ length: 15 }, (_, i) => i + 1));
+    setBatchSlideFormat('gslides');
+    setBatchError(null);
+    setBatchModalOpen(true);
+  };
+
+  const toggleBatchWeek = (wk: number) => {
+    setBatchSelectedWeeks((prev) =>
+      prev.includes(wk) ? prev.filter((item) => item !== wk) : [...prev, wk].sort((a, b) => a - b)
+    );
+  };
+
+  const handleConfirmBatchGenerateAndSave = async () => {
+    if (!onBatchGenerateAndSaveToDrive || batchSelectedWeeks.length === 0 || batchRunning) {
+      return;
+    }
+
+    const finalConfig = buildFinalDesignConfigForGeneration();
+    const weekTopicsByNumber: Record<number, { mainTopic: string; subtopics: string[] }> = {};
+    for (const wkOpt of availableWeeks) {
+      weekTopicsByNumber[wkOpt.weekNumber] = {
+        mainTopic: wkOpt.mainTopic,
+        subtopics: wkOpt.subtopics || [],
+      };
+    }
+
+    const orderedWeeks = [...batchSelectedWeeks].sort((a, b) => a - b);
+    setBatchModalOpen(false);
+    setBatchRunning(true);
+    setBatchCancelled(false);
+    batchCancelRef.current = false;
+    setBatchError(null);
+    setBatchResults([]);
+    setBatchPercent(2);
+    setBatchCurrentWeek(orderedWeeks[0]);
+    setBatchTotalTargetWeeks(orderedWeeks.length);
+    setBatchMessage(
+      `กำลังเตรียมสร้างสไลด์ ${orderedWeeks.length} สัปดาห์ (${finalConfig.targetSlideCount} หน้า/สัปดาห์) และบันทึกครบชุดเข้า Google Drive...`
+    );
+
+    setTimeout(() => {
+      batchProgressRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 80);
+
+    try {
+      const finalResults = await onBatchGenerateAndSaveToDrive({
+        weekNumbers: orderedWeeks,
+        designConfig: finalConfig,
+        weekTopicsByNumber,
+        customSourceText: customParsedDoc
+          ? `${customParsedDoc.courseTitle}\n\n${customParsedDoc.extractedSummary}`
+          : pastedText.trim() || undefined,
+        skipExistingSlides: batchSkipExisting,
+        bundleSlideFormat: batchSlideFormat,
+        shouldCancel: () => batchCancelRef.current,
+        onProgress: (info) => {
+          setBatchPercent(info.percent);
+          setBatchMessage(info.message);
+          setBatchCurrentWeek(info.weekNumber);
+          setBatchResults(info.results);
+        },
+      });
+      setBatchResults(finalResults);
+      const okCount = finalResults.filter((r) => r.status === 'completed').length;
+      const failCount = finalResults.filter((r) => r.status === 'failed').length;
+      if (batchCancelRef.current) {
+        setBatchCancelled(true);
+        setBatchMessage(
+          `หยุดการทำงานแล้ว — ดำเนินการเสร็จและบันทึกเข้า Google Drive ไปแล้ว ${okCount}/${orderedWeeks.length} สัปดาห์`
+        );
+      } else {
+        setBatchPercent(100);
+        setBatchMessage(
+          failCount > 0
+            ? `เสร็จสิ้น ${okCount}/${orderedWeeks.length} สัปดาห์ (บันทึกครบชุดเข้า Google Drive แล้ว · ไม่สำเร็จ ${failCount} สัปดาห์)`
+            : `สร้างสไลด์และบันทึกครบชุดเข้า Google Drive สำเร็จครบทั้ง ${okCount} สัปดาห์แล้ว (Google Slides + โฟลเดอร์ Asset ภาพ + Google Sheet แหล่งที่มา)`
+        );
+      }
+    } catch (err) {
+      setBatchError(
+        err instanceof Error
+          ? err.message
+          : 'เกิดข้อผิดพลาดระหว่างสร้างสไลด์ทุกสัปดาห์และบันทึกลง Google Drive'
+      );
+    } finally {
+      setBatchRunning(false);
+    }
   };
 
   // Instant Client-Side Blueprint Deck Builder (for immediate slide-by-slide layout & text editing)
@@ -1786,6 +2245,93 @@ export function Stage6SlidesView({
     reader.readAsDataURL(file);
   };
 
+  const getCardSlotCountForLayout = (layout?: SlideLayoutType, bulletLen = 3): number => {
+    if (layout === 'four-col-grid') return 4;
+    if (layout === 'timeline-steps' || layout === 'process-steps') {
+      return Math.min(4, Math.max(3, bulletLen || 3));
+    }
+    return 3;
+  };
+
+  const handleCardImageSlotUpdate = (cardIdx: number, patch: Partial<SlideGalleryItem>) => {
+    if (!activeSlide) return;
+    const slotCount = getCardSlotCountForLayout(activeSlide.layout, activeSlide.bulletPoints.length);
+    const base: SlideGalleryItem[] = Array.from({ length: slotCount }, (_, idx) => {
+      const existing = activeSlide.cardImages?.[idx];
+      return existing ? { ...existing } : { caption: '' };
+    });
+    base[cardIdx] = { ...base[cardIdx], ...patch };
+    updateSlideAt(safeActiveIdx, { cardImages: base });
+  };
+
+  const handleCardImageFileUpload = (cardIdx: number, file: File | undefined) => {
+    if (!file || !file.type.startsWith('image/')) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      if (result.startsWith('data:image/')) {
+        handleCardImageSlotUpdate(cardIdx, {
+          url: result,
+          credit: `อัปโหลดโดยผู้สอน (${file.name})`,
+          sourceType: 'upload',
+          license: 'สิทธิ์ของผู้สอน / สื่อประกอบการสอนภายในรายวิชา',
+          fileName: file.name,
+        });
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const [autoFillingCardImages, setAutoFillingCardImages] = useState(false);
+
+  const handleAutoFillCardImagesForActive = async () => {
+    if (!activeSlide || !data || autoFillingCardImages) return;
+    setAutoFillingCardImages(true);
+    setCc0Error(null);
+    try {
+      const slotCount = getCardSlotCountForLayout(activeSlide.layout, activeSlide.bulletPoints.length);
+      const usedUrls = new Set<string>();
+      const nextCards: SlideGalleryItem[] = [];
+
+      for (let cIdx = 0; cIdx < slotCount; cIdx++) {
+        const cardKeyword =
+          activeSlide.cardImageKeywords?.[cIdx]?.trim() ||
+          `${activeSlide.bulletPoints[cIdx] || ''} ${activeSlide.title || data.topicTitle}`.trim();
+        let picked: Cc0ImageCandidate | undefined;
+        try {
+          const json = await fetchApiJson<{ images?: Cc0ImageCandidate[] }>(
+            `/api/studio/stage6-cc0-search?q=${encodeURIComponent(cardKeyword)}&limit=8`,
+            { method: 'GET' },
+            'ไม่สามารถค้นหาภาพประกอบการ์ดจาก Pixabay / Pexels ได้'
+          );
+          const list = json.images || [];
+          picked = list.find((c) => !usedUrls.has(c.url)) || list[0];
+        } catch {
+          picked = undefined;
+        }
+        if (picked) {
+          usedUrls.add(picked.url);
+          nextCards.push({
+            url: picked.url,
+            caption: '',
+            credit: picked.credit || picked.source,
+            sourceType: 'cc0',
+            sourceUrl: picked.sourceUrl || picked.url,
+            license: picked.license || `${picked.source} Free License (CC0)`,
+          });
+        } else {
+          nextCards.push(activeSlide.cardImages?.[cIdx] || { caption: '' });
+        }
+      }
+
+      updateSlideAt(safeActiveIdx, { cardImages: nextCards });
+    } catch (err) {
+      setCc0Error(err instanceof Error ? err.message : 'ไม่สามารถดึงภาพประจำการ์ดได้');
+    } finally {
+      setAutoFillingCardImages(false);
+    }
+  };
+
   // Slide editing helpers
   const slides = data?.slides || [];
   const safeActiveIdx = Math.min(Math.max(0, activeSlideIndex), Math.max(0, slides.length - 1));
@@ -1793,8 +2339,28 @@ export function Stage6SlidesView({
 
   const updateSlideAt = (idx: number, patch: Partial<SlideItem>) => {
     if (!data) return;
-    const nextSlides = data.slides.map((s, i) => (i === idx ? { ...s, ...patch } : s));
+    const nextSlides = data.slides.map((s, i) => {
+      if (i !== idx) return s;
+      // Preserve 100% of slide text, bullets, tables, stats, quotes & images when changing layout!
+      if (patch.layout && patch.layout !== s.layout) {
+        const bridged = preserveDataOnLayoutChange(s, patch.layout);
+        return { ...bridged, ...patch };
+      }
+      return { ...s, ...patch };
+    });
     onChange({ ...data, slides: nextSlides });
+  };
+
+  const handleAutoArrangeAllLayouts = () => {
+    if (!data || data.slides.length === 0) return;
+    const { slides: arranged, changedCount } = autoArrangeStage6Layouts(data.slides);
+    onChange({ ...data, slides: arranged });
+    setAutoLayoutMsg(
+      changedCount > 0
+        ? `AI จัด Layout อัตโนมัติให้เหมาะสมกับเนื้อหาแล้ว ${changedCount} หน้า (ข้อมูลและภาพครบ 100%)`
+        : 'Layout ทุกหน้าถูกจัดให้หลากหลายและเหมาะสมกับเนื้อหาอยู่แล้ว'
+    );
+    setTimeout(() => setAutoLayoutMsg(null), 5000);
   };
 
   const addSlideAfterActive = () => {
@@ -1841,43 +2407,118 @@ export function Stage6SlidesView({
     setActiveSlideIndex(Math.max(0, Math.min(idx, nextSlides.length - 1)));
   };
 
-  const CLOSING_4_ROLES: SlideRoleType[] = ['case-study', 'review', 'questions', 'back-cover'];
+  const CLOSING_4_ROLES: SlideRoleType[] = [
+    'case-study',
+    'review',
+    'summary',
+    'questions',
+    'back-cover',
+    'image-sources',
+  ];
   const missingClosingRoles = CLOSING_4_ROLES.filter(
     (role) => !slides.some((s) => s.slideRole === role)
   );
+  const missingMainClosingCount = missingClosingRoles.filter((r) => r !== 'image-sources').length;
 
-  const handleEnsureClosing4Slides = () => {
-    if (!data) return;
-    if (missingClosingRoles.length === 0) {
-      const firstClosingIdx = slides.findIndex((s) => s.slideRole === 'case-study');
-      if (firstClosingIdx >= 0) {
-        setActiveSlideIndex(firstClosingIdx);
-      }
-      return;
-    }
-    const closingTemplates = buildClosing4Slides({
-      weekNumber: data.weekNumber || weekNumber,
-      weekLabel: data.weekLabel || `สัปดาห์ที่ ${weekNumber}`,
-      topicTitle: data.topicTitle || weekTopic,
-      courseLabel: customParsedDoc?.courseTitle || courseLabel || 'รายวิชาระดับอุดมศึกษา',
-      startSlideNumber: data.slides.length + 1,
-      perSlideMin: 4,
-      ts: Date.now(),
-    });
-    const toAppend = closingTemplates.filter(
-      (tpl) => tpl.slideRole && missingClosingRoles.includes(tpl.slideRole)
-    );
-    const firstAddedIdx = data.slides.length;
-    const nextSlides = [...data.slides, ...toAppend].map((s, i) => ({
+  // Automatically ensure every loaded or generated deck ends with the Image Sources slide (แหล่งที่มาของภาพ)
+  useEffect(() => {
+    if (!data || data.slides.length === 0) return;
+    const hasSourcesSlide = data.slides.some((s) => s.slideRole === 'image-sources');
+    if (hasSourcesSlide) return;
+    const sourcesSlide: SlideItem = {
+      id: `slide-${data.weekNumber || weekNumber}-${Date.now()}-image-sources`,
+      slideNumber: data.slides.length + 1,
+      slideRole: 'image-sources',
+      phase: 'Wrap-up & Q&A',
+      sectionTag: SLIDE_ROLE_LABELS['image-sources'],
+      layout: 'quote-takeaway',
+      splitDirection: 'image-right',
+      title: 'แหล่งที่มาของภาพ',
+      subtitle: data.topicTitle || weekTopic,
+      bulletPoints: [
+        'แสดงรายการแหล่งที่มาและลิขสิทธิ์ของภาพประกอบทุกสไลด์โดยอัตโนมัติ',
+      ],
+      visualCue: 'สไลด์ท้ายสุดแสดงรายการแหล่งที่มาของภาพประกอบทั้งหมด',
+      speakerNotes: `สไลด์หน้าสุดท้ายนี้รวบรวมแหล่งที่มาและเครดิตของภาพประกอบทุกภาพที่ใช้ในบทเรียนเรื่อง ${data.topicTitle || weekTopic}`,
+      durationMinutes: 1,
+      alignedSlo: `SLO สัปดาห์ที่ ${data.weekNumber || weekNumber}`,
+    };
+    const nextSlides = [...data.slides, sourcesSlide].map((s, idx) => ({
       ...s,
-      slideNumber: i + 1,
+      slideNumber: idx + 1,
     }));
     onChange({
       ...data,
       slides: nextSlides,
       targetSlideCount: nextSlides.length,
     });
-    setActiveSlideIndex(firstAddedIdx);
+  }, [data, weekNumber, weekTopic, onChange]);
+
+  const handleEnsureClosing4Slides = () => {
+    if (!data) return;
+    if (missingClosingRoles.length === 0) {
+      const summaryIdx = slides.findIndex((s) => s.slideRole === 'summary');
+      const firstClosingIdx =
+        summaryIdx >= 0
+          ? summaryIdx
+          : slides.findIndex((s) => s.slideRole === 'case-study');
+      if (firstClosingIdx >= 0) {
+        setActiveSlideIndex(firstClosingIdx);
+      }
+      return;
+    }
+    const existingContentSlides = data.slides.filter((s) => s.slideRole === 'content');
+    const closingTemplates = buildClosing4Slides({
+      weekNumber: data.weekNumber || weekNumber,
+      weekLabel: data.weekLabel || `สัปดาห์ที่ ${weekNumber}`,
+      topicTitle: data.topicTitle || weekTopic,
+      courseLabel: customParsedDoc?.courseTitle || courseLabel || 'รายวิชาระดับอุดมศึกษา',
+      contentCount: existingContentSlides.length || activeContentSlideCount,
+      contentSlides: existingContentSlides,
+      startSlideNumber: data.slides.length + 1,
+      perSlideMin: 4,
+      ts: Date.now(),
+    });
+
+    // Separate core slides vs closing slides so missing roles (especially 'summary') are inserted in the exact canonical order:
+    // ...core -> case-study -> review -> summary (1..K) -> questions -> back-cover -> image-sources
+    const closingSet = new Set<SlideRoleType>(CLOSING_4_ROLES);
+    const nonClosingSlides = data.slides.filter(
+      (s) => !s.slideRole || !closingSet.has(s.slideRole)
+    );
+    const existingByRole = (role: SlideRoleType) =>
+      data.slides.filter((s) => s.slideRole === role);
+    const templateByRole = (role: SlideRoleType) =>
+      closingTemplates.filter((s) => s.slideRole === role);
+
+    const orderedTail: SlideItem[] = [];
+    let focusSlideId: string | null = null;
+    for (const role of CLOSING_4_ROLES) {
+      const existing = existingByRole(role);
+      if (existing.length > 0) {
+        orderedTail.push(...existing);
+      } else {
+        const added = templateByRole(role);
+        if (added.length > 0 && !focusSlideId) {
+          focusSlideId = added[0].id;
+        }
+        orderedTail.push(...added);
+      }
+    }
+
+    const merged = [...nonClosingSlides, ...orderedTail].map((s, i) => ({
+      ...s,
+      slideNumber: i + 1,
+    }));
+    const focusIdx = focusSlideId
+      ? merged.findIndex((s) => s.id === focusSlideId)
+      : nonClosingSlides.length;
+    onChange({
+      ...data,
+      slides: merged,
+      targetSlideCount: merged.length,
+    });
+    setActiveSlideIndex(Math.max(0, Math.min(focusIdx, merged.length - 1)));
   };
 
   // CC0 Image Search
@@ -1894,20 +2535,337 @@ export function Stage6SlidesView({
       );
       setCc0Results(json.images || []);
       if (!json.images || json.images.length === 0) {
-        setCc0Error('ไม่พบรูปภาพ CC0 ที่ตรงกับคำค้น ลองใช้คำภาษาอังกฤษที่กว้างขึ้น เช่น "business meeting" หรือ "students laptop"');
+        setCc0Error('ไม่พบรูปภาพจาก Pixabay หรือ Pexels ที่ตรงกับคำค้น ลองปรับคำค้นให้สั้นลง เช่น "warehouse logistics" หรือ "graphic design"');
       }
     } catch (err) {
-      setCc0Error(err instanceof Error ? err.message : 'ไม่สามารถค้นหารูปภาพ CC0 ได้');
+      setCc0Error(err instanceof Error ? err.message : 'ไม่สามารถค้นหารูปภาพจาก Pixabay และ Pexels ได้');
     } finally {
       setCc0Loading(false);
     }
   };
 
   const openCc0PickerForActive = () => {
-    const initialQ = activeSlide?.imageKeywords || 'modern education technology';
+    const initialQ = (
+      activeSlide?.cc0SearchKeywords ||
+      activeSlide?.imageKeywords ||
+      activeSlide?.title ||
+      data?.topicTitle ||
+      ''
+    ).trim();
     setCc0Query(initialQ);
     setCc0PickerOpen(true);
-    void runCc0Search(initialQ);
+    if (initialQ) {
+      void runCc0Search(initialQ);
+    }
+  };
+
+  // Normalize Pixabay & Pexels photo URLs to a canonical photo ID so variants never duplicate across slides
+  const extractCanonicalPhotoIdClient = (rawUrl: string): string => {
+    const u = (rawUrl || '').trim();
+    if (!u) return '';
+    const pexelsMatch = u.match(/pexels-photo-(\d+)/i) || u.match(/photos\/(\d+)\//i);
+    if (pexelsMatch?.[1]) return `pexels:${pexelsMatch[1]}`;
+    const pixabayMatch = u.match(/_(\d{5,})(?:_\d+)?\.[a-z]+/i) || u.match(/\/(\d{6,})(?:_|\.)/);
+    if (pixabayMatch?.[1]) return `pixabay:${pixabayMatch[1]}`;
+    return u.split('?')[0].toLowerCase();
+  };
+
+  // Upload Slide Template Reference image (resized to JPEG <= 1280px for multimodal Gemini layout guidance)
+  const handleSlideTemplateUpload = (file: File | undefined) => {
+    if (!file || !file.type.startsWith('image/')) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!rawDataUrl.startsWith('data:image/')) return;
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 1280;
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const w = Math.max(1, Math.round((img.width || 1280) * scale));
+          const h = Math.max(1, Math.round((img.height || 720) * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(img, 0, 0, w, h);
+            const compressed = canvas.toDataURL('image/jpeg', 0.82);
+            setDesignConfig((prev) => ({
+              ...prev,
+              slideTemplateReference: {
+                fileName: file.name,
+                mimeType: 'image/jpeg',
+                dataUrl: compressed,
+                notes: prev.slideTemplateReference?.notes || '',
+              },
+            }));
+            return;
+          }
+        } catch {
+          // fallback to raw data url
+        }
+        setDesignConfig((prev) => ({
+          ...prev,
+          slideTemplateReference: {
+            fileName: file.name,
+            mimeType: file.type || 'image/png',
+            dataUrl: rawDataUrl,
+            notes: prev.slideTemplateReference?.notes || '',
+          },
+        }));
+      };
+      img.onerror = () => {
+        setDesignConfig((prev) => ({
+          ...prev,
+          slideTemplateReference: {
+            fileName: file.name,
+            mimeType: file.type || 'image/png',
+            dataUrl: rawDataUrl,
+            notes: prev.slideTemplateReference?.notes || '',
+          },
+        }));
+      };
+      img.src = rawDataUrl;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // AI Target-Audience Readability Analysis & Refinement across ALL slides
+  const handleAnalyzeReadabilityForAudience = async () => {
+    if (!data || !data.slides.length || analyzingReadability) return;
+    setAnalyzingReadability(true);
+    setReadabilityError(null);
+    setReadabilityStatusMsg('กำลังส่งสไลด์ทุกหน้าให้ AI วิเคราะห์ความอ่านง่ายตามกลุ่มเป้าหมาย...');
+    try {
+      const start = await fetchApiJson<{ jobId: string }>(
+        '/api/studio/stage6-analyze-readability',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            topicTitle: data.topicTitle || courseLabel,
+            courseTitle: data.topicTitle || courseLabel,
+            weekNumber: data.weekNumber || weekNumber,
+            audience: designConfig.audience || 'Gen Z',
+            audienceCustomRequirements: designConfig.audienceCustomRequirements || '',
+            languageStyle: designConfig.languageStyle || '',
+            slides: data.slides,
+          }),
+        },
+        'ไม่สามารถเริ่มวิเคราะห์ความอ่านง่ายของสไลด์ได้'
+      );
+      const polled = await pollApiJob<Stage6ReadabilityAnalysisResult>(start.jobId, {
+        onStageUpdate: (stageText) => {
+          setReadabilityStatusMsg(stageText || 'กำลังวิเคราะห์ความอ่านง่ายของสไลด์...');
+        },
+        fallbackError: 'ไม่สามารถวิเคราะห์ความอ่านง่ายของสไลด์ได้',
+        maxPolls: Math.max(400, data.slides.length * 8),
+      });
+      const result = polled.data;
+      setReadabilityResult(result);
+      setReadabilityReportOpen(true);
+      if (Array.isArray(result.slides) && result.slides.length > 0) {
+        onChange({
+          ...data,
+          designConfig: {
+            ...(data.designConfig || designConfig),
+            audience: designConfig.audience,
+            audienceCustomRequirements: designConfig.audienceCustomRequirements,
+            languageStyle: designConfig.languageStyle,
+          },
+          slides: result.slides,
+        });
+      }
+      setReadabilityStatusMsg('');
+    } catch (err) {
+      setReadabilityError(
+        err instanceof Error ? err.message : 'ไม่สามารถวิเคราะห์ความอ่านง่ายของสไลด์ได้'
+      );
+    } finally {
+      setAnalyzingReadability(false);
+    }
+  };
+
+  // Refresh ALL slides in the current deck with strictly unique content-matched Pixabay & Pexels images
+  const handleRefreshAllSlidesFromPixabayPexels = async () => {
+    if (!data || refreshingAllImages) return;
+    setRefreshingAllImages(true);
+    setCc0Error(null);
+    try {
+      const usedKeys = new Set<string>();
+      const queryCache = new Map<string, Cc0ImageCandidate[]>();
+      const updatedSlides = [...data.slides];
+      const diverseFallbackQueries = [
+        'asian students classroom modern university laptop',
+        'logistics warehouse container shipping port',
+        'freight cargo truck highway transport industry',
+        'industrial engineer safety helmet inspection factory',
+        'business teamwork meeting office presentation asian',
+        'supply chain digital analytics technology screen',
+        'cargo train railway freight station logistics',
+        'cold storage warehouse industrial pallets',
+        'quality control checklist clipboard inspector',
+        'university library study desk notebook coffee',
+      ];
+      let fallbackCursor = 0;
+
+      const isAlreadyUsed = (cand: Cc0ImageCandidate): boolean => {
+        const canon = extractCanonicalPhotoIdClient(cand.url);
+        return usedKeys.has(cand.url) || (canon ? usedKeys.has(canon) : false);
+      };
+
+      const markAsUsed = (cand: Cc0ImageCandidate) => {
+        usedKeys.add(cand.url);
+        const canon = extractCanonicalPhotoIdClient(cand.url);
+        if (canon) usedKeys.add(canon);
+      };
+
+      const searchCached = async (q: string, limit = 16): Promise<Cc0ImageCandidate[]> => {
+        const cleanQ = q.trim();
+        if (!cleanQ) return [];
+        const key = `${cleanQ.toLowerCase()}::${limit}`;
+        const existing = queryCache.get(key);
+        if (existing) return existing;
+        try {
+          const json = await fetchApiJson<{ images?: Cc0ImageCandidate[] }>(
+            `/api/studio/stage6-cc0-search?q=${encodeURIComponent(cleanQ)}&limit=${limit}`,
+            { method: 'GET' },
+            'ไม่สามารถค้นหารูปภาพจาก Pixabay และ Pexels ได้'
+          );
+          const imgs = json.images || [];
+          queryCache.set(key, imgs);
+          return imgs;
+        } catch {
+          queryCache.set(key, []);
+          return [];
+        }
+      };
+
+      const pickStrictlyUnique = async (
+        queries: string[]
+      ): Promise<Cc0ImageCandidate | undefined> => {
+        for (const rawQ of queries) {
+          const q = (rawQ || '').trim();
+          if (!q) continue;
+          const cands = await searchCached(q, 18);
+          const fresh = cands.find((c) => !isAlreadyUsed(c));
+          if (fresh) {
+            markAsUsed(fresh);
+            return fresh;
+          }
+        }
+        // Rotate diverse safe fallback queries until a strictly unused photo is found
+        for (let attempt = 0; attempt < diverseFallbackQueries.length; attempt++) {
+          const fbQ =
+            diverseFallbackQueries[(fallbackCursor + attempt) % diverseFallbackQueries.length];
+          const fbCands = await searchCached(fbQ, 20);
+          const fresh = fbCands.find((c) => !isAlreadyUsed(c));
+          if (fresh) {
+            fallbackCursor = (fallbackCursor + attempt + 1) % diverseFallbackQueries.length;
+            markAsUsed(fresh);
+            return fresh;
+          }
+        }
+        return undefined;
+      };
+
+      for (let i = 0; i < updatedSlides.length; i++) {
+        const s = updatedSlides[i];
+        if (s.slideRole === 'image-sources') continue;
+
+        const picked = await pickStrictlyUnique([
+          s.cc0SearchKeywords || '',
+          s.imageKeywords || '',
+          `${s.title} ${s.bulletPoints?.[0] || ''}`,
+          s.title || '',
+          data.topicTitle || '',
+        ]);
+
+        if (picked) {
+          const nextSlide: SlideItem = {
+            ...s,
+            imageUrl: picked.url,
+            imageCredit: picked.credit || picked.source,
+            imageSourceType: 'cc0',
+            imageSourceUrl: picked.sourceUrl || picked.url,
+            imageLicense: picked.license || `${picked.source} Free License (CC0)`,
+            mediaDisplayMode: 'image',
+          };
+
+          if (s.layout === 'grid-gallery') {
+            const gPicks: Cc0ImageCandidate[] = [picked];
+            for (let gIdx = 1; gIdx < 3; gIdx++) {
+              const gPick = await pickStrictlyUnique([
+                s.cardImageKeywords?.[gIdx] || '',
+                s.bulletPoints?.[gIdx] || '',
+                s.cc0SearchKeywords || s.imageKeywords || '',
+                s.title || '',
+              ]);
+              if (gPick) gPicks.push(gPick);
+            }
+            nextSlide.galleryItems = gPicks.map((gp) => ({
+              url: gp.url,
+              caption: '',
+              credit: gp.credit || gp.source,
+              sourceType: 'cc0',
+              sourceUrl: gp.sourceUrl || gp.url,
+              license: gp.license,
+            }));
+          }
+
+          const isCardLayout =
+            s.layout === 'hero-3cards' ||
+            s.layout === 'card-grid' ||
+            s.layout === 'four-col-grid' ||
+            s.layout === 'timeline-steps' ||
+            s.layout === 'process-steps' ||
+            s.layout === 'comparison-table';
+          if (isCardLayout) {
+            const cardCount =
+              s.layout === 'comparison-table'
+                ? Math.min(2, Math.max(2, s.bulletPoints?.length || 2))
+                : getCardSlotCountForLayout(s.layout, s.bulletPoints?.length || 3);
+            const cardItems: SlideGalleryItem[] = [];
+            for (let cIdx = 0; cIdx < cardCount; cIdx++) {
+              const cardBullet = (s.bulletPoints?.[cIdx] || '').trim();
+              const cardPick = await pickStrictlyUnique([
+                s.cardImageKeywords?.[cIdx] || '',
+                cardBullet,
+                `${cardBullet} ${s.title || ''}`,
+                s.cc0SearchKeywords || s.title || '',
+              ]);
+              if (cardPick) {
+                cardItems.push({
+                  url: cardPick.url,
+                  caption: '',
+                  credit: cardPick.credit || cardPick.source,
+                  sourceType: 'cc0',
+                  sourceUrl: cardPick.sourceUrl || cardPick.url,
+                  license: cardPick.license || `${cardPick.source} Free License (CC0)`,
+                });
+              }
+            }
+            if (cardItems.length > 0) {
+              nextSlide.cardImages = cardItems;
+            }
+          }
+
+          updatedSlides[i] = nextSlide;
+        }
+      }
+
+      onChange({
+        ...data,
+        slides: updatedSlides,
+      });
+    } catch (err) {
+      setCc0Error(err instanceof Error ? err.message : 'ไม่สามารถดึงภาพจาก Pixabay และ Pexels ได้');
+    } finally {
+      setRefreshingAllImages(false);
+    }
   };
 
   const handleLocalImageUpload = (file: File | undefined) => {
@@ -1930,9 +2888,15 @@ export function Stage6SlidesView({
     reader.readAsDataURL(file);
   };
 
-  // Slide Background Image Customization Handlers (Current Slide or All Slides)
+  // Slide Background Customization Handlers (Current Slide or All Slides)
   const applySlideBackgroundPatch = (
     patch: {
+      backgroundMode?: SlideDesignConfig['backgroundMode'];
+      backgroundColorHex?: string;
+      backgroundGradientId?: SlideDesignConfig['backgroundGradientId'];
+      backgroundGradientDirection?: SlideDesignConfig['backgroundGradientDirection'];
+      backgroundPatternId?: SlideDesignConfig['backgroundPatternId'];
+      backgroundImageFit?: 'cover' | 'contain';
       backgroundImageUrl?: string | undefined;
       backgroundImageCredit?: string | undefined;
       backgroundImageSourceType?: SlideMediaSourceType | undefined;
@@ -1944,54 +2908,47 @@ export function Stage6SlidesView({
     },
     forceScope?: 'current' | 'all'
   ) => {
-    if (!data) return;
-    const scope = forceScope || bgScope;
-    if (scope === 'current') {
-      updateSlideAt(safeActiveIdx, patch);
+    const normalizedPatch = { ...patch };
+    if (normalizedPatch.backgroundImageUrl && !normalizedPatch.backgroundMode) {
+      normalizedPatch.backgroundMode = 'image';
+    } else if (
+      'backgroundImageUrl' in normalizedPatch &&
+      !normalizedPatch.backgroundImageUrl &&
+      !normalizedPatch.backgroundMode
+    ) {
+      normalizedPatch.backgroundMode = 'theme';
+    }
+
+    if (!data) {
+      updateDeckDesignConfig(normalizedPatch);
       return;
     }
-    const baseCfg: SlideDesignConfig = data.designConfig || designConfig;
-    const nextCfg: SlideDesignConfig = {
-      ...baseCfg,
-      ...patch,
-    };
-    // Clear per-slide override for fields applied globally so every slide reflects the deck background
-    const nextSlides = data.slides.map((s) => ({
-      ...s,
-      ...('backgroundImageUrl' in patch ? { backgroundImageUrl: undefined } : {}),
-      ...('backgroundImageCredit' in patch ? { backgroundImageCredit: undefined } : {}),
-      ...('backgroundImageSourceType' in patch ? { backgroundImageSourceType: undefined } : {}),
-      ...('backgroundImageSourceUrl' in patch ? { backgroundImageSourceUrl: undefined } : {}),
-      ...('backgroundImageLicense' in patch ? { backgroundImageLicense: undefined } : {}),
-      ...('backgroundImageFileName' in patch ? { backgroundImageFileName: undefined } : {}),
-      ...('backgroundOverlayOpacity' in patch ? { backgroundOverlayOpacity: undefined } : {}),
-      ...('backgroundOverlayTone' in patch ? { backgroundOverlayTone: undefined } : {}),
-    }));
-    setDesignConfig(nextCfg);
-    onChange({
-      ...data,
-      designConfig: nextCfg,
-      slides: nextSlides,
-    });
+    const scope = forceScope || bgScope;
+    if (scope === 'current') {
+      updateSlideAt(safeActiveIdx, normalizedPatch);
+      return;
+    }
+    updateDeckDesignConfig(normalizedPatch);
   };
 
-  const handleLocalBgImageUpload = (file: File | undefined) => {
-    if (!file || !data) return;
+  const handleLocalBgImageUpload = async (file: File | undefined) => {
+    if (!file) return;
     if (!file.type.startsWith('image/')) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      if (result.startsWith('data:image/')) {
+    try {
+      const compressedDataUrl = await compressBackgroundImageFile(file, 1600);
+      if (compressedDataUrl.startsWith('data:image/')) {
         applySlideBackgroundPatch({
-          backgroundImageUrl: result,
+          backgroundMode: 'image',
+          backgroundImageUrl: compressedDataUrl,
           backgroundImageCredit: `อัปโหลดพื้นหลัง (${file.name})`,
           backgroundImageSourceType: 'upload',
           backgroundImageLicense: 'สิทธิ์ของผู้สอน / พื้นหลังสไลด์ภายในรายวิชา',
           backgroundImageFileName: file.name,
         });
       }
-    };
-    reader.readAsDataURL(file);
+    } catch {
+      // ignore unreadable image file
+    }
   };
 
   const runBgCc0Search = async (queryText: string) => {
@@ -2214,20 +3171,105 @@ export function Stage6SlidesView({
     );
   };
 
-  // PPTX Direct Export with Real Progress Bar
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  // Pre-Export Verification Audit (Checks copy typos, empty slides, and real image reachability)
+  const handleRunPreExportAudit = async () => {
+    if (!data || auditingSlides) return;
+    setAuditingSlides(true);
+    setExportError(null);
+    setExportStatusText('กำลังตรวจสอบความครบถ้วนของข้อความและภาพประกอบทุกหน้า...');
+    try {
+      const report = await auditStage6BeforeExport(data, {
+        verifyRemoteImages: true,
+        onProgress: (msg) => setExportStatusText(msg),
+      });
+      setPreAuditReport(report);
+      if (report.autoFixedCopyCount > 0) {
+        onChange(report.sanitizedData);
+      }
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : 'ไม่สามารถตรวจสอบความพร้อมก่อนส่งออกได้'
+      );
+    } finally {
+      setAuditingSlides(false);
+      setExportStatusText('');
+    }
+  };
+
+  // PPTX Direct Export with Pre-Export Audit, Real Progress Bar & Post-Export ZIP Verification
   const handleDownloadPptxClick = async () => {
     if (!data || exportingPptx) return;
     setExportingPptx(true);
     setExportError(null);
     setExportPercent(5);
-    setExportStatusText('กำลังเริ่มต้นสร้างไฟล์ PowerPoint (.pptx)...');
+    setExportStatusText('กำลังตรวจเช็กความครบถ้วนก่อนสร้างไฟล์ PowerPoint (.pptx)...');
     try {
-      await onDownloadPptx((pct, msg) => {
-        setExportPercent(pct);
-        setExportStatusText(msg);
+      const audit = await auditStage6BeforeExport(data, { verifyRemoteImages: false });
+      setPreAuditReport(audit);
+      const exportData = audit.sanitizedData;
+      if (audit.autoFixedCopyCount > 0) {
+        onChange(exportData);
+      }
+
+      const courseCodeMatch = courseLabel.trim().split(/\s+/)[0] || 'COURSE';
+      const blob = await buildStage6DemoPptxBlob(
+        exportData,
+        courseCodeMatch,
+        courseLabel,
+        (pct, msg) => {
+          setExportPercent(Math.min(92, pct));
+          setExportStatusText(msg);
+        }
+      );
+
+      setExportPercent(95);
+      setExportStatusText('กำลังตรวจสอบความสมบูรณ์ของไฟล์ PowerPoint (.pptx) หลังส่งออก...');
+      const hasSourcesSlide = exportData.slides.some((s) => s.slideRole === 'image-sources');
+      const expectedSlides = hasSourcesSlide
+        ? exportData.slides.length
+        : exportData.slides.length + 1;
+      const expectedImages = exportData.slides.filter(
+        (s) => s.slideRole !== 'image-sources' && Boolean(s.imageUrl)
+      ).length;
+      const verify = await verifyStage6ExportedBlob({
+        blob,
+        format: 'pptx',
+        expectedSlides,
+        expectedImages,
       });
+      setPostVerifyReport(verify);
+      setExportPercent(100);
+
+      const safeCode = courseCodeMatch.replace(/[^a-zA-Z0-9_-]/g, '') || 'COURSE';
+      const fileName = `${safeCode}_Week${String(weekNumber).padStart(2, '0')}_Slides_16x9.pptx`;
+      triggerBlobDownload(blob, fileName);
     } catch (err) {
-      setExportError(err instanceof Error ? err.message : 'ไม่สามารถส่งออกไฟล์ .pptx ได้');
+      // Fallback to parent handler if direct verification builder throws
+      try {
+        await onDownloadPptx((pct, msg) => {
+          setExportPercent(pct);
+          setExportStatusText(msg);
+        });
+      } catch (fallbackErr) {
+        setExportError(
+          fallbackErr instanceof Error
+            ? fallbackErr.message
+            : err instanceof Error
+              ? err.message
+              : 'ไม่สามารถส่งออกไฟล์ .pptx ได้'
+        );
+      }
     } finally {
       setTimeout(() => {
         setExportingPptx(false);
@@ -2237,9 +3279,9 @@ export function Stage6SlidesView({
     }
   };
 
-  // Stage 6 Direct Google Drive Upload Handler (PPTX, Google Slides, Attribution Doc, Media Files, Full Bundle)
+  // Stage 6 Direct Google Drive Upload Handler (Google Slides, PPTX, Google Sheet, Asset Folder, Full Bundle)
   const handleUploadDriveClick = async (opts?: {
-    mode?: 'pptx' | 'gslides' | 'attribution-gdoc' | 'media-files' | 'full-bundle';
+    mode?: Stage6DriveUploadRequest['mode'];
     localFile?: File;
     localFiles?: File[];
   }) => {
@@ -2247,22 +3289,37 @@ export function Stage6SlidesView({
     const mode = opts?.mode || driveUploadMode;
     if (!opts?.localFile && !(opts?.localFiles && opts.localFiles.length > 0) && !data) return;
 
+    // Run lightweight copy cleanup before uploading to Drive
+    let latestData = data;
+    if (data && !opts?.localFile && !(opts?.localFiles && opts.localFiles.length > 0)) {
+      const audit = await auditStage6BeforeExport(data, { verifyRemoteImages: false });
+      setPreAuditReport(audit);
+      if (audit.autoFixedCopyCount > 0) {
+        latestData = audit.sanitizedData;
+        onChange(audit.sanitizedData);
+      }
+    }
+
     setUploadingDrive(true);
     setDriveUploadError(null);
     setDriveUploadSuccessMsg(null);
     setDriveUploadPercent(6);
     setDriveUploadStatus(
       mode === 'full-bundle'
-        ? 'กำลังเตรียมอัปโหลดชุดไฟล์ทั้งหมด (สไลด์ + เอกสารแหล่งที่มา + ไฟล์สื่อ) เข้า Google Drive...'
-        : mode === 'attribution-gdoc'
-          ? 'กำลังสร้างเอกสารแหล่งที่มาของภาพ วิดีโอ และสื่อประกอบเป็น Google Docs...'
-          : mode === 'media-files' && opts?.localFiles
-            ? `กำลังอัปโหลดไฟล์สื่อ ${opts.localFiles.length} ไฟล์เข้า Google Drive...`
-            : opts?.localFile
-              ? `กำลังเตรียมอัปโหลดไฟล์ ${opts.localFile.name} เข้า Google Drive...`
-              : mode === 'gslides'
-                ? 'กำลังสร้างสไลด์ 16:9 และเตรียมแปลงเป็น Google Slides...'
-                : 'กำลังสร้างไฟล์ PowerPoint (.pptx) เพื่ออัปโหลดเข้า Google Drive...'
+        ? 'กำลังรวบรวมภาพเข้าโฟลเดอร์ Asset + สร้าง Google Sheet แหล่งที่มา + อัปโหลด Google Slides...'
+        : mode === 'attribution-gsheet'
+          ? 'กำลังสร้างตารางแหล่งที่มาและลิงก์ภาพเป็น Google Sheet บน Google Drive...'
+          : mode === 'asset-folder'
+            ? 'กำลังรวบรวมและอัปโหลดไฟล์ภาพประกอบทุกหน้าเข้าโฟลเดอร์ Asset รายวิชา...'
+            : mode === 'attribution-gdoc'
+              ? 'กำลังสร้างเอกสารแหล่งที่มาของภาพ วิดีโอ และสื่อประกอบเป็น Google Docs...'
+              : mode === 'media-files' && opts?.localFiles
+                ? `กำลังอัปโหลดไฟล์สื่อ ${opts.localFiles.length} ไฟล์เข้า Google Drive...`
+                : opts?.localFile
+                  ? `กำลังเตรียมอัปโหลดไฟล์ ${opts.localFile.name} เข้า Google Drive...`
+                  : mode === 'gslides'
+                    ? 'กำลังสร้างสไลด์ 16:9 พร้อมโลโก้ SPU และแปลงเป็น Google Slides...'
+                    : 'กำลังสร้างไฟล์ PowerPoint (.pptx) เพื่ออัปโหลดเข้า Google Drive...'
     );
 
     try {
@@ -2273,9 +3330,18 @@ export function Stage6SlidesView({
         localFile: opts?.localFile,
         localFiles: opts?.localFiles,
         extraLocalFiles: extraLocalFilesRef.current,
+        onBundleMeta: (meta) => {
+          if (!latestData) return;
+          latestData = {
+            ...latestData,
+            ...(meta.attributionSheetUrl ? { attributionSheetUrl: meta.attributionSheetUrl } : {}),
+            ...(meta.assetFolderUrl ? { assetFolderUrl: meta.assetFolderUrl } : {}),
+          };
+          onChange(latestData);
+        },
         onUploadedLinks: (links) => {
-          if (!data || !links || Object.keys(links).length === 0) return;
-          const nextSlides = data.slides.map((s) => {
+          if (!latestData || !links || Object.keys(links).length === 0) return;
+          const nextSlides = latestData.slides.map((s) => {
             const imgLink = links[`${s.id}::img`];
             const vidLink = links[`${s.id}::video`];
             if (!imgLink && !vidLink) return s;
@@ -2285,15 +3351,17 @@ export function Stage6SlidesView({
               ...(vidLink ? { videoDriveLink: vidLink } : {}),
             };
           });
-          const nextExtras = (data.extraMediaAssets || []).map((ex) => {
-            const driveLink = links[`extra::${ex.id}`] || (ex.fileName ? links[ex.fileName] : undefined);
+          const nextExtras = (latestData.extraMediaAssets || []).map((ex) => {
+            const driveLink =
+              links[`extra::${ex.id}`] || (ex.fileName ? links[ex.fileName] : undefined);
             return driveLink ? { ...ex, driveWebViewLink: driveLink } : ex;
           });
-          onChange({
-            ...data,
+          latestData = {
+            ...latestData,
             slides: nextSlides,
             extraMediaAssets: nextExtras,
-          });
+          };
+          onChange(latestData);
         },
         onProgress: (pct, msg) => {
           setDriveUploadPercent(pct);
@@ -2303,16 +3371,20 @@ export function Stage6SlidesView({
       setDriveUploadPercent(100);
       setDriveUploadSuccessMsg(
         mode === 'full-bundle'
-          ? 'อัปโหลดชุดไฟล์ทั้งหมด (สไลด์ + เอกสารแหล่งที่มา Google Docs + ไฟล์ภาพ/วิดีโอ/สื่อประกอบ) เข้า Google Drive สำเร็จแล้ว'
-          : mode === 'attribution-gdoc'
-            ? 'บันทึกเอกสารแหล่งที่มาของสื่อประกอบเป็น Google Docs บน Google Drive สำเร็จแล้ว'
-            : mode === 'media-files' && opts?.localFiles
-              ? `อัปโหลดไฟล์สื่อและเอกสาร ${opts.localFiles.length} ไฟล์เข้า Google Drive สำเร็จแล้ว`
-              : opts?.localFile
-                ? `อัปโหลดไฟล์ "${opts.localFile.name}" เข้า Google Drive สำเร็จแล้ว`
-                : mode === 'gslides'
-                  ? 'อัปโหลดและแปลงสไลด์เป็น Google Slides บน Google Drive สำเร็จแล้ว'
-                  : 'อัปโหลดไฟล์ PowerPoint (.pptx) เข้า Google Drive สำเร็จแล้ว'
+          ? 'บันทึกครบชุดสำเร็จ! (Google Slides + Google Sheet แหล่งที่มาภาพ + โฟลเดอร์ Asset รวมภาพพร้อมลิงก์)'
+          : mode === 'attribution-gsheet'
+            ? 'สร้าง Google Sheet รวมลิงก์แหล่งที่มาของภาพทุกหน้าบน Google Drive สำเร็จแล้ว'
+            : mode === 'asset-folder'
+              ? 'รวบรวมภาพประกอบทุกหน้าเก็บในโฟลเดอร์ Asset รายวิชาพร้อมลิงก์เรียบร้อยแล้ว'
+              : mode === 'attribution-gdoc'
+                ? 'บันทึกเอกสารแหล่งที่มาของสื่อประกอบเป็น Google Docs บน Google Drive สำเร็จแล้ว'
+                : mode === 'media-files' && opts?.localFiles
+                  ? `อัปโหลดไฟล์สื่อและเอกสาร ${opts.localFiles.length} ไฟล์เข้า Google Drive สำเร็จแล้ว`
+                  : opts?.localFile
+                    ? `อัปโหลดไฟล์ "${opts.localFile.name}" เข้า Google Drive สำเร็จแล้ว`
+                    : mode === 'gslides'
+                      ? 'อัปโหลดและแปลงสไลด์เป็น Google Slides บน Google Drive สำเร็จแล้ว'
+                      : 'อัปโหลดไฟล์ PowerPoint (.pptx) เข้า Google Drive สำเร็จแล้ว'
       );
     } catch (err) {
       setDriveUploadError(
@@ -2383,7 +3455,7 @@ export function Stage6SlidesView({
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-xs font-semibold text-sky-700">
             <LayoutTemplate className="w-4 h-4" />
-            <span>ขั้นตอนที่ 6 · Slide Layout &amp; Design Studio (16:9 · 10 เลย์เอาต์)</span>
+            <span>ขั้นตอนที่ 7 · Slide Layout &amp; Design Studio (16:9 · 10 เลย์เอาต์)</span>
           </div>
           <h2 className="text-xl font-bold text-slate-900">
             ออกแบบสไลด์การสอน 16:9 และเลย์เอาต์ Google Sites (แก้ไขทีละหน้าแบบสด)
@@ -2394,26 +3466,76 @@ export function Stage6SlidesView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onBatchGenerateAndSaveToDrive && (
+            <button
+              type="button"
+              onClick={openBatchGenerateModal}
+              disabled={batchRunning || isGenerating || uploadingDrive || exportingPptx || !canGenerate}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-50 text-xs font-bold cursor-pointer shadow-sm"
+              title="สร้างสไลด์ทุกสัปดาห์ตามการตั้งค่าปัจจุบัน พร้อมบันทึก Google Slides + โฟลเดอร์ Asset ภาพ + Google Sheet แหล่งที่มาเข้า Google Drive อัตโนมัติ"
+            >
+              {batchRunning ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Layers className="w-4 h-4" />
+              )}
+              <span>
+                {batchRunning
+                  ? `กำลังสร้างและบันทึกครบทุกสัปดาห์ (${batchPercent}%)`
+                  : 'สร้างสไลด์ครบทุกสัปดาห์ + บันทึกครบชุดเข้า Drive'}
+              </span>
+            </button>
+          )}
+
+          {(data || stage5Textbook) && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveStage6SubTab('audience-check');
+                setAudienceCheckImportCount((c) => c + 1);
+              }}
+              disabled={isGenerating || batchRunning}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-violet-700 text-white hover:bg-violet-800 disabled:opacity-50 text-xs font-bold cursor-pointer shadow-sm"
+              title="ส่งสไลด์หรือเนื้อหาปัจจุบันไปยังแท็บตรวจความเข้าใจตามกลุ่มเป้าหมาย (จำลองผู้เรียน A/B/C และปรับแก้)"
+            >
+              <Users className="w-4 h-4" />
+              <span>ส่งเนื้อหานี้ไปตรวจสอบ</span>
+            </button>
+          )}
+
           {data && (
             <>
               <button
                 type="button"
-                onClick={() => setEmbedPanelOpen((v) => !v)}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg border text-sm font-semibold cursor-pointer ${
-                  embedPanelOpen
-                    ? 'bg-sky-700 text-white border-sky-700'
-                    : 'bg-sky-50 text-sky-900 border-sky-200 hover:bg-sky-100'
-                }`}
+                onClick={() => void handleRunPreExportAudit()}
+                disabled={auditingSlides || exportingPptx || isGenerating || batchRunning}
+                className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 disabled:opacity-50 text-xs font-bold cursor-pointer"
+                title="ตรวจเช็กความครบถ้วนของข้อความ คำสะกด และภาพประกอบทุกสไลด์ก่อนส่งออก"
               >
-                <Code2 className="w-4 h-4" />
-                <span>HTML Embed / ข้อความ</span>
+                {auditingSlides ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <ShieldCheck className="w-4 h-4" />
+                )}
+                <span>ตรวจเช็กก่อนส่งออก</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setInstructorReviewTriggerCount((c) => c + 1)}
+                disabled={isGenerating || batchRunning}
+                className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg bg-indigo-700 text-white hover:bg-indigo-800 disabled:opacity-50 text-xs font-bold cursor-pointer shadow-sm"
+                title="ตรวจสอบความสอดคล้องของสไลด์กับ LO/CLO/SLO และเอกสารขั้นตอนที่ 5 ฉบับล่าสุด พร้อมแก้ไขเฉพาะสไลด์ที่เกี่ยวข้อง"
+              >
+                <Sparkles className="w-4 h-4" />
+                <span>ตรวจสอบและปรับปรุงอีกครั้ง</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => void handleDownloadPptxClick()}
-                disabled={exportingPptx || uploadingDrive || isGenerating}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 text-sm font-semibold cursor-pointer shadow-sm"
+                disabled={exportingPptx || uploadingDrive || isGenerating || batchRunning}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 text-xs font-bold cursor-pointer shadow-sm"
               >
                 {exportingPptx ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -2432,11 +3554,11 @@ export function Stage6SlidesView({
                 onClick={() => {
                   driveSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
                   if (driveHasToken) {
-                    void handleUploadDriveClick();
+                    void handleUploadDriveClick({ mode: 'gslides' });
                   }
                 }}
-                disabled={uploadingDrive || exportingPptx || isGenerating}
-                className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-lg bg-blue-700 text-white hover:bg-blue-800 disabled:opacity-50 text-sm font-semibold cursor-pointer shadow-sm"
+                disabled={uploadingDrive || exportingPptx || isGenerating || batchRunning}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-blue-700 text-white hover:bg-blue-800 disabled:opacity-50 text-xs font-bold cursor-pointer shadow-sm"
               >
                 {uploadingDrive ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -2446,7 +3568,7 @@ export function Stage6SlidesView({
                 <span>
                   {uploadingDrive
                     ? `กำลังอัปโหลด (${driveUploadPercent}%)`
-                    : 'Google Drive'}
+                    : 'บันทึกเป็น Google Slides'}
                 </span>
               </button>
             </>
@@ -2454,23 +3576,299 @@ export function Stage6SlidesView({
         </div>
       </div>
 
-      {/* Export Progress Bar (visible when generating .pptx) */}
-      {exportingPptx && (
+      {/* Stage 6 Sub-Navigation Tabs: Studio vs ตรวจความเข้าใจ */}
+      <div className="bg-white border border-slate-200 rounded-xl p-1.5 flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => setActiveStage6SubTab('studio')}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+            activeStage6SubTab === 'studio'
+              ? 'bg-sky-700 text-white shadow-xs'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <LayoutTemplate className="w-4 h-4" />
+          <span>ออกแบบสไลด์ 16:9</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveStage6SubTab('audience-check')}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+            activeStage6SubTab === 'audience-check'
+              ? 'bg-indigo-700 text-white shadow-xs'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <Users className="w-4 h-4" />
+          <span>ตรวจความเข้าใจ</span>
+        </button>
+      </div>
+
+      {/* NEW MODULAR TAB: ตรวจความเข้าใจตามกลุ่มเป้าหมาย */}
+      <div className={activeStage6SubTab === 'audience-check' ? '' : 'hidden'}>
+        <AudienceComprehensionTab
+          courseLabel={courseLabel}
+          weekNumber={weekNumber}
+          weekTopic={weekTopic}
+          stage6Slides={data}
+          stage5Textbook={stage5Textbook}
+          tqfData={tqfData}
+          syllabusData={syllabusData}
+          stage3Mapping={stage3Mapping}
+          importTriggerCount={audienceCheckImportCount}
+          onApplyRevisedSlidesToStage6={(updated) => {
+            onChange(updated);
+            setActiveStage6SubTab('studio');
+          }}
+        />
+      </div>
+
+      {/* EXISTING STAGE 6 STUDIO (100% UNCHANGED) */}
+      <div className={activeStage6SubTab === 'studio' ? 'space-y-5' : 'hidden'}>
+
+      {/* Batch Multi-Week Slide Generation & Full Google Drive Bundle Save Progress / Results */}
+      {(batchRunning || batchResults.length > 0 || batchError) && (
+        <div
+          ref={batchProgressRef}
+          className={`rounded-xl border p-4 space-y-3 ${
+            batchError
+              ? 'bg-red-50 border-red-200'
+              : batchRunning
+                ? 'bg-teal-50/70 border-teal-300'
+                : 'bg-emerald-50/70 border-emerald-300'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
+              {batchRunning ? (
+                <Loader2 className="w-4 h-4 animate-spin text-teal-700 shrink-0" />
+              ) : batchError ? (
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+              )}
+              <span>
+                {batchRunning
+                  ? `กำลังสร้างสไลด์และบันทึกครบชุดเข้า Google Drive (${batchResults.length}/${batchTotalTargetWeeks} สัปดาห์ · กำลังทำสัปดาห์ที่ ${batchCurrentWeek || '-'})`
+                  : batchCancelled
+                    ? 'หยุดการสร้างสไลด์หลายสัปดาห์ชั่วคราว'
+                    : batchError
+                      ? 'เกิดข้อผิดพลาดระหว่างสร้างและบันทึกสไลด์หลายสัปดาห์'
+                      : `ผลการสร้างสไลด์และบันทึกครบชุดเข้า Google Drive (${batchResults.filter((r) => r.status === 'completed').length}/${batchResults.length} สัปดาห์)`}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {batchRunning ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    batchCancelRef.current = true;
+                    setBatchMessage('กำลังหยุดการทำงานหลังจบขั้นตอนปัจจุบัน...');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 text-white hover:bg-red-700 text-xs font-bold cursor-pointer"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  <span>หยุดการทำงาน</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBatchResults([]);
+                    setBatchError(null);
+                    setBatchMessage('');
+                    setBatchCancelled(false);
+                  }}
+                  className="text-xs font-semibold text-slate-600 hover:text-slate-900 underline cursor-pointer"
+                >
+                  ปิดรายงานนี้
+                </button>
+              )}
+            </div>
+          </div>
+
+          {(batchRunning || batchMessage) && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs text-slate-700">
+                <span>{batchMessage}</span>
+                <span className="font-bold tabular-nums">{batchPercent}%</span>
+              </div>
+              <div className="w-full h-2.5 bg-white/80 border border-slate-200 rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    batchRunning ? 'bg-teal-600' : 'bg-emerald-600'
+                  }`}
+                  style={{ width: `${Math.max(4, batchPercent)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {batchError && (
+            <div className="text-xs text-red-800 bg-white/80 border border-red-200 rounded-lg px-3 py-2">
+              {batchError}
+            </div>
+          )}
+
+          {batchResults.length > 0 && (
+            <div className="max-h-64 overflow-y-auto divide-y divide-slate-200 bg-white border border-slate-200 rounded-lg">
+              {batchResults.map((res) => (
+                <div
+                  key={`batch-wk-${res.weekNumber}`}
+                  className="px-3 py-2 flex flex-col md:flex-row md:items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0 flex items-center gap-2">
+                    {res.status === 'completed' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="font-semibold text-slate-900 truncate">
+                        {res.weekLabel}: {res.topicTitle}
+                        {res.slideCount ? (
+                          <span className="ml-1.5 font-normal text-slate-500">
+                            ({res.slideCount} หน้า{res.reusedExistingSlides ? ' · ใช้สไลด์เดิม' : ''})
+                          </span>
+                        ) : null}
+                      </div>
+                      {res.error && (
+                        <div className="text-[11px] text-red-700">{res.error}</div>
+                      )}
+                    </div>
+                  </div>
+
+                  {res.status === 'completed' && (
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {res.slidesUrl && (
+                        <a
+                          href={res.slidesUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-blue-50 border border-blue-200 text-blue-800 hover:bg-blue-100 font-semibold text-[11px]"
+                        >
+                          <span>Google Slides</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      {res.assetFolderUrl && (
+                        <a
+                          href={res.assetFolderUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-sky-50 border border-sky-200 text-sky-800 hover:bg-sky-100 font-semibold text-[11px]"
+                        >
+                          <FolderOpen className="w-3 h-3" />
+                          <span>Asset ภาพ</span>
+                        </a>
+                      )}
+                      {res.sheetUrl && (
+                        <a
+                          href={res.sheetUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 font-semibold text-[11px]"
+                        >
+                          <Table2 className="w-3 h-3" />
+                          <span>Sheet แหล่งที่มา</span>
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onSelectWeek(res.weekNumber)}
+                        className="px-2 py-1 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-semibold text-[11px] cursor-pointer"
+                      >
+                        เปิดดู
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Export / Audit Progress Bar */}
+      {(exportingPptx || auditingSlides) && (
         <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 space-y-2">
           <div className="flex items-center justify-between text-xs font-semibold text-emerald-900">
             <span className="flex items-center gap-2">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-700" />
-              {exportStatusText || 'กำลังสร้างไฟล์ PowerPoint (.pptx)...'}
+              {exportStatusText || 'กำลังประมวลผลสไลด์...'}
             </span>
-            <span>{exportPercent}%</span>
+            {exportPercent > 0 && <span>{exportPercent}%</span>}
           </div>
           <div className="w-full h-2 bg-emerald-100 rounded-full overflow-hidden">
             <div
               className="h-full bg-emerald-600 transition-all duration-300"
-              style={{ width: `${Math.max(5, exportPercent)}%` }}
+              style={{ width: `${Math.max(10, exportPercent)}%` }}
             />
           </div>
         </div>
+      )}
+
+      {/* Pre-Export & Post-Export Verification Summary Banner */}
+      {(postVerifyReport || preAuditReport) && (
+        <div
+          className={`rounded-xl border p-3.5 text-xs space-y-1.5 ${
+            postVerifyReport?.passed === false ||
+            (preAuditReport && (preAuditReport.emptyContentSlides.length > 0 || preAuditReport.missingImageSlides.length > 0))
+              ? 'bg-amber-50 border-amber-300 text-amber-950'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-bold">
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              <span>
+                {postVerifyReport
+                  ? postVerifyReport.summary
+                  : `ผลการตรวจเช็กก่อนส่งออก (${preAuditReport?.checkedAt}): ครบ ${preAuditReport?.totalSlides} หน้า · ภาพพร้อมใช้งาน ${preAuditReport?.verifiedImages}/${preAuditReport?.slidesWithImages} ภาพ · โลโก้ SPU พร้อมทุกหน้า`}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setPreAuditReport(null);
+                setPostVerifyReport(null);
+              }}
+              className="text-[11px] font-semibold underline cursor-pointer opacity-75 hover:opacity-100"
+            >
+              ปิดรายงาน
+            </button>
+          </div>
+          {preAuditReport && preAuditReport.issues.length > 0 && (
+            <ul className="list-disc pl-5 space-y-0.5 text-[11px] font-medium">
+              {preAuditReport.issues.slice(0, 5).map((iss, idx) => (
+                <li key={idx}>{iss.message}</li>
+              ))}
+            </ul>
+          )}
+          {postVerifyReport && postVerifyReport.warnings.length > 0 && (
+            <ul className="list-disc pl-5 space-y-0.5 text-[11px] font-semibold text-amber-900">
+              {postVerifyReport.warnings.map((w, idx) => (
+                <li key={idx}>{w}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {(data || stage5Textbook) && (
+        <InstructorReviewPanel
+          context="stage6"
+          weekNumber={weekNumber}
+          tqfData={tqfData}
+          syllabusData={syllabusData}
+          stage3Mapping={stage3Mapping}
+          stage5Textbook={stage5Textbook}
+          stage6Slides={data}
+          onUpdateStage5Textbook={onUpdateStage5Textbook}
+          onUpdateStage6Slides={onChange}
+          externalTriggerCount={instructorReviewTriggerCount}
+        />
       )}
 
       {exportError && (
@@ -2506,7 +3904,7 @@ export function Stage6SlidesView({
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-slate-800">
                     {customParsedDoc
-                      ? 'ใช้เอกสารที่นำเข้าในขั้นตอนที่ 6'
+                      ? 'ใช้เอกสารที่นำเข้าในขั้นตอนที่ 7'
                       : hasLinkedCourseDocs
                         ? 'เชื่อมโยงข้อมูล มคอ.3 & Syllabus จากระบบแล้ว'
                         : 'ยังไม่มีข้อมูล มคอ.3 — กรุณาอัปโหลดหรือวางข้อความ'}
@@ -2659,36 +4057,157 @@ export function Stage6SlidesView({
                 )}
               </div>
 
-              {/* Target Audience */}
-              <div className="space-y-1.5">
+              {/* Target Audience (5 exact presets + custom requirements input) */}
+              <div className="space-y-2">
                 <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
                   <Users className="w-3.5 h-3.5 text-slate-500" />
                   <span>กลุ่มเป้าหมายผู้เรียน (Target Audience)</span>
                 </label>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {AUDIENCE_PRESETS.map((aud) => (
-                    <button
-                      key={aud}
-                      type="button"
-                      onClick={() => setDesignConfig((prev) => ({ ...prev, audience: aud }))}
-                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-medium text-left truncate cursor-pointer ${
-                        designConfig.audience === aud
-                          ? 'bg-blue-50 border-blue-600 text-blue-800 font-semibold'
-                          : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-                      }`}
-                    >
-                      {aud}
-                    </button>
-                  ))}
+                <div className="grid grid-cols-3 gap-1.5">
+                  {STAGE6_AUDIENCE_PROFILES.map((profile) => {
+                    const isSelected =
+                      (designConfig.audience || '').trim().toLowerCase() ===
+                      profile.id.toLowerCase();
+                    return (
+                      <button
+                        key={profile.id}
+                        type="button"
+                        onClick={() =>
+                          setDesignConfig((prev) => ({
+                            ...prev,
+                            audience: profile.id,
+                            languageStyle: profile.defaultLanguageStyle,
+                          }))
+                        }
+                        title={profile.shortHint}
+                        className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold text-center cursor-pointer transition-colors ${
+                          isSelected
+                            ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {profile.label}
+                      </button>
+                    );
+                  })}
                 </div>
+                {(() => {
+                  const activeProfile = STAGE6_AUDIENCE_PROFILES.find(
+                    (p) => p.id.toLowerCase() === (designConfig.audience || '').trim().toLowerCase()
+                  );
+                  return activeProfile ? (
+                    <div className="text-[11px] text-blue-800 bg-blue-50/80 border border-blue-200/80 rounded-lg px-2.5 py-1.5 leading-snug">
+                      <span className="font-bold">{activeProfile.label}:</span>{' '}
+                      {activeProfile.shortHint}
+                    </div>
+                  ) : null;
+                })()}
+                <div className="space-y-1 pt-0.5">
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    ระบุความต้องการเพิ่มเติม (ลักษณะผู้เรียน น้ำเสียง หรือเงื่อนไขภาษาที่ต้องการ)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={designConfig.audienceCustomRequirements || ''}
+                    onChange={(e) =>
+                      setDesignConfig((prev) => ({
+                        ...prev,
+                        audienceCustomRequirements: e.target.value,
+                      }))
+                    }
+                    placeholder="เช่น เน้นตัวอย่างธุรกิจไทยใกล้ตัว, ประโยคสั้นกระชับไม่เกิน 1 บรรทัด, หลีกเลี่ยงศัพท์ยาก..."
+                    className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y"
+                  />
+                </div>
+              </div>
+
+              {/* Slide Template Reference Upload (Optional Multimodal Style/Layout Guide) */}
+              <div className="space-y-2 border border-slate-200 rounded-lg p-2.5 bg-slate-50/70">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                    <LayoutTemplate className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>ต้นแบบสไลด์ (Slide Template Reference)</span>
+                  </label>
+                  {designConfig.slideTemplateReference?.dataUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDesignConfig((prev) => ({
+                          ...prev,
+                          slideTemplateReference: prev.slideTemplateReference?.notes?.trim()
+                            ? {
+                                fileName: 'template-notes.txt',
+                                mimeType: 'text/plain',
+                                notes: prev.slideTemplateReference.notes,
+                              }
+                            : undefined,
+                        }))
+                      }
+                      className="text-[10px] font-semibold text-rose-600 hover:underline cursor-pointer"
+                    >
+                      ลบภาพต้นแบบ
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 leading-snug">
+                  อัปโหลดภาพตัวอย่างสไลด์ต้นแบบ (PNG/JPG) เพื่อให้ AI สร้างโครงสร้างและจัดวางเนื้อหาให้ใกล้เคียงมาตรฐานที่ต้องการ
+                </p>
                 <input
-                  type="text"
-                  value={designConfig.audience}
+                  ref={slideTemplateFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    handleSlideTemplateUpload(e.target.files?.[0]);
+                    e.target.value = '';
+                  }}
+                />
+                {designConfig.slideTemplateReference?.dataUrl ? (
+                  <div className="flex items-center gap-2.5 bg-white border border-indigo-200 rounded-lg p-2">
+                    <img
+                      src={designConfig.slideTemplateReference.dataUrl}
+                      alt={designConfig.slideTemplateReference.fileName || 'Slide Template'}
+                      className="w-20 h-12 object-cover rounded border border-slate-200 shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[11px] font-semibold text-slate-800 truncate">
+                        {designConfig.slideTemplateReference.fileName || 'ภาพต้นแบบสไลด์'}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => slideTemplateFileInputRef.current?.click()}
+                        className="text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer mt-0.5"
+                      >
+                        เปลี่ยนภาพต้นแบบ
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => slideTemplateFileInputRef.current?.click()}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border border-dashed border-indigo-300 bg-white hover:bg-indigo-50/50 text-indigo-700 text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>อัปโหลดภาพต้นแบบสไลด์ (ไม่บังคับ)</span>
+                  </button>
+                )}
+                <textarea
+                  rows={2}
+                  value={designConfig.slideTemplateReference?.notes || ''}
                   onChange={(e) =>
-                    setDesignConfig((prev) => ({ ...prev, audience: e.target.value }))
+                    setDesignConfig((prev) => ({
+                      ...prev,
+                      slideTemplateReference: {
+                        fileName: prev.slideTemplateReference?.fileName || 'template-notes.txt',
+                        mimeType: prev.slideTemplateReference?.mimeType || 'text/plain',
+                        dataUrl: prev.slideTemplateReference?.dataUrl,
+                        notes: e.target.value,
+                      },
+                    }))
                   }
-                  placeholder="หรือพิมพ์ระบุกลุ่มผู้เรียนเอง..."
-                  className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-800"
+                  placeholder="หมายเหตุโครงสร้างต้นแบบ (เช่น เน้นการ์ดภาพ 3 ช่อง, หัวข้อใหญ่ด้านซ้าย, ไม่ใส่ข้อความแน่นเกินไป)..."
+                  className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-800 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-y"
                 />
               </div>
 
@@ -2761,14 +4280,14 @@ export function Stage6SlidesView({
                 </div>
               </div>
 
-              {/* Structured 7-Section Content Slide Count (N) & Duration */}
+              {/* Structured 8-Section Content Slide Count (N) & Duration */}
               <div className="rounded-lg border border-sky-200 bg-sky-50/50 p-3 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <label className="text-xs font-bold text-slate-900">
                     จำนวนสไลด์เนื้อหาหลัก (N หน้า)
                   </label>
                   <span className="text-[11px] font-semibold text-sky-800 tabular-nums">
-                    รวมทั้งหมด {activeTemplateId === 'google-sites-blueprint' ? activeContentSlideCount + 6 : designConfig.targetSlideCount} สไลด์
+                    รวมทั้งหมด {activeTemplateId === 'google-sites-blueprint' ? activeBlueprintTotalSlides : designConfig.targetSlideCount} สไลด์
                   </span>
                 </div>
 
@@ -2848,10 +4367,10 @@ export function Stage6SlidesView({
                   ))}
                 </div>
 
-                {/* Live 7-Section Structure Blueprint Map */}
+                {/* Live 8-Section Structure Blueprint Map */}
                 <div className="bg-white border border-sky-200/80 rounded-lg p-2.5 text-[11px] text-slate-700 space-y-1">
                   <div className="font-bold text-slate-900">
-                    โครงสร้างสไลด์อัตโนมัติ (N = {activeContentSlideCount} → รวม {activeContentSlideCount + 6} หน้า):
+                    โครงสร้างสไลด์อัตโนมัติ (N = {activeContentSlideCount} → รวม {activeBlueprintTotalSlides} หน้า):
                   </div>
                   <div className="grid grid-cols-1 gap-0.5 tabular-nums">
                     <div>
@@ -2879,14 +4398,22 @@ export function Stage6SlidesView({
                       ทบทวนเนื้อหา (Content Review)
                     </div>
                     <div>
+                      <span className="font-semibold text-amber-700">
+                        {activeSummarySlideCount > 1
+                          ? `หน้า ${5 + activeContentSlideCount}–${4 + activeContentSlideCount + activeSummarySlideCount}:`
+                          : `หน้า ${5 + activeContentSlideCount}:`}
+                      </span>{' '}
+                      สรุปประเด็นสำคัญแบบจำง่าย ({activeSummarySlideCount} หน้า ตามปริมาณเนื้อหา)
+                    </div>
+                    <div>
                       <span className="font-semibold text-emerald-700">
-                        หน้า {5 + activeContentSlideCount}:
+                        หน้า {5 + activeContentSlideCount + activeSummarySlideCount}:
                       </span>{' '}
                       คำถามท้ายบท (End-of-Chapter Questions)
                     </div>
                     <div>
                       <span className="font-semibold text-slate-700">
-                        หน้า {6 + activeContentSlideCount}:
+                        หน้า {6 + activeContentSlideCount + activeSummarySlideCount}:
                       </span>{' '}
                       ปกหลัง (Back Cover)
                     </div>
@@ -3143,12 +4670,26 @@ export function Stage6SlidesView({
                 </div>
               </div>
 
-              {/* Generate Primary CTA + Instant Blueprint Builder */}
+              {/* Diverse Background Modes (Solid / Gradient / Pattern / Upload Image) & Basic Slide Settings */}
+              <Stage6BasicAndBackgroundPanel
+                config={data?.designConfig || designConfig}
+                onPatchConfig={updateDeckDesignConfig}
+                onOpenCc0BackgroundSearch={
+                  data
+                    ? () => {
+                        setBgScope('all');
+                        openBgCc0Picker();
+                      }
+                    : undefined
+                }
+              />
+
+              {/* Generate Primary CTA + Multi-Week Batch Generate & Drive Save + Instant Blueprint Builder */}
               <div className="space-y-2">
                 <button
                   type="button"
                   onClick={handleTriggerGenerate}
-                  disabled={isGenerating || !canGenerate}
+                  disabled={isGenerating || batchRunning || !canGenerate}
                   className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-lg bg-sky-700 text-white hover:bg-sky-800 disabled:opacity-50 text-sm font-bold cursor-pointer shadow-sm"
                 >
                   {isGenerating ? (
@@ -3158,22 +4699,47 @@ export function Stage6SlidesView({
                   )}
                   <span>
                     {isGenerating
-                      ? 'กำลังสร้างสไลด์ 16:9 + AI Prompt + CC0...'
+                      ? 'กำลังสร้างสไลด์ 16:9 และตรวจปรับภาษาตามกลุ่มเป้าหมาย...'
                       : data
                         ? `สร้างสไลด์ใหม่ด้วย AI (${designConfig.targetSlideCount} หน้า)`
                         : `สร้างสไลด์ด้วย AI (${designConfig.targetSlideCount} หน้า)`}
                   </span>
                 </button>
 
+                {onBatchGenerateAndSaveToDrive && (
+                  <button
+                    type="button"
+                    onClick={openBatchGenerateModal}
+                    disabled={isGenerating || batchRunning || uploadingDrive || !canGenerate}
+                    className="w-full flex flex-col items-center justify-center gap-0.5 px-4 py-2.5 rounded-lg bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-50 cursor-pointer shadow-sm transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-2 text-xs sm:text-sm font-bold">
+                      {batchRunning ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Layers className="w-4 h-4" />
+                      )}
+                      <span>
+                        {batchRunning
+                          ? `กำลังสร้างและบันทึกครบทุกสัปดาห์ (${batchPercent}%)...`
+                          : 'สร้างสไลด์ครบทุกสัปดาห์ตามที่กำหนด + บันทึกครบชุดเข้า Drive'}
+                      </span>
+                    </span>
+                    <span className="text-[11px] font-medium text-teal-100">
+                      Google Slides + โฟลเดอร์ Asset ภาพ + Google Sheet แหล่งที่มา (แยกโฟลเดอร์รายสัปดาห์)
+                    </span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={handleCreateInstantBlueprint}
-                  disabled={isGenerating}
+                  disabled={isGenerating || batchRunning}
                   className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-sky-300 bg-sky-50 text-sky-900 hover:bg-sky-100 disabled:opacity-50 text-xs font-bold cursor-pointer"
                 >
                   <LayoutTemplate className="w-4 h-4" />
                   <span>
-                    สร้างโครงสไลด์ต้นแบบทันที ({activeContentSlideCount + 6} หน้า · แก้ไขทีละหน้าได้เลย)
+                    สร้างโครงสไลด์ต้นแบบทันที ({activeBlueprintTotalSlides} หน้า · แก้ไขทีละหน้าได้เลย)
                   </span>
                 </button>
               </div>
@@ -3194,21 +4760,24 @@ export function Stage6SlidesView({
                   <p className="text-[11px] text-blue-800 leading-relaxed">
                     {stageMessage || 'กำลังวิเคราะห์ มคอ.3 และออกแบบสไลด์...'}
                   </p>
-                  <div className="grid grid-cols-3 gap-1 pt-1 text-[10px]">
-                    {['1. วิเคราะห์ มคอ.3', '2. ร่างเนื้อหา 4 ช่วง', '3. ค้นหาภาพ CC0'].map(
-                      (label, idx) => (
-                        <div
-                          key={label}
-                          className={`px-1.5 py-1 rounded text-center font-semibold ${
-                            idx <= genProgress.stepIndex
-                              ? 'bg-blue-700 text-white'
-                              : 'bg-white text-slate-400 border border-slate-200'
-                          }`}
-                        >
-                          {label}
-                        </div>
-                      )
-                    )}
+                  <div className="grid grid-cols-2 gap-1 pt-1 text-[10px]">
+                    {[
+                      '1. วิเคราะห์ มคอ.3',
+                      '2. ร่างเนื้อหา 4 ช่วง',
+                      '3. ค้นหาภาพ CC0',
+                      '4. ตรวจและปรับภาษา',
+                    ].map((label, idx) => (
+                      <div
+                        key={label}
+                        className={`px-1.5 py-1 rounded text-center font-semibold ${
+                          idx <= genProgress.stepIndex
+                            ? 'bg-blue-700 text-white'
+                            : 'bg-white text-slate-400 border border-slate-200'
+                        }`}
+                      >
+                        {label}
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
@@ -3459,7 +5028,7 @@ export function Stage6SlidesView({
                   หัวข้อ: <strong className="text-slate-900">{selectedWeekOption.mainTopic}</strong>
                 </p>
                 <p className="text-xs text-slate-500 leading-relaxed">
-                  กำหนดจำนวนสไลด์เนื้อหา (N = {activeContentSlideCount} หน้า → หน้า 3 ถึงหน้า {2 + activeContentSlideCount}) รวมทั้งหมด {activeContentSlideCount + 6} หน้า พร้อมสลับเลย์เอาต์ได้ 10 รูปแบบ คลิกแก้ไขข้อความสดบนสไลด์ และคัดลอกโค้ด HTML ไปฝังบน Google Sites ได้ทันที
+                  กำหนดจำนวนสไลด์เนื้อหา (N = {activeContentSlideCount} หน้า → หน้า 3 ถึงหน้า {2 + activeContentSlideCount}) รวมสไลด์สรุปแบบจำง่าย {activeSummarySlideCount} หน้า เป็นทั้งหมด {activeBlueprintTotalSlides} หน้า พร้อมสลับเลย์เอาต์ได้ 10 รูปแบบ คลิกแก้ไขข้อความสดบนสไลด์ และส่งออกเป็น PowerPoint (.pptx) หรือ Google Slides ได้ทันที
                 </p>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 max-w-3xl mx-auto pt-1 text-left text-[11px]">
@@ -3483,7 +5052,7 @@ export function Stage6SlidesView({
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-sky-700 text-white hover:bg-sky-800 disabled:opacity-50 text-xs font-bold cursor-pointer"
                 >
                   <Sparkles className="w-4 h-4" />
-                  <span>สร้างเนื้อหาครบ {activeContentSlideCount + 6} หน้าด้วย AI</span>
+                  <span>สร้างเนื้อหาครบ {activeBlueprintTotalSlides} หน้าด้วย AI</span>
                 </button>
                 <button
                   type="button"
@@ -3492,7 +5061,7 @@ export function Stage6SlidesView({
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-sky-300 bg-sky-50 text-sky-900 hover:bg-sky-100 text-xs font-bold cursor-pointer"
                 >
                   <LayoutTemplate className="w-4 h-4" />
-                  <span>เปิดโครงครบ 7 ส่วน ({activeContentSlideCount + 6} หน้า) แก้ไขทันที</span>
+                  <span>เปิดโครงครบ 8 ส่วน ({activeBlueprintTotalSlides} หน้า) แก้ไขทันที</span>
                 </button>
                 <button
                   type="button"
@@ -3501,7 +5070,7 @@ export function Stage6SlidesView({
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 text-xs font-semibold cursor-pointer"
                 >
                   <FileText className="w-4 h-4" />
-                  <span>โหลดสไลด์ตัวอย่าง 8 หน้า (ครบส่วนท้าย 4 หน้า)</span>
+                  <span>โหลดสไลด์ตัวอย่าง 10 หน้า (ครบส่วนท้าย 5 ส่วน + สรุป)</span>
                 </button>
               </div>
             </div>
@@ -3543,13 +5112,13 @@ export function Stage6SlidesView({
                         ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
                         : 'border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-100'
                     }`}
-                    title="ส่วนท้าย 4 หน้า: 1. กรณีศึกษา · 2. ทบทวนเนื้อหา · 3. คำถามท้ายบท พร้อมคำตอบ · 4. ปกหลัง"
+                    title="ส่วนท้ายครบ 5 ส่วน: 1. กรณีศึกษา · 2. ทบทวนเนื้อหา · 3. สรุปประเด็นสำคัญแบบจำง่าย (ตามเนื้อหา) · 4. คำถามท้ายบท พร้อมคำตอบ · 5. ปกหลัง"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>
-                      {missingClosingRoles.length > 0
-                        ? `เพิ่มสไลด์ส่วนท้าย (${missingClosingRoles.length}/4 หน้า)`
-                        : 'สไลด์ส่วนท้ายครบ 4 หน้า ✓'}
+                      {missingMainClosingCount > 0
+                        ? `เพิ่มสไลด์ส่วนท้าย (${missingMainClosingCount}/5 ส่วน)`
+                        : 'สไลด์ส่วนท้ายครบ 5 ส่วน ✓'}
                     </span>
                   </button>
                   <button
@@ -3572,141 +5141,6 @@ export function Stage6SlidesView({
                   </button>
                 </div>
               </div>
-
-              {/* GOOGLE SITES HTML EMBED & TEXT STRUCTURE EXPORT DRAWER */}
-              {embedPanelOpen && data && activeSlide && (
-                <div className="bg-white border border-sky-200 rounded-xl p-4 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
-                    <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
-                      <Code2 className="w-4 h-4 text-sky-700" />
-                      <span>ส่งออกโครงสร้างข้อความ &amp; โค้ด HTML สำหรับฝัง (Embed) บน Google Sites</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setEmbedPanelOpen(false)}
-                      className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-                      title="ปิดหน้าต่างส่งออก"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setEmbedTab('html')}
-                        className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer ${
-                          embedTab === 'html'
-                            ? 'bg-sky-700 text-white border-sky-700'
-                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                        }`}
-                      >
-                        โค้ด HTML (Embed Google Sites)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEmbedTab('text')}
-                        className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer ${
-                          embedTab === 'text'
-                            ? 'bg-sky-700 text-white border-sky-700'
-                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                        }`}
-                      >
-                        โครงสร้างข้อความ (Text Outline)
-                      </button>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setEmbedScope('current')}
-                        className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold cursor-pointer ${
-                          embedScope === 'current'
-                            ? 'bg-slate-900 text-white border-slate-900'
-                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                        }`}
-                      >
-                        เฉพาะหน้าปัจจุบัน (#{activeSlide.slideNumber})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEmbedScope('all')}
-                        className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold cursor-pointer ${
-                          embedScope === 'all'
-                            ? 'bg-slate-900 text-white border-slate-900'
-                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                        }`}
-                      >
-                        ทั้งชุดสไลด์ ({slides.length} หน้า)
-                      </button>
-                    </div>
-                  </div>
-
-                  {(() => {
-                    const idxArg = embedScope === 'current' ? safeActiveIdx : undefined;
-                    const exportContent =
-                      embedTab === 'html'
-                        ? buildStage6HtmlEmbedCode(data, activeTheme, courseLabel, idxArg)
-                        : buildStage6TextStructure(data, courseLabel, idxArg);
-                    const copyKey = embedTab === 'html' ? 'html' : 'text';
-                    return (
-                      <div className="space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
-                          <span>
-                            {embedTab === 'html'
-                              ? 'วิธีใช้บน Google Sites: ไปที่ Insert → Embed → Embed code แล้ววางโค้ดด้านล่าง (รองรับฟอนต์ Kanit และสัดส่วน 16:9 อัตโนมัติ)'
-                              : 'โครงสร้างข้อความครบทุกหัวข้อ พร้อม AI Image Prompt, คำค้น CC0 และบทพูดบรรยาย'}
-                          </span>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => handleCopyText(exportContent, copyKey)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-sky-700 text-white hover:bg-sky-800 text-xs font-semibold cursor-pointer"
-                            >
-                              {copiedField === copyKey ? (
-                                <>
-                                  <Check className="w-3.5 h-3.5" />
-                                  <span>คัดลอกแล้ว</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Copy className="w-3.5 h-3.5" />
-                                  <span>
-                                    {embedTab === 'html' ? 'คัดลอกโค้ด HTML' : 'คัดลอกโครงสร้างข้อความ'}
-                                  </span>
-                                </>
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                downloadTextFile(
-                                  `${data.weekLabel}-${embedTab === 'html' ? 'google-sites-embed.html' : 'slide-outline.md'}`,
-                                  exportContent,
-                                  embedTab === 'html'
-                                    ? 'text/html;charset=utf-8'
-                                    : 'text/markdown;charset=utf-8'
-                                )
-                              }
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>{embedTab === 'html' ? 'ดาวน์โหลด .html' : 'ดาวน์โหลด .md'}</span>
-                            </button>
-                          </div>
-                        </div>
-                        <textarea
-                          readOnly
-                          rows={7}
-                          value={exportContent}
-                          className="w-full rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] text-slate-800 leading-relaxed"
-                        />
-                      </div>
-                    );
-                  })()}
-                </div>
-              )}
 
               {/* LIVE 16:9 SLIDE CANVAS */}
               {activeSlide && (
@@ -3816,34 +5250,165 @@ export function Stage6SlidesView({
                       </div>
                     </div>
 
-                    {/* Row 2: 10-Mode Slide Layout Switcher for THIS Page */}
+                    {/* Row 2: 10-Mode Slide Layout Switcher for THIS Page + AI Auto-Layout All Slides */}
                     <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-[11px] font-bold text-slate-800">
-                          สลับเลย์เอาต์หน้านี้ (10 รูปแบบ) — คลิกข้อความบนสไลด์เพื่อแก้ไขสดได้โดยตรง
+                          สลับเลย์เอาต์หน้านี้ (10 รูปแบบ · ข้อความและภาพไม่หายเมื่อสลับ) — เลื่อนสไลด์ด้วยมือเท่านั้น
                         </span>
-                        {activeSlide.layout === 'split-left-right' && (
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() =>
-                              updateSlideAt(safeActiveIdx, {
-                                splitDirection:
-                                  activeSlide.splitDirection === 'image-right'
-                                    ? 'image-left'
-                                    : 'image-right',
-                              })
-                            }
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 text-[11px] font-bold cursor-pointer"
+                            onClick={handleAnalyzeReadabilityForAudience}
+                            disabled={analyzingReadability || !data?.slides?.length}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-teal-400 bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-60 text-[11px] font-bold cursor-pointer shadow-xs transition-colors"
+                            title="ให้ AI อ่านสไลด์ทุกหน้า วิเคราะห์ความยาก-ง่ายตามกลุ่มเป้าหมายที่เลือก และปรับภาษาให้ชัดเจนขึ้นโดยคงใจความเดิมครบถ้วน"
                           >
-                            <ArrowLeftRight className="w-3.5 h-3.5" />
+                            {analyzingReadability ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5" />
+                            )}
                             <span>
-                              {activeSlide.splitDirection === 'image-right'
-                                ? 'ข้อความซ้าย · ภาพขวา (สลับข้าง)'
-                                : 'ภาพซ้าย · ข้อความขวา (สลับข้าง)'}
+                              {analyzingReadability
+                                ? 'กำลังวิเคราะห์สไลด์ทุกหน้า...'
+                                : `วิเคราะห์และปรับภาษาให้อ่านง่าย (${designConfig.audience || 'Gen Z'})`}
                             </span>
                           </button>
-                        )}
+                          <button
+                            type="button"
+                            onClick={handleAutoArrangeAllLayouts}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-indigo-300 bg-indigo-50 text-indigo-900 hover:bg-indigo-100 text-[11px] font-bold cursor-pointer"
+                            title="ให้ AI วิเคราะห์โครงสร้างข้อความทุกสไลด์และเลือก Layout ที่เหมาะที่สุดให้อัตโนมัติ"
+                          >
+                            <Wand2 className="w-3.5 h-3.5" />
+                            <span>ให้ AI จัด Layout อัตโนมัติทุกหน้า</span>
+                          </button>
+                          {activeSlide.layout === 'split-left-right' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateSlideAt(safeActiveIdx, {
+                                  splitDirection:
+                                    activeSlide.splitDirection === 'image-right'
+                                      ? 'image-left'
+                                      : 'image-right',
+                                })
+                              }
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 text-[11px] font-bold cursor-pointer"
+                            >
+                              <ArrowLeftRight className="w-3.5 h-3.5" />
+                              <span>
+                                {activeSlide.splitDirection === 'image-right'
+                                  ? 'ข้อความซ้าย · ภาพขวา (สลับข้าง)'
+                                  : 'ภาพซ้าย · ข้อความขวา (สลับข้าง)'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
                       </div>
+                      {readabilityStatusMsg && (
+                        <div className="flex items-center gap-2 text-[11px] font-semibold text-teal-900 bg-teal-50 border border-teal-200 rounded px-2.5 py-1.5">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          <span>{readabilityStatusMsg}</span>
+                        </div>
+                      )}
+                      {readabilityError && (
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5">
+                          <span>{readabilityError}</span>
+                          <button
+                            type="button"
+                            onClick={() => setReadabilityError(null)}
+                            className="text-rose-600 hover:text-rose-900 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                      {readabilityResult && (
+                        <div className="bg-teal-50/90 border border-teal-300 rounded-lg p-2.5 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-[11px] font-bold text-teal-950">
+                              <CheckCircle2 className="w-4 h-4 text-teal-600 shrink-0" />
+                              <span>
+                                ผลการตรวจภาษาตามกลุ่มเป้าหมาย ({readabilityResult.audience}): ตรวจครบ{' '}
+                                {readabilityResult.analyzedCount} หน้า · ปรับแก้จนเรียบร้อย{' '}
+                                {readabilityResult.refinedCount} หน้า
+                                {readabilityResult.roundsCompleted && readabilityResult.roundsCompleted > 1
+                                  ? ` (ตรวจซ้ำรวม ${readabilityResult.roundsCompleted} รอบ)`
+                                  : ''}{' '}
+                                · คงเนื้อหาเดิม 100%
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {readabilityResult.changes.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setReadabilityReportOpen((v) => !v)}
+                                  className="text-[11px] font-semibold text-teal-800 hover:underline cursor-pointer"
+                                >
+                                  {readabilityReportOpen ? 'ซ่อนรายละเอียด' : 'ดูรายการที่ปรับ'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setReadabilityResult(null)}
+                                className="text-teal-700 hover:text-teal-950 cursor-pointer"
+                                title="ปิดรายงานนี้"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                          {readabilityReportOpen && readabilityResult.changes.length > 0 && (
+                            <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+                              {readabilityResult.changes.map((chg) => (
+                                <div
+                                  key={`${chg.slideId}-${chg.slideNumber}`}
+                                  className="bg-white border border-teal-200 rounded-md px-2.5 py-1.5 text-[11px] flex items-start justify-between gap-2"
+                                >
+                                  <div className="min-w-0 space-y-0.5">
+                                    <div className="font-bold text-slate-900">
+                                      สไลด์หน้า {chg.slideNumber}:{' '}
+                                      {chg.refinedTitle || chg.originalTitle || `หน้า ${chg.slideNumber}`}
+                                    </div>
+                                    <div className="text-slate-600">
+                                      <span className="font-semibold text-amber-700">ประเด็นที่พบ:</span>{' '}
+                                      {chg.issueFound}
+                                    </div>
+                                    <div className="text-teal-800">
+                                      <span className="font-semibold">สิ่งที่ปรับปรุง:</span>{' '}
+                                      {chg.improvementSummary}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setActiveSlideIndex(
+                                        Math.max(
+                                          0,
+                                          Math.min(
+                                            (data?.slides?.length || 1) - 1,
+                                            chg.slideNumber - 1
+                                          )
+                                        )
+                                      )
+                                    }
+                                    className="shrink-0 px-2 py-1 rounded bg-teal-600 text-white hover:bg-teal-700 font-semibold text-[10px] cursor-pointer"
+                                  >
+                                    ไปหน้า {chg.slideNumber}
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {autoLayoutMsg && (
+                        <div className="text-[11px] font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded px-2.5 py-1">
+                          {autoLayoutMsg}
+                        </div>
+                      )}
 
                       <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
                         {STAGE6_TEN_LAYOUTS.map((opt) => {
@@ -3883,1150 +5448,26 @@ export function Stage6SlidesView({
                     </div>
                   </div>
 
-                  {/* 16:9 WIDESCREEN PREVIEW STAGE (10-Layout Inline Canvas or Legacy Fallback) */}
-                  {STUDIO_TEN_LAYOUT_IDS.has(activeSlide.layout || 'split-left-right') ? (
-                    <Stage6Canvas10Layouts
-                      slide={activeSlide}
-                      totalSlides={slides.length}
-                      weekLabel={data.weekLabel}
-                      topicTitle={data.topicTitle}
-                      courseLabel={courseLabel}
-                      theme={activeTheme}
-                      fontCss={previewFontCss}
-                      deckBackgroundUrl={data.designConfig?.backgroundImageUrl}
-                      deckBackgroundOverlayOpacity={data.designConfig?.backgroundOverlayOpacity}
-                      deckBackgroundOverlayTone={data.designConfig?.backgroundOverlayTone}
-                      onUpdateSlide={(patch) => updateSlideAt(safeActiveIdx, patch)}
-                    />
-                  ) : (() => {
-                    const isPastel = activeTheme.presetId === 'pastel-tri';
-                    const isAcademic = activeTemplateId === 'academic-obe';
-                    const isTech = activeTemplateId === 'tech-seminar';
-                    const isCorp = activeTemplateId === 'corporate-gray';
-                    const isDarkFocus = activeSlide.layout === 'dark-focus';
-                    const roleDisplay = activeSlide.slideRole
-                      ? SLIDE_ROLE_LABELS[activeSlide.slideRole]
-                      : activeSlide.sectionTag || activeSlide.phase;
-                    const pastelCards = [
-                      { bg: '#E0F2FE', border: '#7DD3FC', label: '#0369A1', badge: '#0284C7' },
-                      { bg: '#D1FAE5', border: '#6EE7B7', label: '#047857', badge: '#059669' },
-                      { bg: '#FCE7F3', border: '#F9A8D4', label: '#BE185D', badge: '#DB2777' },
-                    ];
-                    const canvasBg = isDarkFocus
-                      ? isTech
-                        ? '#0A2540'
-                        : isCorp
-                          ? '#4A5568'
-                          : activeTheme.primaryHex
-                      : activeSlide.layout === 'title'
-                        ? isAcademic
-                          ? '#FFFFFF'
-                          : isTech
-                            ? '#F4F8FF'
-                            : isCorp
-                              ? '#5F6B7A'
-                              : activeTheme.primaryHex
-                        : activeTheme.bgHex;
-                    const canvasText =
-                      isDarkFocus || (activeSlide.layout === 'title' && !isAcademic && !isTech)
-                        ? '#FFFFFF'
-                        : activeTheme.textHex;
-
-                    const renderTemplateFooter = (darkBg = false) => {
-                      if (isPastel) {
-                        return (
-                          <div className="shrink-0">
-                            <div className="px-6 py-1.5 flex items-center justify-between text-[10px] text-slate-500 bg-white/80 border-t border-slate-200/70">
-                              <span className="truncate">
-                                {courseLabel ? `${courseLabel} · ` : ''}
-                                {data.weekLabel} · {roleDisplay}
-                              </span>
-                              <span className="font-semibold text-slate-700 tabular-nums">
-                                {activeSlide.slideNumber} / {slides.length}
-                              </span>
-                            </div>
-                            <div className="grid grid-cols-3 h-1.5 w-full">
-                              <div className="bg-[#7DD3FC]" />
-                              <div className="bg-[#6EE7B7]" />
-                              <div className="bg-[#F9A8D4]" />
-                            </div>
-                          </div>
-                        );
-                      }
-                      if (isAcademic) {
-                        return (
-                          <div className="shrink-0">
-                            <div className="px-6 py-1 flex items-center justify-between text-[10px] text-slate-400">
-                              <span className="truncate">{data.weekLabel} · {data.topicTitle}</span>
-                              <span>{activeSlide.slideNumber} / {slides.length}</span>
-                            </div>
-                            <div className="grid grid-cols-3 h-2 w-full">
-                              <div className="bg-[#F59E0B]" />
-                              <div className="bg-[#06B6D4]" />
-                              <div className="bg-[#0284C7]" />
-                            </div>
-                          </div>
-                        );
-                      }
-                      if (isCorp) {
-                        return (
-                          <div className="flex items-end justify-between shrink-0 pt-1">
-                            <div
-                              className="px-4 py-1 text-[10px] font-bold text-white rounded-tr-lg"
-                              style={{ backgroundColor: activeTheme.primaryHex }}
-                            >
-                              {activeSlide.slideNumber} / {slides.length}
-                            </div>
-                            <div
-                              className={`px-6 py-1 text-[10px] truncate ${
-                                darkBg ? 'text-white/70' : 'text-slate-400'
-                              }`}
-                            >
-                              {data.weekLabel} · {data.topicTitle}
-                            </div>
-                          </div>
-                        );
-                      }
-                      return (
-                        <div
-                          className={`px-6 py-1.5 flex items-center justify-between text-[10px] shrink-0 ${
-                            darkBg ? 'text-white/75' : 'text-slate-400'
-                          }`}
-                        >
-                          <span className="truncate">{data.weekLabel} · {data.topicTitle}</span>
-                          <span>{activeSlide.slideNumber} / {slides.length}</span>
-                        </div>
-                      );
-                    };
-
-                    const renderStandardHeader = () => (
-                      <div
-                        className={`px-6 py-3 shrink-0 ${
-                          isAcademic || isCorp || isPastel ? 'border-b border-slate-200' : 'border-b-4'
-                        }`}
-                        style={{
-                          backgroundColor: isPastel
-                            ? '#FFFFFF'
-                            : isAcademic || isCorp
-                              ? activeTheme.bgHex
-                              : activeTheme.surfaceHex,
-                          borderBottomColor: isAcademic || isCorp || isPastel ? undefined : activeTheme.accentHex,
-                        }}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div
-                            className="text-[10px] font-bold tracking-wide"
-                            style={{ color: isPastel ? '#0369A1' : activeTheme.accentHex }}
-                          >
-                            {roleDisplay} · {activeSlide.alignedSlo} · {activeSlide.durationMinutes} นาที
-                          </div>
-                          <span className="text-[10px] font-semibold text-slate-500 shrink-0">
-                            {data.weekLabel}
-                          </span>
-                        </div>
-                        <h3
-                          className="text-base sm:text-xl font-bold truncate"
-                          style={{ color: isCorp ? activeTheme.textHex : activeTheme.primaryHex }}
-                        >
-                          {activeSlide.title}
-                        </h3>
-                      </div>
-                    );
-
-                    return (
-                      <div
-                        className="w-full aspect-[16/9] rounded-xl overflow-hidden border border-slate-300 shadow-sm relative select-text"
-                        style={{
-                          backgroundColor: canvasBg,
-                          color: canvasText,
-                          fontFamily: previewFontCss,
-                        }}
-                      >
-                        {/* GOOGLE SITES LAYOUT A: HERO + 3 CARDS */}
-                        {activeSlide.layout === 'hero-3cards' && (
-                          <div className="w-full h-full flex flex-col justify-between">
-                            <div
-                              className="px-6 py-4 sm:py-5 shrink-0 border-b border-slate-200/80 grid grid-cols-12 gap-4 items-center"
-                              style={{
-                                background: isPastel
-                                  ? 'linear-gradient(115deg, #E0F2FE 0%, #D1FAE5 52%, #FCE7F3 100%)'
-                                  : activeTheme.surfaceHex,
-                              }}
-                            >
-                              <div className={activeSlide.imageUrl ? 'col-span-8 space-y-1.5' : 'col-span-12 space-y-1.5'}>
-                                <div className="text-[10px] sm:text-xs font-bold text-slate-700">
-                                  {activeSlide.slideRole === 'cover'
-                                    ? `${courseLabel || 'รายวิชาระดับอุดมศึกษา'} · ${data.weekLabel}`
-                                    : `${roleDisplay} · ${data.weekLabel} · ${activeSlide.alignedSlo}`}
-                                </div>
-                                <h3
-                                  className="text-lg sm:text-2xl font-bold leading-snug line-clamp-2"
-                                  style={{ color: '#0F172A' }}
-                                >
-                                  {activeSlide.title}
-                                </h3>
-                                {activeSlide.imageCaption && (
-                                  <p className="text-xs text-slate-700 truncate">
-                                    {activeSlide.imageCaption}
-                                  </p>
-                                )}
-                              </div>
-                              {activeSlide.imageUrl && (
-                                <div className="col-span-4 h-20 sm:h-24">
-                                  <SlideImageBox
-                                    src={activeSlide.imageUrl}
-                                    alt={activeSlide.imageCaption || activeSlide.title}
-                                    surfaceHex={activeTheme.surfaceHex}
-                                    accentHex={activeTheme.accentHex}
-                                    className="w-full h-full"
-                                    compact
-                                  />
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="flex-1 min-h-0 px-6 py-4 grid grid-cols-3 gap-3 items-stretch overflow-hidden">
-                              {(activeSlide.bulletPoints.length > 0
-                                ? activeSlide.bulletPoints.slice(0, 3)
-                                : [
-                                    'ประเด็นที่ 1: สรุปสาระสำคัญของหัวข้อนี้',
-                                    'ประเด็นที่ 2: ตัวอย่างและแนวทางประยุกต์ใช้',
-                                    'ประเด็นที่ 3: ข้อสรุปและจุดเน้นการเรียนรู้',
-                                  ]
-                              ).map((bp, idx) => {
-                                const card = parsePreviewCard(bp, `ประเด็นที่ ${idx + 1}`);
-                                const pStyle = pastelCards[idx % 3];
-                                return (
-                                  <div
-                                    key={idx}
-                                    className="rounded-xl border p-3.5 flex flex-col gap-1.5 overflow-hidden bg-white"
-                                    style={{
-                                      backgroundColor: isPastel ? pStyle.bg : '#FFFFFF',
-                                      borderColor: isPastel ? pStyle.border : '#E2E8F0',
-                                    }}
-                                  >
-                                    <div className="flex items-center gap-2">
-                                      <span
-                                        className="w-5 h-5 rounded-md text-[10px] font-bold text-white flex items-center justify-center shrink-0 tabular-nums"
-                                        style={{
-                                          backgroundColor: isPastel
-                                            ? pStyle.badge
-                                            : activeTheme.primaryHex,
-                                        }}
-                                      >
-                                        {idx + 1}
-                                      </span>
-                                      <span
-                                        className="text-xs sm:text-sm font-bold truncate"
-                                        style={{
-                                          color: isPastel ? pStyle.label : activeTheme.primaryHex,
-                                        }}
-                                      >
-                                        {card.heading}
-                                      </span>
-                                    </div>
-                                    <p className="text-xs sm:text-[14px] leading-snug text-slate-800 line-clamp-5">
-                                      {card.body}
-                                    </p>
-                                  </div>
-                                );
-                              })}
-                            </div>
-
-                            {renderTemplateFooter()}
-                          </div>
-                        )}
-
-                        {/* GOOGLE SITES LAYOUT B: SPLIT LEFT/RIGHT (FLIPPABLE) */}
-                        {activeSlide.layout === 'split-left-right' && (
-                          <div className="w-full h-full flex flex-col">
-                            {renderStandardHeader()}
-
-                            <div className="flex-1 min-h-0 grid grid-cols-12 gap-5 p-5 sm:p-6 overflow-hidden">
-                              {(() => {
-                                const imageOnRight = activeSlide.splitDirection === 'image-right';
-                                const imagePanel = (
-                                  <div className="col-span-6 min-h-0 flex flex-col">
-                                    <SlideImageBox
-                                      src={activeSlide.imageUrl}
-                                      alt={activeSlide.imageCaption || activeSlide.title}
-                                      caption={activeSlide.imageCaption}
-                                      credit={activeSlide.imageCredit}
-                                      fallbackPrompt={activeSlide.aiImagePrompt}
-                                      fallbackKeywords={
-                                        activeSlide.cc0SearchKeywords || activeSlide.imageKeywords
-                                      }
-                                      surfaceHex={isPastel ? '#E0F2FE' : activeTheme.surfaceHex}
-                                      accentHex={activeTheme.primaryHex}
-                                      className="flex-1 min-h-0"
-                                    />
-                                  </div>
-                                );
-                                const textPanel = (
-                                  <div
-                                    className="col-span-6 min-h-0 rounded-xl border p-4 flex flex-col justify-between overflow-hidden"
-                                    style={{
-                                      backgroundColor: isPastel ? '#FFFFFF' : activeTheme.surfaceHex,
-                                      borderColor: isPastel ? '#CBD5E1' : '#E2E8F0',
-                                    }}
-                                  >
-                                    <div className="space-y-2.5 overflow-hidden">
-                                      <div className="text-[11px] font-bold text-slate-500">
-                                        {roleDisplay} · สาระสำคัญประจำหน้านี้
-                                      </div>
-                                      <ul className="space-y-2 text-xs sm:text-[15px] leading-snug text-slate-800">
-                                        {(activeSlide.bulletPoints.length > 0
-                                          ? activeSlide.bulletPoints.slice(0, 4)
-                                          : ['คลิกแก้ไขข้อความด้านล่างเพื่อปรับเนื้อหาสไลด์หน้านี้ได้ทันที']
-                                        ).map((bp, idx) => {
-                                          const pStyle = pastelCards[idx % 3];
-                                          return (
-                                            <li key={idx} className="flex items-start gap-2">
-                                              <span
-                                                className="mt-1.5 w-2 h-2 rounded-full shrink-0"
-                                                style={{
-                                                  backgroundColor: isPastel
-                                                    ? pStyle.badge
-                                                    : activeTheme.primaryHex,
-                                                }}
-                                              />
-                                              <span>{bp}</span>
-                                            </li>
-                                          );
-                                        })}
-                                      </ul>
-                                    </div>
-                                    <div className="pt-2 border-t border-slate-100 text-[10px] text-slate-500 truncate">
-                                      {activeSlide.visualCue}
-                                    </div>
-                                  </div>
-                                );
-                                return imageOnRight ? (
-                                  <>
-                                    {textPanel}
-                                    {imagePanel}
-                                  </>
-                                ) : (
-                                  <>
-                                    {imagePanel}
-                                    {textPanel}
-                                  </>
-                                );
-                              })()}
-                            </div>
-
-                            {renderTemplateFooter()}
-                          </div>
-                        )}
-
-                        {/* GOOGLE SITES LAYOUT C: TIMELINE / STEP-BY-STEP */}
-                        {activeSlide.layout === 'timeline-steps' && (
-                          <div className="w-full h-full flex flex-col">
-                            {renderStandardHeader()}
-
-                            <div className="flex-1 min-h-0 px-6 py-4 flex flex-col justify-between gap-3 overflow-hidden">
-                              <div className="relative flex-1 min-h-0 flex flex-col justify-center">
-                                {/* Connecting Horizontal Line */}
-                                <div
-                                  className="hidden sm:block absolute top-5 left-10 right-10 h-0.5 z-0"
-                                  style={{
-                                    backgroundColor: isPastel ? '#CBD5E1' : activeTheme.accentHex,
-                                  }}
-                                />
-                                <div
-                                  className={`relative z-10 grid gap-3 items-stretch ${
-                                    activeSlide.bulletPoints.length <= 3
-                                      ? 'grid-cols-3'
-                                      : 'grid-cols-2 sm:grid-cols-4'
-                                  }`}
-                                >
-                                  {(activeSlide.bulletPoints.length > 0
-                                    ? activeSlide.bulletPoints.slice(0, 4)
-                                    : [
-                                        'ขั้นที่ 1 - เริ่มต้น: ทำความเข้าใจหลักการสำคัญ',
-                                        'ขั้นที่ 2 - วิเคราะห์: จำแนกองค์ประกอบและเงื่อนไข',
-                                        'ขั้นที่ 3 - ปฏิบัติ: ทดลองแก้โจทย์จากกรณีตัวอย่าง',
-                                        'ขั้นที่ 4 - สรุปผล: ตรวจสอบและประเมินความเข้าใจ',
-                                      ]
-                                  ).map((bp, idx) => {
-                                    const parsed = parsePreviewCard(bp, `ขั้นที่ ${idx + 1}`);
-                                    const pStyle = pastelCards[idx % 3];
-                                    return (
-                                      <div key={idx} className="flex flex-col items-center gap-2">
-                                        <div
-                                          className="w-10 h-10 rounded-full text-white font-bold text-sm flex items-center justify-center shadow-xs shrink-0 tabular-nums border-2 border-white"
-                                          style={{
-                                            backgroundColor: isPastel
-                                              ? pStyle.badge
-                                              : activeTheme.primaryHex,
-                                          }}
-                                        >
-                                          0{idx + 1}
-                                        </div>
-                                        <div
-                                          className="w-full flex-1 rounded-xl border p-3 text-left flex flex-col gap-1"
-                                          style={{
-                                            backgroundColor: isPastel
-                                              ? pStyle.bg
-                                              : activeTheme.surfaceHex,
-                                            borderColor: isPastel ? pStyle.border : '#E2E8F0',
-                                          }}
-                                        >
-                                          <div
-                                            className="text-xs font-bold leading-snug line-clamp-2"
-                                            style={{
-                                              color: isPastel
-                                                ? pStyle.label
-                                                : activeTheme.primaryHex,
-                                            }}
-                                          >
-                                            {parsed.heading}
-                                          </div>
-                                          <div className="text-xs sm:text-[13px] leading-snug text-slate-800 line-clamp-4">
-                                            {parsed.body}
-                                          </div>
-                                        </div>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              </div>
-
-                              {/* Optional Compact Visual Context Bar */}
-                              <div className="shrink-0 flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] text-slate-600">
-                                <span className="truncate">
-                                  <strong className="text-slate-800">คำบรรยายภาพ:</strong>{' '}
-                                  {activeSlide.imageCaption || activeSlide.visualCue}
-                                </span>
-                                {activeSlide.cc0SearchKeywords && (
-                                  <span className="text-[10px] text-slate-500 shrink-0 hidden sm:inline">
-                                    CC0: {activeSlide.cc0SearchKeywords}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-
-                            {renderTemplateFooter()}
-                          </div>
-                        )}
-
-                        {/* GOOGLE SITES LAYOUT D: GRID GALLERY + SUMMARY */}
-                        {activeSlide.layout === 'grid-gallery' && (
-                          <div className="w-full h-full flex flex-col">
-                            {renderStandardHeader()}
-
-                            <div className="flex-1 min-h-0 px-6 py-3.5 flex flex-col gap-3 overflow-hidden">
-                              {/* Top Visual Gallery Row */}
-                              <div className="grid grid-cols-12 gap-3 h-[54%] min-h-0">
-                                <div className="col-span-6 h-full min-h-0">
-                                  <SlideImageBox
-                                    src={activeSlide.imageUrl}
-                                    alt={activeSlide.imageCaption || activeSlide.title}
-                                    caption={activeSlide.imageCaption}
-                                    credit={activeSlide.imageCredit}
-                                    fallbackPrompt={activeSlide.aiImagePrompt}
-                                    fallbackKeywords={
-                                      activeSlide.cc0SearchKeywords || activeSlide.imageKeywords
-                                    }
-                                    surfaceHex={isPastel ? '#E0F2FE' : activeTheme.surfaceHex}
-                                    accentHex={activeTheme.primaryHex}
-                                    className="w-full h-full"
-                                  />
-                                </div>
-                                <div className="col-span-6 grid grid-cols-2 gap-2.5 h-full min-h-0">
-                                  <div
-                                    className="rounded-xl border p-3 flex flex-col justify-between overflow-hidden"
-                                    style={{
-                                      backgroundColor: isPastel ? '#D1FAE5' : activeTheme.surfaceHex,
-                                      borderColor: isPastel ? '#6EE7B7' : '#E2E8F0',
-                                    }}
-                                  >
-                                    <div className="text-[10px] font-bold text-emerald-800">
-                                      AI Image Prompt
-                                    </div>
-                                    <p className="text-[11px] text-slate-800 leading-snug line-clamp-4">
-                                      {activeSlide.aiImagePrompt || activeSlide.visualCue}
-                                    </p>
-                                  </div>
-                                  <div
-                                    className="rounded-xl border p-3 flex flex-col justify-between overflow-hidden"
-                                    style={{
-                                      backgroundColor: isPastel ? '#FCE7F3' : activeTheme.surfaceHex,
-                                      borderColor: isPastel ? '#F9A8D4' : '#E2E8F0',
-                                    }}
-                                  >
-                                    <div className="text-[10px] font-bold text-pink-800">
-                                      CC0 Keywords (Pexels / Pixabay)
-                                    </div>
-                                    <div className="text-xs font-bold text-slate-900 line-clamp-2">
-                                      {activeSlide.cc0SearchKeywords ||
-                                        activeSlide.imageKeywords ||
-                                        'modern education workspace'}
-                                    </div>
-                                    <div className="text-[10px] text-slate-600 truncate">
-                                      {activeSlide.imageCaption || 'ภาพประกอบพร้อมคำอธิบาย'}
-                                    </div>
-                                  </div>
-                                </div>
-                              </div>
-
-                              {/* Bottom Structured Summary */}
-                              <div className="flex-1 min-h-0 rounded-xl border border-slate-200 bg-white px-4 py-2.5 flex flex-col justify-center overflow-hidden">
-                                <div
-                                  className="text-[11px] font-bold mb-1"
-                                  style={{ color: activeTheme.primaryHex }}
-                                >
-                                  คำอธิบายสรุป (Summary)
-                                </div>
-                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs sm:text-[13px] text-slate-800">
-                                  {(activeSlide.bulletPoints.length > 0
-                                    ? activeSlide.bulletPoints.slice(0, 3)
-                                    : ['สรุปสาระสำคัญของภาพประกอบและเนื้อหาประจำหน้านี้']
-                                  ).map((bp, idx) => (
-                                    <div
-                                      key={idx}
-                                      className="rounded-lg bg-slate-50 border border-slate-100 px-2.5 py-1.5 leading-snug line-clamp-3"
-                                    >
-                                      {bp}
-                                    </div>
-                                  ))}
-                                </div>
-                              </div>
-                            </div>
-
-                            {renderTemplateFooter()}
-                          </div>
-                        )}
-
-                        {/* LAYOUT 1: TITLE SLIDE */}
-                        {activeSlide.layout === 'title' && (
-                          <div className="w-full h-full flex flex-col justify-between relative">
-                            {isCorp && activeSlide.imageUrl && (
-                              <img
-                                src={activeSlide.imageUrl}
-                                alt={activeSlide.imageCaption || activeSlide.title}
-                                className="absolute inset-0 w-full h-full object-cover opacity-30"
-                              />
-                            )}
-                            <div
-                              className={`flex-1 min-h-0 grid grid-cols-12 gap-5 items-center p-6 sm:p-8 relative z-10 ${
-                                isCorp ? 'bg-[#5F6B7A]/80 my-auto' : ''
-                              }`}
-                            >
-                              <div
-                                className={`${
-                                  activeSlide.imageUrl && !isCorp ? 'col-span-7' : 'col-span-12'
-                                } space-y-3`}
-                              >
-                                <div
-                                  className={`inline-block text-[11px] sm:text-xs font-semibold px-3 py-1 rounded-full ${
-                                    isAcademic
-                                      ? 'bg-amber-50 text-sky-800 border border-amber-400'
-                                      : isTech
-                                        ? 'bg-[#0B4A8B] text-white'
-                                        : 'bg-white/15 text-white'
-                                  }`}
-                                >
-                                  {activeSlide.slideNumber === 1
-                                    ? courseLabel || data.weekLabel
-                                    : `${activeSlide.phase || activeSlide.sectionTag} · ${data.weekLabel}`}
-                                </div>
-                                <h3
-                                  className="text-xl sm:text-3xl font-bold leading-snug"
-                                  style={{
-                                    color:
-                                      isAcademic || isTech ? activeTheme.primaryHex : '#FFFFFF',
-                                  }}
-                                >
-                                  {activeSlide.title}
-                                </h3>
-                                {activeSlide.bulletPoints.length > 0 && (
-                                  <ul
-                                    className={`space-y-1.5 pt-1 text-sm sm:text-[15px] list-disc pl-5 leading-snug ${
-                                      isAcademic || isTech ? 'text-slate-700' : 'text-white/95'
-                                    }`}
-                                  >
-                                    {activeSlide.bulletPoints.slice(0, 4).map((bp, i) => (
-                                      <li key={i}>{bp}</li>
-                                    ))}
-                                  </ul>
-                                )}
-                              </div>
-
-                              {activeSlide.imageUrl && !isCorp && (
-                                <div className="col-span-5 h-full max-h-[84%] relative flex flex-col">
-                                  {isAcademic && (
-                                    <div className="absolute -top-2 -right-2 w-full h-full rounded-xl bg-[#F59E0B] pointer-events-none" />
-                                  )}
-                                  <div
-                                    className={`relative z-10 flex-1 min-h-0 bg-white rounded-xl p-1.5 shadow-md flex flex-col ${
-                                      isAcademic ? 'border-2 border-[#0284C7]' : ''
-                                    }`}
-                                  >
-                                    <img
-                                      src={activeSlide.imageUrl}
-                                      alt={activeSlide.imageCaption || activeSlide.title}
-                                      className="w-full flex-1 object-cover rounded-lg min-h-0"
-                                    />
-                                    <div className="text-[9px] text-slate-500 text-right truncate pt-1 px-0.5">
-                                      {activeSlide.imageCaption || activeSlide.imageCredit || 'ภาพประกอบ CC0'}
-                                    </div>
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-
-                            {isAcademic || isCorp || isTech ? (
-                              renderTemplateFooter(!isAcademic && !isTech)
-                            ) : (
-                              <div
-                                className="h-7 px-6 flex items-center justify-between text-[10px] font-medium text-white shrink-0"
-                                style={{ backgroundColor: activeTheme.accentHex }}
-                              >
-                                <span className="truncate">
-                                  {data.weekLabel} · {data.topicTitle} · {data.totalDurationMinutes} นาที
-                                </span>
-                                <span>
-                                  {activeSlide.slideNumber} / {slides.length}
-                                </span>
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        {/* LAYOUT 2: SPLIT-SCREEN */}
-                        {activeSlide.layout === 'split-screen' && (
-                          <div className="w-full h-full flex flex-col">
-                            <div className="flex-1 min-h-0 grid grid-cols-12">
-                              <div
-                                className={`col-span-5 h-full p-5 sm:p-6 flex flex-col justify-between ${
-                                  isTech ? 'bg-[#0B4A8B] text-white' : 'border-l-8'
-                                }`}
-                                style={
-                                  isTech
-                                    ? undefined
-                                    : {
-                                        backgroundColor: activeTheme.surfaceHex,
-                                        borderLeftColor: activeTheme.primaryHex,
-                                      }
-                                }
-                              >
-                                <div className="space-y-2.5 overflow-hidden">
-                                  <div
-                                    className="text-[10px] sm:text-[11px] font-bold"
-                                    style={{ color: isTech ? '#93C5FD' : activeTheme.accentHex }}
-                                  >
-                                    {activeSlide.phase || activeSlide.sectionTag} · {activeSlide.durationMinutes} นาที
-                                  </div>
-                                  <h3
-                                    className="text-base sm:text-xl font-bold leading-snug"
-                                    style={{ color: isTech ? '#FFFFFF' : activeTheme.primaryHex }}
-                                  >
-                                    {activeSlide.title}
-                                  </h3>
-                                  <ul className="space-y-1.5 text-sm sm:text-[15px] list-disc pl-5 leading-snug">
-                                    {activeSlide.bulletPoints.slice(0, 5).map((bp, i) => (
-                                      <li key={i}>{bp}</li>
-                                    ))}
-                                  </ul>
-                                </div>
-                                <div
-                                  className={`text-[10px] truncate pt-2 ${
-                                    isTech ? 'text-blue-200' : 'text-slate-500'
-                                  }`}
-                                >
-                                  {activeSlide.alignedSlo} · {data.weekLabel}
-                                </div>
-                              </div>
-
-                              <div className="col-span-7 h-full p-4 flex flex-col justify-between bg-white">
-                                {activeSlide.imageUrl ? (
-                                  <div className="flex-1 min-h-0 flex flex-col rounded-xl overflow-hidden border border-slate-200">
-                                    <img
-                                      src={activeSlide.imageUrl}
-                                      alt={activeSlide.imageCaption || activeSlide.title}
-                                      className="w-full flex-1 object-cover min-h-0"
-                                    />
-                                    <div
-                                      className="px-3 py-1.5 text-[10px] text-slate-600 text-right truncate"
-                                      style={{ backgroundColor: activeTheme.surfaceHex }}
-                                    >
-                                      {[activeSlide.imageCaption, activeSlide.imageCredit]
-                                        .filter(Boolean)
-                                        .join(' · ') || 'ภาพประกอบ CC0'}
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <div className="flex-1 rounded-xl border border-dashed border-slate-300 flex flex-col items-center justify-center p-4 text-center text-sm text-slate-500 gap-2">
-                                    <ImageIcon className="w-7 h-7 text-slate-400" />
-                                    <p>{activeSlide.visualCue}</p>
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                            {renderTemplateFooter()}
-                          </div>
-                        )}
-
-                        {/* LAYOUT 3: BIG STAT / QUOTE */}
-                        {activeSlide.layout === 'big-stat' && (
-                          <div className="w-full h-full flex flex-col">
-                            {renderStandardHeader()}
-
-                            <div className="flex-1 min-h-0 grid grid-cols-12 gap-4 p-5 sm:p-6">
-                              <div className="col-span-5 flex flex-col gap-3 min-h-0">
-                                <div
-                                  className="rounded-xl p-4 text-center text-white shrink-0"
-                                  style={{ backgroundColor: activeTheme.primaryHex }}
-                                >
-                                  <div className="text-2xl sm:text-4xl font-extrabold leading-none">
-                                    {activeSlide.bigStatValue || '100%'}
-                                  </div>
-                                  <div className="text-xs sm:text-[13px] text-white/90 mt-1.5">
-                                    {activeSlide.bigStatLabel || activeSlide.sectionTag}
-                                  </div>
-                                </div>
-                                <ul className="space-y-1.5 text-sm sm:text-[15px] list-disc pl-5 leading-snug overflow-hidden">
-                                  {activeSlide.bulletPoints.slice(0, 4).map((bp, i) => (
-                                    <li key={i}>{bp}</li>
-                                  ))}
-                                </ul>
-                              </div>
-
-                              <div className="col-span-7 min-h-0 flex flex-col">
-                                {activeSlide.imageUrl ? (
-                                  <div
-                                    className="flex-1 min-h-0 rounded-xl p-1.5 border border-slate-200 flex flex-col"
-                                    style={{ backgroundColor: activeTheme.surfaceHex }}
-                                  >
-                                    <img
-                                      src={activeSlide.imageUrl}
-                                      alt={activeSlide.imageCaption || activeSlide.title}
-                                      className="w-full flex-1 object-cover rounded-lg min-h-0"
-                                    />
-                                    <div className="text-[9px] text-slate-600 text-right truncate pt-1 px-1">
-                                      {[activeSlide.imageCaption, activeSlide.imageCredit]
-                                        .filter(Boolean)
-                                        .join(' · ')}
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <div
-                                    className="flex-1 rounded-xl border border-slate-200 p-4 flex items-center justify-center text-center text-sm text-slate-600"
-                                    style={{ backgroundColor: activeTheme.surfaceHex }}
-                                  >
-                                    {activeSlide.visualCue}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-
-                            {renderTemplateFooter()}
-                          </div>
-                        )}
-
-                        {/* LAYOUT 4: COMPARISON TABLE */}
-                        {activeSlide.layout === 'comparison-table' && (
-                          <div className="w-full h-full flex flex-col">
-                            {renderStandardHeader()}
-
-                            <div className="flex-1 min-h-0 px-6 py-4 flex flex-col justify-between gap-3 overflow-hidden">
-                              <div className="overflow-auto rounded-lg border border-slate-200">
-                                <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                                  <thead>
-                                    <tr
-                                      className="text-white text-xs"
-                                      style={{ backgroundColor: activeTheme.primaryHex }}
-                                    >
-                                      {(
-                                        activeSlide.tableHeaders && activeSlide.tableHeaders.length >= 2
-                                          ? activeSlide.tableHeaders
-                                          : ['ประเด็นเปรียบเทียบ', 'แนวทางที่ 1', 'แนวทางที่ 2']
-                                      ).map((h, i) => (
-                                        <th
-                                          key={i}
-                                          className="px-3 py-2 font-bold border-r border-white/15 last:border-r-0"
-                                        >
-                                          {h}
-                                        </th>
-                                      ))}
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {(
-                                      activeSlide.tableRows && activeSlide.tableRows.length > 0
-                                        ? activeSlide.tableRows
-                                        : activeSlide.bulletPoints.slice(0, 4).map((bp, rIdx) => [
-                                            `ประเด็นที่ ${rIdx + 1}`,
-                                            bp,
-                                            'ประยุกต์ใช้จริง',
-                                          ])
-                                    )
-                                      .slice(0, 5)
-                                      .map((row, rIdx) => (
-                                        <tr
-                                          key={rIdx}
-                                          style={{
-                                            backgroundColor:
-                                              rIdx % 2 === 0 ? '#FFFFFF' : activeTheme.surfaceHex,
-                                          }}
-                                        >
-                                          {row.map((cell, cIdx) => (
-                                            <td
-                                              key={cIdx}
-                                              className={`px-3 py-2 border-t border-slate-200 ${
-                                                cIdx === 0 ? 'font-bold' : ''
-                                              }`}
-                                            >
-                                              {cell}
-                                            </td>
-                                          ))}
-                                        </tr>
-                                      ))}
-                                  </tbody>
-                                </table>
-                              </div>
-
-                              {activeSlide.bulletPoints.length > 0 && (
-                                <div
-                                  className="text-sm font-semibold truncate"
-                                  style={{ color: activeTheme.primaryHex }}
-                                >
-                                  สรุปสำคัญ: {activeSlide.bulletPoints.slice(0, 2).join(' · ')}
-                                </div>
-                              )}
-                            </div>
-
-                            {renderTemplateFooter()}
-                          </div>
-                        )}
-
-                        {/* LAYOUT 5: CARD GRID (Academic 3-Card LO / Tech 6-Card Grid / Corporate 4-Column Slate Band) */}
-                        {activeSlide.layout === 'card-grid' && (
-                          <div className="w-full h-full flex flex-col">
-                            {renderStandardHeader()}
-
-                            <div className="flex-1 min-h-0 px-6 py-4 overflow-hidden flex items-stretch">
-                              {isCorp ? (
-                                <div className="w-full grid grid-cols-2 sm:grid-cols-4 rounded-xl overflow-hidden border border-slate-200">
-                                  {(activeSlide.bulletPoints.length > 0
-                                    ? activeSlide.bulletPoints.slice(0, 4)
-                                    : ['ประเด็นที่ 1', 'ประเด็นที่ 2', 'ประเด็นที่ 3', 'ประเด็นที่ 4']
-                                  ).map((bp, idx) => {
-                                    const card = parsePreviewCard(bp, `หัวข้อที่ ${idx + 1}`);
-                                    return (
-                                      <div
-                                        key={idx}
-                                        className="p-4 flex flex-col justify-start gap-2 text-white"
-                                        style={{
-                                          backgroundColor:
-                                            idx % 2 === 0
-                                              ? activeTheme.primaryHex
-                                              : activeTheme.accentHex,
-                                        }}
-                                      >
-                                        <div className="text-xs font-extrabold tracking-wide opacity-80">
-                                          0{idx + 1}
-                                        </div>
-                                        <div className="text-sm font-bold leading-snug">
-                                          {card.heading}
-                                        </div>
-                                        <div className="text-sm leading-snug text-white/95">
-                                          {card.body}
-                                        </div>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              ) : (
-                                <div
-                                  className={`w-full grid gap-3 ${
-                                    activeSlide.bulletPoints.length <= 2
-                                      ? 'grid-cols-2'
-                                      : activeSlide.bulletPoints.length <= 3
-                                        ? 'grid-cols-3'
-                                        : 'grid-cols-2 sm:grid-cols-3'
-                                  }`}
-                                >
-                                  {(activeSlide.bulletPoints.length > 0
-                                    ? activeSlide.bulletPoints.slice(0, 6)
-                                    : ['ประเด็นที่ 1', 'ประเด็นที่ 2', 'ประเด็นที่ 3']
-                                  ).map((bp, idx) => {
-                                    const card = parsePreviewCard(
-                                      bp,
-                                      isAcademic ? `LO${idx + 1}` : `หัวข้อที่ ${idx + 1}`
-                                    );
-                                    const barColors = ['#F59E0B', '#06B6D4', '#0284C7'];
-                                    const topColor = isAcademic
-                                      ? barColors[idx % 3]
-                                      : activeTheme.primaryHex;
-                                    return (
-                                      <div
-                                        key={idx}
-                                        className="rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col shadow-xs"
-                                      >
-                                        {isTech ? (
-                                          <div
-                                            className="px-3 py-1.5 text-xs font-bold text-white truncate"
-                                            style={{ backgroundColor: activeTheme.primaryHex }}
-                                          >
-                                            {card.heading}
-                                          </div>
-                                        ) : (
-                                          <div
-                                            className="h-1.5 w-full"
-                                            style={{ backgroundColor: topColor }}
-                                          />
-                                        )}
-                                        <div className="p-3 flex-1 flex flex-col gap-1 overflow-hidden">
-                                          {!isTech && (
-                                            <div
-                                              className="text-xs font-extrabold uppercase"
-                                              style={{ color: topColor }}
-                                            >
-                                              {card.heading}
-                                            </div>
-                                          )}
-                                          <div className="text-sm sm:text-[15px] leading-snug text-slate-800">
-                                            {card.body}
-                                          </div>
-                                        </div>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                            </div>
-
-                            {renderTemplateFooter()}
-                          </div>
-                        )}
-
-                        {/* LAYOUT 6: PROCESS STEPS (Tech 2x2 Blue Workshop Cards / Corporate Slate Ribbon / Academic Steps) */}
-                        {activeSlide.layout === 'process-steps' && (
-                          <div className="w-full h-full flex flex-col">
-                            {renderStandardHeader()}
-
-                            <div className="flex-1 min-h-0 px-6 py-4 overflow-hidden flex items-center">
-                              {isTech ? (
-                                <div className="w-full h-full grid grid-cols-2 gap-3">
-                                  {(activeSlide.bulletPoints.length > 0
-                                    ? activeSlide.bulletPoints.slice(0, 4)
-                                    : ['ขั้นตอนที่ 1', 'ขั้นตอนที่ 2', 'ขั้นตอนที่ 3', 'ขั้นตอนที่ 4']
-                                  ).map((bp, idx) => {
-                                    const st = parsePreviewStep(bp, idx);
-                                    return (
-                                      <div
-                                        key={idx}
-                                        className="rounded-xl p-3.5 text-white flex flex-col justify-between gap-2"
-                                        style={{ backgroundColor: activeTheme.primaryHex }}
-                                      >
-                                        <div className="flex items-center justify-between gap-2">
-                                          <span className="text-xs font-extrabold tracking-wider text-blue-200">
-                                            {st.stepTag}
-                                          </span>
-                                          <span className="px-2 py-0.5 rounded-full bg-white text-[#0B4A8B] text-[10px] font-bold">
-                                            {st.badge}
-                                          </span>
-                                        </div>
-                                        <p className="text-sm sm:text-[15px] leading-snug text-white">
-                                          {st.body}
-                                        </p>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              ) : isCorp ? (
-                                <div className="w-full space-y-4">
-                                  <div
-                                    className="w-full rounded-xl py-3 px-4 flex items-center justify-around"
-                                    style={{ backgroundColor: activeTheme.primaryHex }}
-                                  >
-                                    {(activeSlide.bulletPoints.length > 0
-                                      ? activeSlide.bulletPoints.slice(0, 4)
-                                      : ['1', '2', '3', '4']
-                                    ).map((_, idx) => (
-                                      <div
-                                        key={idx}
-                                        className="w-9 h-9 rounded-full bg-white text-slate-800 font-extrabold text-sm flex items-center justify-center shadow-xs"
-                                      >
-                                        0{idx + 1}
-                                      </div>
-                                    ))}
-                                  </div>
-                                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                                    {(activeSlide.bulletPoints.length > 0
-                                      ? activeSlide.bulletPoints.slice(0, 4)
-                                      : ['ขั้นตอนที่ 1', 'ขั้นตอนที่ 2', 'ขั้นตอนที่ 3', 'ขั้นตอนที่ 4']
-                                    ).map((bp, idx) => {
-                                      const st = parsePreviewStep(bp, idx);
-                                      return (
-                                        <div
-                                          key={idx}
-                                          className="text-center text-sm sm:text-[15px] leading-snug text-slate-700"
-                                        >
-                                          {st.body}
-                                        </div>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-                              ) : (
-                                <div className="w-full grid grid-cols-2 sm:grid-cols-4 gap-3 h-full items-stretch">
-                                  {(activeSlide.bulletPoints.length > 0
-                                    ? activeSlide.bulletPoints.slice(0, 4)
-                                    : ['ขั้นตอนที่ 1', 'ขั้นตอนที่ 2', 'ขั้นตอนที่ 3', 'ขั้นตอนที่ 4']
-                                  ).map((bp, idx) => {
-                                    const st = parsePreviewStep(bp, idx);
-                                    return (
-                                      <div
-                                        key={idx}
-                                        className="rounded-xl border border-slate-200 p-3 flex flex-col gap-2"
-                                        style={{ backgroundColor: activeTheme.surfaceHex }}
-                                      >
-                                        <div className="flex items-center justify-between">
-                                          <span
-                                            className="px-2 py-0.5 rounded-full text-[10px] font-bold text-white"
-                                            style={{ backgroundColor: activeTheme.primaryHex }}
-                                          >
-                                            {st.stepTag}
-                                          </span>
-                                          <span className="text-[10px] font-semibold text-slate-500">
-                                            {st.badge}
-                                          </span>
-                                        </div>
-                                        <p className="text-sm sm:text-[15px] leading-snug text-slate-800">
-                                          {st.body}
-                                        </p>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                            </div>
-
-                            {renderTemplateFooter()}
-                          </div>
-                        )}
-
-                        {/* LAYOUT 7: DARK FOCUS (Tech Dark Pain Points with White Rounded Bars / Corporate Dark Spotlight) */}
-                        {activeSlide.layout === 'dark-focus' && (
-                          <div className="w-full h-full flex flex-col justify-between">
-                            <div className="px-6 pt-5 pb-2 shrink-0">
-                              <div className="text-[10px] font-bold uppercase tracking-wider text-sky-300">
-                                {activeSlide.phase || activeSlide.sectionTag} · {activeSlide.durationMinutes} นาที
-                              </div>
-                              <h3 className="text-lg sm:text-2xl font-bold text-white truncate">
-                                {activeSlide.title}
-                              </h3>
-                            </div>
-
-                            <div className="flex-1 min-h-0 px-6 py-2 grid grid-cols-12 gap-4 items-center overflow-hidden">
-                              <div
-                                className={`${
-                                  activeSlide.imageUrl ? 'col-span-8' : 'col-span-12'
-                                } space-y-2`}
-                              >
-                                {activeSlide.bulletPoints.slice(0, 4).map((bp, idx) => (
-                                  <div
-                                    key={idx}
-                                    className="rounded-xl bg-white text-slate-900 px-4 py-2.5 flex items-center gap-3 shadow-xs"
-                                  >
-                                    <span
-                                      className="w-6 h-6 rounded-full text-white text-xs font-extrabold flex items-center justify-center shrink-0"
-                                      style={{ backgroundColor: activeTheme.primaryHex }}
-                                    >
-                                      {idx + 1}
-                                    </span>
-                                    <span className="text-sm sm:text-[15px] leading-snug font-medium">
-                                      {bp}
-                                    </span>
-                                  </div>
-                                ))}
-                              </div>
-
-                              {activeSlide.imageUrl && (
-                                <div className="col-span-4 h-full max-h-[85%] rounded-xl overflow-hidden border-2 border-white/25 bg-white/10">
-                                  <img
-                                    src={activeSlide.imageUrl}
-                                    alt={activeSlide.imageCaption || activeSlide.title}
-                                    className="w-full h-full object-cover"
-                                  />
-                                </div>
-                              )}
-                            </div>
-
-                            {renderTemplateFooter(true)}
-                          </div>
-                        )}
-
-                        {/* LAYOUT 8: TWO-COLUMN (DEFAULT — 40% Text : 60% Image & Whitespace, with Academic TL;DR Box) */}
-                        {(!activeSlide.layout || activeSlide.layout === 'two-column') && (
-                          <div className="w-full h-full flex flex-col">
-                            {renderStandardHeader()}
-
-                            <div className="flex-1 min-h-0 grid grid-cols-12 gap-5 p-5 sm:p-6">
-                              {/* Left 40% Text */}
-                              <div className="col-span-5 flex flex-col justify-between gap-2 overflow-hidden">
-                                <ul className="space-y-2 text-sm sm:text-[15px] list-disc pl-5 leading-snug">
-                                  {activeSlide.bulletPoints
-                                    .slice(0, isAcademic && activeSlide.bulletPoints.length >= 4 ? 4 : 5)
-                                    .map((bp, i) => (
-                                      <li key={i}>{bp}</li>
-                                    ))}
-                                </ul>
-                                {isAcademic && activeSlide.bulletPoints.length >= 4 && (
-                                  <div className="rounded-lg bg-sky-50 border-l-4 border-[#0284C7] px-3 py-1.5 text-xs sm:text-sm text-sky-950 font-medium truncate">
-                                    <strong className="text-[#0284C7]">TL;DR:</strong>{' '}
-                                    {activeSlide.bulletPoints[activeSlide.bulletPoints.length - 1]}
-                                  </div>
-                                )}
-                              </div>
-
-                              {/* Right 60% Image & Whitespace */}
-                              <div className="col-span-7 min-h-0 flex flex-col">
-                                {activeSlide.imageUrl ? (
-                                  <div
-                                    className="flex-1 min-h-0 rounded-xl p-1.5 border border-slate-200 flex flex-col"
-                                    style={{ backgroundColor: activeTheme.surfaceHex }}
-                                  >
-                                    <img
-                                      src={activeSlide.imageUrl}
-                                      alt={activeSlide.imageCaption || activeSlide.title}
-                                      className="w-full flex-1 object-cover rounded-lg min-h-0"
-                                    />
-                                    <div className="text-[9px] text-slate-600 text-right truncate pt-1 px-1">
-                                      {[activeSlide.imageCaption, activeSlide.imageCredit]
-                                        .filter(Boolean)
-                                        .join(' · ') || 'ภาพประกอบ CC0'}
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <div
-                                    className="flex-1 rounded-xl border border-slate-200 p-4 flex flex-col items-center justify-center text-center gap-2"
-                                    style={{ backgroundColor: activeTheme.surfaceHex }}
-                                  >
-                                    <ImageIcon
-                                      className="w-6 h-6"
-                                      style={{ color: activeTheme.accentHex }}
-                                    />
-                                    <div className="text-xs font-semibold text-slate-700">
-                                      แนวทางภาพประกอบ 16:9
-                                    </div>
-                                    <div className="text-sm text-slate-600">
-                                      {activeSlide.visualCue}
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-
-                            {renderTemplateFooter()}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })()}
+                  {/* 16:9 WIDESCREEN PREVIEW STAGE */}
+                  <Stage6Canvas10Layouts
+                    slide={activeSlide}
+                    allSlides={slides}
+                    totalSlides={slides.length}
+                    weekLabel={data.weekLabel}
+                    topicTitle={data.topicTitle}
+                    courseLabel={courseLabel}
+                    theme={activeTheme}
+                    designConfig={data.designConfig || designConfig}
+                    fontCss={previewFontCss}
+                    deckBackgroundUrl={data.designConfig?.backgroundImageUrl}
+                    deckBackgroundCredit={data.designConfig?.backgroundImageCredit}
+                    deckBackgroundSourceUrl={data.designConfig?.backgroundImageSourceUrl}
+                    deckBackgroundOverlayOpacity={data.designConfig?.backgroundOverlayOpacity}
+                    deckBackgroundOverlayTone={data.designConfig?.backgroundOverlayTone}
+                    attributionSheetUrl={data.attributionSheetUrl}
+                    assetFolderUrl={data.assetFolderUrl}
+                    onUpdateSlide={(patch) => updateSlideAt(safeActiveIdx, patch)}
+                  />
 
                   {/* SLIDE BACKGROUND IMAGE CUSTOMIZER: UPLOAD / CC0 SEARCH / URL / OVERLAY SCRIM */}
                   {(() => {
@@ -5183,7 +5624,7 @@ export function Stage6SlidesView({
                                   src={activeBgUrl}
                                   alt="ตัวอย่างภาพพื้นหลัง"
                                   referrerPolicy="no-referrer"
-                                  className="w-16 h-9 rounded border border-slate-300 object-cover shrink-0 bg-white"
+                                  className="w-16 h-9 rounded border border-slate-300 object-contain shrink-0 bg-slate-900"
                                 />
                               )}
                               <div className="flex-1 min-w-0 space-y-1">
@@ -5279,7 +5720,7 @@ export function Stage6SlidesView({
                               <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
                                 <ImageIcon className="w-4 h-4 text-indigo-700" />
                                 <span>
-                                  เลือกภาพพื้นหลัง CC0 (
+                                  เลือกภาพพื้นหลัง Pixabay / Pexels (
                                   {bgScope === 'all'
                                     ? `จะนำไปใช้กับทุกสไลด์ ${slides.length} หน้า`
                                     : `จะนำไปใช้กับสไลด์หน้า #${activeSlide.slideNumber}`}
@@ -5381,7 +5822,7 @@ export function Stage6SlidesView({
                                           src={img.thumbUrl || img.url}
                                           alt={img.title || 'CC0 Background'}
                                           referrerPolicy="no-referrer"
-                                          className="w-full aspect-video object-cover group-hover:scale-105 transition-transform"
+                                          className="w-full aspect-video object-contain bg-slate-900 group-hover:scale-105 transition-transform"
                                         />
                                         <div className="p-1.5 text-[10px] text-slate-700 truncate bg-white">
                                           {img.title || img.credit || 'ภาพพื้นหลัง CC0'}
@@ -5404,7 +5845,7 @@ export function Stage6SlidesView({
                       <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
                         <ImageIcon className="w-4 h-4 text-sky-700" />
                         <span>
-                          ส่วนภาพประกอบเนื้อหาสไลด์ที่ {activeSlide.slideNumber} (ภาพประกอบ · สร้างภาพจาก AI · ค้นภาพ CC0)
+                          ส่วนภาพประกอบเนื้อหาสไลด์ที่ {activeSlide.slideNumber} (ค้นภาพจาก Pixabay &amp; Pexels ให้ตรงเนื้อหา · อัปโหลด)
                         </span>
                       </div>
 
@@ -5415,7 +5856,25 @@ export function Stage6SlidesView({
                           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-900 hover:bg-sky-100 text-xs font-semibold cursor-pointer"
                         >
                           <Search className="w-3.5 h-3.5" />
-                          <span>ค้นภาพ CC0 ในระบบ</span>
+                          <span>ค้นภาพ Pixabay / Pexels</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleRefreshAllSlidesFromPixabayPexels()}
+                          disabled={refreshingAllImages}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 text-xs font-semibold cursor-pointer"
+                        >
+                          {refreshingAllImages ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {refreshingAllImages
+                              ? 'กำลังดึงภาพ Pixabay / Pexels...'
+                              : 'ดึงภาพ Pixabay / Pexels ตรงเนื้อหาทุกหน้า'}
+                          </span>
                         </button>
 
                         <input
@@ -5554,6 +6013,123 @@ export function Stage6SlidesView({
                         className="w-full border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
                       />
                     </div>
+
+                    {/* Per-Card Contextual Images Manager for Card-Based Layouts (auto-fills sparse-text cards) */}
+                    {(activeSlide.layout === 'hero-3cards' ||
+                      activeSlide.layout === 'card-grid' ||
+                      activeSlide.layout === 'four-col-grid' ||
+                      activeSlide.layout === 'timeline-steps' ||
+                      activeSlide.layout === 'process-steps') && (
+                      <div className="rounded-lg border border-indigo-200 bg-white p-3 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-[11px] font-bold text-indigo-950">
+                              ภาพประกอบประจำการ์ด (แสดงอัตโนมัติเมื่อพื้นที่ข้อความในการ์ดน้อย)
+                            </div>
+                            <div className="text-[10px] text-slate-500">
+                              แต่ละการ์ดใช้ภาพเฉพาะประเด็นคงสัดส่วนจริง (Pixabay / Pexels หรืออัปโหลดเอง)
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={autoFillingCardImages}
+                            onClick={handleAutoFillCardImagesForActive}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${autoFillingCardImages ? 'animate-spin' : ''}`}
+                            />
+                            <span>
+                              {autoFillingCardImages
+                                ? 'กำลังค้นหาภาพประจำการ์ด...'
+                                : 'ดึงภาพประจำการ์ดอัตโนมัติ (Pixabay/Pexels)'}
+                            </span>
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                          {Array.from(
+                            {
+                              length: getCardSlotCountForLayout(
+                                activeSlide.layout,
+                                activeSlide.bulletPoints.length
+                              ),
+                            },
+                            (_, cIdx) => {
+                              const currentCard = activeSlide.cardImages?.[cIdx] || { caption: '' };
+                              return (
+                                <div
+                                  key={cIdx}
+                                  className="rounded-lg border border-slate-200 bg-slate-50 p-2 space-y-1.5"
+                                >
+                                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-700">
+                                    <span className="truncate">การ์ดที่ {cIdx + 1}</span>
+                                    <div className="flex items-center gap-2 shrink-0">
+                                      <label className="inline-flex items-center gap-1 text-indigo-700 hover:underline cursor-pointer">
+                                        <Upload className="w-3 h-3" />
+                                        <span>อัปโหลด</span>
+                                        <input
+                                          type="file"
+                                          accept="image/png,image/jpeg,image/webp"
+                                          className="hidden"
+                                          onChange={(e) => {
+                                            handleCardImageFileUpload(cIdx, e.target.files?.[0]);
+                                            e.target.value = '';
+                                          }}
+                                        />
+                                      </label>
+                                      {currentCard.url && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleCardImageSlotUpdate(cIdx, {
+                                              url: undefined,
+                                              credit: undefined,
+                                              sourceUrl: undefined,
+                                            })
+                                          }
+                                          className="text-rose-600 hover:underline cursor-pointer"
+                                        >
+                                          ลบภาพ
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-2">
+                                    {currentCard.url && (
+                                      <img
+                                        src={currentCard.url}
+                                        alt={`การ์ดที่ ${cIdx + 1}`}
+                                        referrerPolicy="no-referrer"
+                                        className="w-12 h-9 object-contain rounded border border-slate-200 bg-white shrink-0"
+                                      />
+                                    )}
+                                    <input
+                                      type="url"
+                                      value={
+                                        currentCard.url && !currentCard.url.startsWith('data:')
+                                          ? currentCard.url
+                                          : ''
+                                      }
+                                      onChange={(e) =>
+                                        handleCardImageSlotUpdate(cIdx, {
+                                          url: e.target.value.trim() || undefined,
+                                          credit: e.target.value.trim()
+                                            ? 'Custom Image URL'
+                                            : undefined,
+                                          sourceType: e.target.value.trim() ? 'url' : undefined,
+                                        })
+                                      }
+                                      placeholder={`วาง URL ภาพการ์ดที่ ${cIdx + 1}...`}
+                                      className="w-full border border-slate-300 rounded px-2 py-1 text-[11px] bg-white"
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            }
+                          )}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Multi-Image URL / Upload Helper for Layout 7 (Image Gallery + Caption) */}
                     {activeSlide.layout === 'grid-gallery' && (
@@ -5728,7 +6304,7 @@ export function Stage6SlidesView({
                       <div className="flex items-center justify-between gap-2">
                         <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
                           <ImageIcon className="w-4 h-4 text-blue-700" />
-                          <span>คลังรูปภาพ CC0 ถูกลิขสิทธิ์ (Openverse CC0 / Wikimedia)</span>
+                          <span>คลังรูปภาพฟรีจาก Pixabay และ Pexels (คัดกรองตรงเนื้อหา)</span>
                         </div>
                         <button
                           type="button"
@@ -5750,7 +6326,7 @@ export function Stage6SlidesView({
                               void runCc0Search(cc0Query);
                             }
                           }}
-                          placeholder="พิมพ์คำค้นภาษาอังกฤษ เช่น university lecture, data analysis, teamwork..."
+                          placeholder="พิมพ์คำค้นภาษาอังกฤษหรือภาษาไทย เช่น cargo container port, คลังสินค้า, graphic design..."
                           className="flex-1 border border-slate-300 rounded-lg px-3 py-1.5 text-xs bg-white"
                         />
                         <button
@@ -5764,7 +6340,7 @@ export function Stage6SlidesView({
                           ) : (
                             <Search className="w-3.5 h-3.5" />
                           )}
-                          <span>ค้นหาภาพ CC0</span>
+                          <span>ค้นหา Pixabay / Pexels</span>
                         </button>
                       </div>
 
@@ -5777,7 +6353,7 @@ export function Stage6SlidesView({
                       {cc0Loading ? (
                         <div className="py-6 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
                           <Loader2 className="w-4 h-4 animate-spin text-blue-700" />
-                          <span>กำลังค้นหารูปภาพ CC0 คุณภาพสูง...</span>
+                          <span>กำลังค้นหารูปภาพจาก Pixabay และ Pexels ที่ตรงกับเนื้อหา...</span>
                         </div>
                       ) : (
                         cc0Results.length > 0 && (
@@ -5793,9 +6369,10 @@ export function Stage6SlidesView({
                                       imageUrl: img.url,
                                       imageCredit: img.credit || img.source,
                                       imageSourceType: 'cc0',
-                                      imageSourceUrl: img.url,
-                                      imageLicense: img.license || 'CC0 / Public Domain',
+                                      imageSourceUrl: img.sourceUrl || img.url,
+                                      imageLicense: img.license || `${img.source} Free License (CC0)`,
                                       imageKeywords: cc0Query.trim() || activeSlide.imageKeywords,
+                                      cc0SearchKeywords: cc0Query.trim() || activeSlide.cc0SearchKeywords,
                                       mediaDisplayMode: 'image',
                                     });
                                     setCc0PickerOpen(false);
@@ -5806,13 +6383,25 @@ export function Stage6SlidesView({
                                       : 'border-slate-200 hover:border-blue-500'
                                   }`}
                                 >
-                                  <img
-                                    src={img.thumbUrl}
-                                    alt={img.title}
-                                    className="w-full h-24 object-cover"
-                                  />
-                                  <div className="p-1.5 text-[10px] text-slate-600 truncate">
-                                    {img.license} · {img.source}
+                                  <div className="w-full h-24 bg-slate-900 flex items-center justify-center overflow-hidden">
+                                    <img
+                                      src={img.thumbUrl}
+                                      alt={img.title}
+                                      referrerPolicy="no-referrer"
+                                      className="max-w-full max-h-full w-auto h-auto object-contain"
+                                    />
+                                  </div>
+                                  <div className="p-1.5 flex items-center justify-between gap-1 text-[10px]">
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded font-bold shrink-0 ${
+                                        img.source === 'Pexels'
+                                          ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                          : 'bg-sky-50 text-sky-800 border border-sky-200'
+                                      }`}
+                                    >
+                                      {img.source}
+                                    </span>
+                                    <span className="text-slate-600 truncate">{img.title}</span>
                                   </div>
                                   {isPicked && (
                                     <div className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-blue-700 text-white flex items-center justify-center">
@@ -6107,7 +6696,7 @@ export function Stage6SlidesView({
                             src={s.imageUrl}
                             alt={s.title}
                             referrerPolicy="no-referrer"
-                            className="w-full h-14 object-cover rounded border border-slate-100"
+                            className="w-full h-14 object-contain bg-slate-900 rounded border border-slate-100"
                           />
                         ) : (
                           <div
@@ -6440,7 +7029,7 @@ export function Stage6SlidesView({
             <Cloud className="w-5 h-5 text-blue-700" />
             <div>
               <h3 className="text-sm font-bold text-slate-900">
-                อัปโหลดสไลด์ 16:9 เอกสารแหล่งที่มา และไฟล์สื่อทั้งหมดเข้า Google Drive (ขั้นตอนที่ 6)
+                อัปโหลดสไลด์ 16:9 เอกสารแหล่งที่มา และไฟล์สื่อทั้งหมดเข้า Google Drive (ขั้นตอนที่ 7)
               </h3>
               <p className="text-xs text-slate-500">
                 บันทึกไฟล์ PowerPoint (.pptx) / Google Slides พร้อมเอกสารแหล่งที่มาสื่อ (Google Docs) และไฟล์ภาพ/วิดีโอ/สื่อแนบเข้าโฟลเดอร์รายวิชาอัตโนมัติ
@@ -6557,12 +7146,32 @@ export function Stage6SlidesView({
             </div>
           </div>
 
-          {/* Primary Complete Bundle Upload + Individual Upload Actions */}
+          {/* Primary Complete Bundle Upload + Multi-Week Batch + Individual Upload Actions */}
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
+            {onBatchGenerateAndSaveToDrive && (
+              <button
+                type="button"
+                onClick={openBatchGenerateModal}
+                disabled={batchRunning || uploadingDrive || exportingPptx || isGenerating || !canGenerate}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-50 text-xs font-bold cursor-pointer shadow-sm"
+              >
+                {batchRunning ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Layers className="w-4 h-4" />
+                )}
+                <span>
+                  {batchRunning
+                    ? `กำลังสร้างและบันทึกครบทุกสัปดาห์ (${batchPercent}%)...`
+                    : 'สร้างสไลด์ครบทุกสัปดาห์ + บันทึกครบชุดเข้า Drive (Google Slides + โฟลเดอร์ Asset ภาพ + Google Sheet แหล่งที่มา)'}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => void handleUploadDriveClick({ mode: 'full-bundle' })}
-              disabled={!data || uploadingDrive || exportingPptx || isGenerating}
+              disabled={!data || uploadingDrive || exportingPptx || isGenerating || batchRunning}
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-700 text-white hover:bg-emerald-800 disabled:opacity-50 text-xs font-bold cursor-pointer shadow-sm"
             >
               {uploadingDrive ? (
@@ -6573,7 +7182,7 @@ export function Stage6SlidesView({
               <span>
                 {uploadingDrive
                   ? `กำลังอัปโหลด (${driveUploadPercent}%)...`
-                  : 'อัปโหลดชุดไฟล์ทั้งหมดเข้า Drive (สไลด์ + เอกสารแหล่งที่มา + ไฟล์สื่อ)'}
+                  : 'บันทึกครบชุดเข้า Drive (Google Slides + โฟลเดอร์ Asset ภาพ + Google Sheet แหล่งที่มา)'}
               </span>
             </button>
 
@@ -6593,12 +7202,32 @@ export function Stage6SlidesView({
 
             <button
               type="button"
+              onClick={() => void handleUploadDriveClick({ mode: 'asset-folder' })}
+              disabled={!data || uploadingDrive || isGenerating}
+              className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-xs font-bold text-sky-900 cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>รวมภาพทุกหน้าเข้าโฟลเดอร์ Asset (Drive)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleUploadDriveClick({ mode: 'attribution-gsheet' })}
+              disabled={!data || uploadingDrive || isGenerating}
+              className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-xs font-bold text-emerald-900 cursor-pointer"
+            >
+              <Table2 className="w-3.5 h-3.5" />
+              <span>บันทึกแหล่งที่มาภาพเป็น Google Sheet</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => void handleUploadDriveClick({ mode: 'attribution-gdoc' })}
               disabled={!data || uploadingDrive || isGenerating}
-              className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-xs font-semibold text-emerald-900 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-700 cursor-pointer"
             >
               <BookOpen className="w-3.5 h-3.5" />
-              <span>อัปโหลดเอกสารแหล่งที่มา (Google Docs)</span>
+              <span>เอกสารแหล่งที่มา (Google Docs)</span>
             </button>
 
             <input
@@ -6692,7 +7321,7 @@ export function Stage6SlidesView({
           {stage6DriveRecords.length > 0 && (
             <div className="pt-2 border-t border-slate-100 space-y-2">
               <div className="text-xs font-bold text-slate-800">
-                ไฟล์ขั้นตอนที่ 6 สัปดาห์ที่ {weekNumber} ที่อัปโหลดเข้า Google Drive แล้ว ({stage6DriveRecords.length} ไฟล์)
+                ไฟล์ขั้นตอนที่ 7 สัปดาห์ที่ {weekNumber} ที่อัปโหลดเข้า Google Drive แล้ว ({stage6DriveRecords.length} ไฟล์)
               </div>
               <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg overflow-hidden">
                 {stage6DriveRecords.map((rec) => (
@@ -6761,6 +7390,303 @@ export function Stage6SlidesView({
         </div>
       </div>
 
+      {/* Batch Multi-Week Slide Generation & Full Google Drive Bundle Confirmation Modal */}
+      {batchModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            {/* Modal Header */}
+            <div className="px-5 py-4 bg-teal-50/70 border-b border-teal-200 flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="inline-flex items-center gap-1.5 text-xs font-bold text-teal-800">
+                  <Layers className="w-4 h-4" />
+                  <span>ขั้นตอนที่ 6 · สร้างสไลด์ครบทุกสัปดาห์ + บันทึกครบชุดเข้า Google Drive</span>
+                </div>
+                <h4 className="text-base font-bold text-slate-900">
+                  กำหนดสัปดาห์และยืนยันการบันทึกครบชุดเข้า Google Drive
+                </h4>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBatchModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white cursor-pointer"
+                aria-label="ปิดหน้าต่าง"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              {/* 1. Week Selection */}
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-slate-900">
+                    1. เลือกสัปดาห์ที่ต้องการสร้างและบันทึก ({batchSelectedWeeks.length}/{availableWeeks.length} สัปดาห์)
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setBatchSelectedWeeks(availableWeeks.map((w) => w.weekNumber))}
+                      className="px-2 py-1 rounded-md border border-teal-300 bg-teal-50 text-teal-900 hover:bg-teal-100 font-semibold text-[11px] cursor-pointer"
+                    >
+                      เลือกทั้งหมด (1–{availableWeeks.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const missing = availableWeeks
+                          .map((w) => w.weekNumber)
+                          .filter((wk) => !generatedWeekSet.has(wk));
+                        setBatchSelectedWeeks(missing);
+                      }}
+                      className="px-2 py-1 rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 font-semibold text-[11px] cursor-pointer"
+                    >
+                      เฉพาะที่ยังไม่สร้าง
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const unsaved = availableWeeks
+                          .map((w) => w.weekNumber)
+                          .filter((wk) => !savedDriveWeekSet.has(wk));
+                        setBatchSelectedWeeks(unsaved);
+                      }}
+                      className="px-2 py-1 rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 font-semibold text-[11px] cursor-pointer"
+                    >
+                      เฉพาะที่ยังไม่บันทึก Drive
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBatchSelectedWeeks(
+                          availableWeeks.filter((w) => w.weekNumber <= 7).map((w) => w.weekNumber)
+                        )
+                      }
+                      className="px-2 py-1 rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 font-semibold text-[11px] cursor-pointer"
+                    >
+                      1–7
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBatchSelectedWeeks(
+                          availableWeeks.filter((w) => w.weekNumber >= 8).map((w) => w.weekNumber)
+                        )
+                      }
+                      className="px-2 py-1 rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 font-semibold text-[11px] cursor-pointer"
+                    >
+                      8–15
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBatchSelectedWeeks([])}
+                      className="px-2 py-1 rounded-md border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 font-semibold text-[11px] cursor-pointer"
+                    >
+                      ล้าง
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 max-h-52 overflow-y-auto p-2 bg-slate-50 border border-slate-200 rounded-xl">
+                  {availableWeeks.map((wkOpt) => {
+                    const checked = batchSelectedWeeks.includes(wkOpt.weekNumber);
+                    const hasSlides = generatedWeekSet.has(wkOpt.weekNumber);
+                    const hasDrive = savedDriveWeekSet.has(wkOpt.weekNumber);
+                    return (
+                      <button
+                        key={`batch-select-${wkOpt.weekNumber}`}
+                        type="button"
+                        onClick={() => toggleBatchWeek(wkOpt.weekNumber)}
+                        className={`text-left p-2 rounded-lg border transition-colors cursor-pointer flex items-start gap-2 ${
+                          checked
+                            ? 'bg-teal-50 border-teal-400 text-slate-900'
+                            : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span
+                          className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                            checked
+                              ? 'bg-teal-600 border-teal-600 text-white'
+                              : 'bg-white border-slate-300'
+                          }`}
+                        >
+                          {checked && <Check className="w-3 h-3" />}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="font-bold text-[11px] flex items-center justify-between gap-1">
+                            <span>สัปดาห์ที่ {wkOpt.weekNumber}</span>
+                            {hasDrive ? (
+                              <span className="text-[10px] font-semibold text-emerald-700">
+                                Drive แล้ว
+                              </span>
+                            ) : hasSlides ? (
+                              <span className="text-[10px] font-semibold text-sky-700">
+                                มีสไลด์แล้ว
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="text-[10px] text-slate-500 truncate">
+                            {wkOpt.mainTopic}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 2. User-Configured Slide Design Summary & Options */}
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+                <div className="font-bold text-slate-900">
+                  2. การตั้งค่าสไลด์ที่จะใช้กับทุกสัปดาห์ที่เลือก (ตามที่คุณกำหนดไว้)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-slate-700">
+                  <div>
+                    <span className="text-slate-500">จำนวนหน้า/สัปดาห์: </span>
+                    <strong className="text-slate-900">
+                      {activeTemplateId === 'google-sites-blueprint'
+                        ? `${activeBlueprintTotalSlides} หน้า (เนื้อหา ${activeContentSlideCount} หน้า + สรุป ${activeSummarySlideCount} หน้า + ปก/ท้ายบท)`
+                        : `${designConfig.targetSlideCount} หน้า`}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">โทนสี/ฟอนต์: </span>
+                    <strong className="text-slate-900">
+                      {designConfig.theme.presetId === 'custom'
+                        ? 'โทนสีกำหนดเอง'
+                        : SLIDE_THEME_PRESETS[designConfig.theme.presetId]?.name ||
+                          designConfig.theme.presetId}{' '}
+                      · {designConfig.theme.fontFamily}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">กลุ่มเป้าหมาย: </span>
+                    <strong className="text-slate-900">{designConfig.audience}</strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">ตรวจปรับข้อความ: </span>
+                    <strong className="text-emerald-800">
+                      ตรวจและปรับภาษาให้เหมาะกับกลุ่มเป้าหมายอัตโนมัติ
+                    </strong>
+                  </div>
+                </div>
+
+                {/* Reuse vs Regenerate Existing Weeks */}
+                <label className="flex items-start gap-2 pt-1.5 border-t border-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={batchSkipExisting}
+                    onChange={(e) => setBatchSkipExisting(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                  />
+                  <span className="text-[11px] text-slate-700">
+                    <strong className="text-slate-900">
+                      ใช้สไลด์เดิมสำหรับสัปดาห์ที่สร้างไว้แล้ว
+                    </strong>{' '}
+                    (ข้ามการสร้างใหม่ด้วย AI แล้วบันทึกครบชุดเข้า Drive ทันที — หากไม่ติ๊ก ระบบจะสร้างสไลด์ใหม่ทุกสัปดาห์ที่เลือกตามการตั้งค่าปัจจุบัน)
+                  </span>
+                </label>
+
+                {/* Slide Format on Drive */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-200">
+                  <span className="text-[11px] font-semibold text-slate-700">
+                    รูปแบบไฟล์สไลด์บน Google Drive:
+                  </span>
+                  <div className="inline-flex border border-slate-300 rounded-lg overflow-hidden text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setBatchSlideFormat('gslides')}
+                      className={`px-3 py-1.5 cursor-pointer ${
+                        batchSlideFormat === 'gslides'
+                          ? 'bg-teal-700 text-white'
+                          : 'bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      Google Slides (แนะนำ)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBatchSlideFormat('pptx')}
+                      className={`px-3 py-1.5 cursor-pointer ${
+                        batchSlideFormat === 'pptx'
+                          ? 'bg-teal-700 text-white'
+                          : 'bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      PowerPoint (.pptx)
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* 3. Explicit Google Drive Destination & Deliverables Confirmation */}
+              <div className="p-3.5 bg-blue-50/70 border border-blue-200 rounded-xl space-y-1.5 text-[11px] text-slate-700">
+                <div className="font-bold text-blue-950 flex items-center gap-1.5">
+                  <CloudUpload className="w-4 h-4 text-blue-700" />
+                  <span>ยืนยันการบันทึกครบชุดเข้า Google Drive (แยกโฟลเดอร์รายสัปดาห์อัตโนมัติ)</span>
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-800">โฟลเดอร์ปลายทาง: </span>
+                  <span className="font-mono text-slate-900">
+                    {driveTargetFolderPath.replace(/week\d+$/i, '')}
+                    {batchSelectedWeeks.length > 0
+                      ? batchSelectedWeeks
+                          .slice(0, 4)
+                          .map((w) => `week${String(w).padStart(2, '0')}`)
+                          .join(', ') + (batchSelectedWeeks.length > 4 ? ', ...' : '')
+                      : 'week01, week02, ...'}
+                  </span>
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-800">ไฟล์ที่จะสร้างในแต่ละสัปดาห์ (3 รายการครบชุด): </span>
+                  <span>
+                    (1) {batchSlideFormat === 'gslides' ? 'Google Slides 16:9' : 'ไฟล์ .pptx 16:9'} + (2) โฟลเดอร์ Asset รวมภาพประกอบทุกหน้า + (3) Google Sheet ตารางแหล่งที่มาภาพและลิงก์ Asset
+                  </span>
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-800">บัญชี Google ที่ใช้งาน: </span>
+                  {driveAccount && driveHasToken ? (
+                    <span className="font-mono text-emerald-800 font-semibold">
+                      {driveAccount.email} (เชื่อมต่อแล้ว ใช้ได้ต่อเนื่องทุกสัปดาห์)
+                    </span>
+                  ) : (
+                    <span className="text-blue-900">
+                      ระบบจะเปิดหน้าต่าง Sign in with Google (@spu.ac.th) เพียงครั้งเดียวเมื่อกดยืนยัน
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBatchModalOpen(false)}
+                className="px-4 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={batchSelectedWeeks.length === 0}
+                onClick={() => void handleConfirmBatchGenerateAndSave()}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-50 text-xs font-bold cursor-pointer shadow-sm"
+              >
+                <Layers className="w-4 h-4" />
+                <span>
+                  ยืนยันเริ่มสร้างสไลด์ {batchSelectedWeeks.length} สัปดาห์ + บันทึกครบชุดเข้า Drive
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Explicit Confirmation Modal before Deleting a Google Drive File */}
       {pendingDeleteRecord && (
         <div className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4">
@@ -6805,6 +7731,7 @@ export function Stage6SlidesView({
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }

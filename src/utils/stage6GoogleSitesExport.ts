@@ -5,7 +5,12 @@ import {
   type SlideThemeConfig,
   type Stage6SlidesData,
 } from '../types/studio';
-import { parseSlideVideoUrl } from './stage6MediaAttribution';
+import {
+  collectSlideImageSources,
+  sanitizeSlideTeachingTopic,
+} from '../components/Stage6Canvas10Layouts';
+import { getSpuLogoSvgDataUrl } from './stage6SpuLogo';
+import { sanitizeStage6SlideCopy } from './stage6ExportAudit';
 
 export interface TenLayoutOption {
   number: number;
@@ -21,70 +26,70 @@ export const STAGE6_TEN_LAYOUTS: TenLayoutOption[] = [
     id: 'title-hero',
     shortLabel: '1. Title Hero',
     label: '1. Title Hero (สไลด์หน้าปก)',
-    description: 'หัวข้อหลักขนาดใหญ่ คำบรรยายสั้นๆ และภาพพื้นหลังหรือภาพประกอบด้านข้าง',
+    description: 'หัวข้อหลักขนาดใหญ่ คำบรรยายหัวข้อการสอน และภาพประกอบคงสัดส่วนจริง',
   },
   {
     number: 2,
     id: 'split-left-right',
     shortLabel: '2. Split L/R',
     label: '2. Split Left/Right (ภาพซ้าย - ข้อความขวา)',
-    description: 'แบ่งครึ่ง 50/50 มีปุ่มกดสลับข้างภาพซ้ายหรือขวาได้',
+    description: 'แบ่งสัดส่วนภาพคงขนาดจริงคู่แถบเนื้อหาโทนเข้มพร้อมขีดทองเน้นประเด็น',
   },
   {
     number: 3,
     id: 'hero-3cards',
     shortLabel: '3. 3-Col Cards',
     label: '3. 3-Column Cards (การ์ด 3 คอลัมน์)',
-    description: 'แสดงประเด็นสำคัญ 3 หัวข้อ พร้อมไอคอนหรือภาพประกอบขนาดเล็กด้านบนการ์ด',
+    description: 'แถบหัวข้อด้านบน ภาพตรงกลาง และแถบครีมด้านล่างแบ่ง 3 ประเด็นสำคัญ',
   },
   {
     number: 4,
     id: 'four-col-grid',
     shortLabel: '4. 4-Col Grid',
     label: '4. 4-Column Grid (ตาราง 4 ช่อง)',
-    description: 'สำหรับเปรียบเทียบข้อมูล 4 มิติ หรือ 4 หมวดหมู่สั้นๆ',
+    description: 'แถบหัวข้อด้านบน ภาพตรงกลาง และแถบครีมด้านล่างแบ่ง 4 มิติสำคัญ',
   },
   {
     number: 5,
     id: 'timeline-steps',
     shortLabel: '5. Timeline',
     label: '5. Timeline / Process (เส้นทางขั้นตอน)',
-    description: 'แสดงลำดับขั้นตอน 1-2-3-4 แบบแนวนอนพร้อมเส้นเชื่อมโยง',
+    description: 'แถบหัวข้อและภาพด้านบน คู่การ์ดลำดับขั้นตอน 01-02-03-04 ด้านล่าง',
   },
   {
     number: 6,
     id: 'big-stat',
     shortLabel: '6. Big Number',
     label: '6. Big Number / Stat Focus (ตัวเลขสถิติเด่น)',
-    description: 'เน้นตัวเลขสำคัญขนาดใหญ่ 1-2 ค่า คู่กับคำอธิบายสั้นกระชับ',
+    description: 'เน้นตัวเลขสำคัญสีทองขนาดใหญ่คู่คำอธิบายและภาพประกอบคงสัดส่วนจริง',
   },
   {
     number: 7,
     id: 'grid-gallery',
     shortLabel: '7. Gallery',
-    label: '7. Image Gallery + Caption (แกลเลอรีภาพประกอบ)',
-    description: 'จัดวางภาพประกอบ 2-3 ภาพพร้อมคำอธิบายใต้ภาพอย่างเป็นระเบียบ',
+    label: '7. Image Gallery (แกลเลอรีภาพประกอบ)',
+    description: 'จัดวางภาพประกอบ 2-3 ภาพแบบคงสัดส่วนจริง ไม่มีข้อความใต้ภาพ',
   },
   {
     number: 8,
     id: 'comparison-table',
     shortLabel: '8. Comparison',
-    label: '8. Comparison Table / Pros & Cons (เปรียบเทียบ 2 ฝั่ง)',
-    description: 'แบ่ง 2 คอลัมน์เพื่อเปรียบเทียบข้อดี-ข้อเสีย หรือก่อน-หลัง',
+    label: '8. Comparison Table / Q&A (เปรียบเทียบ 2 ฝั่ง)',
+    description: 'แถบหัวข้อด้านบน ภาพตรงกลาง และแถบเปรียบเทียบ 2 คอลัมน์ด้านล่าง',
   },
   {
     number: 9,
     id: 'quote-takeaway',
     shortLabel: '9. Quote',
-    label: '9. Quote / Key Takeaway (คำคมหรือข้อสรุปสำคัญ)',
-    description: 'เน้นข้อความสรุปใจความสำคัญตรงกลางสไลด์พร้อมกรอบตกแต่ง',
+    label: '9. Quote / Key Takeaway (ข้อสรุปสำคัญ)',
+    description: 'เน้นข้อความสรุปใจความสำคัญสีทองบนแถบไล่เฉดคู่ภาพประกอบคงสัดส่วนจริง',
   },
   {
     number: 10,
     id: 'visual-top-bottom',
     shortLabel: '10. Visual Top',
     label: '10. Visual Top + Text Bottom (ภาพบน - สรุปล่าง)',
-    description: 'ภาพประกอบแนวนอนขนาดใหญ่ด้านบน และแบ่งสรุปข้อความ 2-3 จุดด้านล่าง',
+    description: 'ภาพประกอบคงสัดส่วนจริงด้านบน และแถบสรุปข้อความ 2-3 จุดด้านล่าง',
   },
 ];
 
@@ -130,19 +135,35 @@ function splitCardHeadingBody(raw: string, fallbackHeading: string): { heading: 
   return { heading: fallbackHeading, body: clean || fallbackHeading };
 }
 
+function splitNumberedItem(raw: string, index: number): { num: string; text: string } {
+  const clean = (raw || '').trim();
+  const match = clean.match(/^(\d{1,2})\s*[.)\-–—:\s]\s*(.+)$/);
+  if (match) {
+    return {
+      num: match[1].padStart(2, '0'),
+      text: match[2].trim(),
+    };
+  }
+  return {
+    num: String(index + 1).padStart(2, '0'),
+    text: clean,
+  };
+}
+
 export function buildStage6TextStructure(
   data: Stage6SlidesData,
-  courseLabel: string,
+  _courseLabel: string,
   singleSlideIndex?: number
 ): string {
+  const cleanTopic = sanitizeSlideTeachingTopic(data.topicTitle);
   const targetSlides =
     typeof singleSlideIndex === 'number' && data.slides[singleSlideIndex]
       ? [data.slides[singleSlideIndex]]
       : data.slides;
 
   const headerLines = [
-    `# ${data.topicTitle} (${data.weekLabel})`,
-    `รายวิชา: ${courseLabel || '-'} | จำนวนสไลด์ที่ส่งออก: ${targetSlides.length} หน้า (จากทั้งหมด ${data.slides.length} หน้า)`,
+    `# ${cleanTopic}`,
+    `จำนวนสไลด์ที่ส่งออก: ${targetSlides.length} หน้า (จากทั้งหมด ${data.slides.length} หน้า)`,
     '',
   ];
 
@@ -150,11 +171,11 @@ export function buildStage6TextStructure(
     const roleLabel = s.slideRole ? SLIDE_ROLE_LABELS[s.slideRole] : s.sectionTag;
     const lines = [
       `---`,
-      `## สไลด์ที่ ${s.slideNumber}: ${s.title}`,
-      `- บทบาท: ${roleLabel} | เลย์เอาต์: ${getStage6LayoutLabel(s.layout)}${s.layout === 'split-left-right' ? ` (${s.splitDirection === 'image-right' ? 'ข้อความซ้าย-ภาพขวา' : 'ภาพซ้าย-ข้อความขวา'})` : ''}`,
+      `## สไลด์ที่ ${s.slideNumber}: ${sanitizeSlideTeachingTopic(s.title, cleanTopic)}`,
+      `- บทบาท: ${roleLabel} | เลย์เอาต์: ${getStage6LayoutLabel(s.layout)}`,
     ];
     if (s.subtitle) {
-      lines.push(`- คำบรรยายรอง: ${s.subtitle}`);
+      lines.push(`- คำบรรยายรอง: ${sanitizeSlideTeachingTopic(s.subtitle, cleanTopic)}`);
     }
     if (s.layout === 'big-stat') {
       lines.push(`- สถิติหลัก 1: ${s.bigStatValue || '85%'} — ${s.bigStatLabel || ''}`);
@@ -163,8 +184,8 @@ export function buildStage6TextStructure(
       }
     }
     if (s.layout === 'quote-takeaway') {
-      lines.push(`- ข้อสรุปสำคัญ / คำคม: "${s.quoteText || s.bulletPoints[0] || s.title}"`);
-      if (s.quoteAuthor) lines.push(`- ที่มา / ผู้สรุป: ${s.quoteAuthor}`);
+      lines.push(`- ข้อสรุปสำคัญ: "${s.quoteText || s.bulletPoints[0] || s.title}"`);
+      if (s.quoteAuthor) lines.push(`- ผู้สรุป: ${s.quoteAuthor}`);
     }
     if (s.layout === 'comparison-table' && s.tableHeaders?.length) {
       const pairTitle =
@@ -183,11 +204,9 @@ export function buildStage6TextStructure(
       lines.push(`- ประเด็นบนสไลด์:`);
       s.bulletPoints.forEach((bp, idx) => lines.push(`  ${idx + 1}. ${bp}`));
     }
-    if (s.imageCaption) lines.push(`- คำบรรยายภาพ: ${s.imageCaption}`);
-    if (s.imageCredit) lines.push(`- แหล่งที่มาภาพ: ${s.imageCredit}${s.imageLicense ? ` (${s.imageLicense})` : ''}`);
-    if (s.videoUrl) {
+    if (s.imageCredit) {
       lines.push(
-        `- วิดีโอประกอบเนื้อหา: ${s.videoTitle || 'วิดีโอประกอบ'} — ${s.videoDriveLink || s.videoUrl}${s.videoCredit ? ` (แหล่งที่มา: ${s.videoCredit})` : ''}`
+        `- แหล่งที่มาภาพ: ${s.imageCredit}${s.imageLicense ? ` (${s.imageLicense})` : ''}${s.imageSourceUrl ? ` — ${s.imageSourceUrl}` : ''}`
       );
     }
     if (s.aiImagePrompt) lines.push(`- AI Image Prompt: ${s.aiImagePrompt}`);
@@ -201,367 +220,546 @@ export function buildStage6TextStructure(
   return [...headerLines, ...blocks].join('\n\n');
 }
 
-function renderEmbedImageHtml(
+// Editorial palette matching demo01.pdf & demo02.pdf
+const DEMO_DARK_BG = '#181A20';
+const DEMO_DARK_BAND = 'rgba(22, 24, 31, 0.90)';
+const DEMO_DARK_CARD = 'rgba(22, 24, 31, 0.86)';
+const DEMO_CREAM_BAND = 'rgba(251, 244, 232, 0.95)';
+const DEMO_GOLD = '#F2C96B';
+const DEMO_NAVY = '#1E3A8A';
+const DEMO_INK = '#1F242D';
+
+/**
+ * Renders an image strictly preserving its natural aspect ratio (object-fit: contain).
+ * Never stretches, never crops, and never prints captions below the image.
+ */
+function renderNaturalImageHtml(
   url: string | undefined,
-  caption: string | undefined,
-  fallbackText: string,
-  surfaceBg: string,
-  borderColor: string,
-  mutedColor: string,
-  video?: {
-    videoUrl?: string;
-    videoTitle?: string;
-    videoStartTime?: string;
-    mediaDisplayMode?: 'image' | 'video';
-  }
+  altText: string,
+  align: 'center' | 'right' | 'left' = 'center'
 ): string {
-  const parsedVideo = video?.videoUrl
-    ? parseSlideVideoUrl(video.videoUrl, video.videoStartTime)
-    : null;
-  const preferVideo = Boolean(parsedVideo) && (video?.mediaDisplayMode === 'video' || !url);
-
-  if (preferVideo && parsedVideo) {
-    const playerInner = parsedVideo.embedUrl
-      ? `<iframe src="${escapeHtml(parsedVideo.embedUrl)}" title="${escapeHtml(video?.videoTitle || caption || 'Video')}" style="width:100%;flex:1;min-height:0;border:0;" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen></iframe>`
-      : parsedVideo.directVideoUrl && !parsedVideo.directVideoUrl.startsWith('blob:')
-        ? `<video src="${escapeHtml(parsedVideo.directVideoUrl)}" controls style="width:100%;flex:1;min-height:0;background:#000;object-fit:contain;"></video>`
-        : `<div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:16px;text-align:center;background:#0F172A;color:#F8FAFC;"><div style="font-size:13px;font-weight:700;margin-bottom:6px;">▶ ${escapeHtml(video?.videoTitle || 'วิดีโอประกอบเนื้อหา')}</div><a href="${escapeHtml(parsedVideo.originalUrl)}" target="_blank" rel="noopener noreferrer" style="color:#38BDF8;font-size:12px;">เปิดชมวิดีโอ</a></div>`;
-    return `<div style="width:100%;height:100%;border-radius:12px;overflow:hidden;border:1px solid ${borderColor};display:flex;flex-direction:column;background:#0F172A;">
-      ${playerInner}
-      <div style="padding:6px 10px;font-size:11px;color:${mutedColor};background:${surfaceBg};border-top:1px solid ${borderColor};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">▶ ${escapeHtml(video?.videoTitle || parsedVideo.providerLabel)}</div>
-    </div>`;
+  const justify =
+    align === 'right' ? 'flex-end' : align === 'left' ? 'flex-start' : 'center';
+  if (!url?.trim()) {
+    return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#1C1F26;color:#64748B;font-size:12px;"></div>`;
   }
+  return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:${justify};overflow:hidden;background:${DEMO_DARK_BG};">
+    <img src="${escapeHtml(url.trim())}" alt="${escapeHtml(altText)}" referrerpolicy="no-referrer" style="max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;display:block;" />
+  </div>`;
+}
 
-  if (url) {
-    return `<div style="width:100%;height:100%;border-radius:12px;overflow:hidden;border:1px solid ${borderColor};display:flex;flex-direction:column;background:${surfaceBg};">
-      <img src="${escapeHtml(url)}" alt="${escapeHtml(caption || fallbackText)}" referrerpolicy="no-referrer" style="width:100%;flex:1;min-height:0;object-fit:cover;display:block;" />
-      ${caption ? `<div style="padding:6px 10px;font-size:11px;color:${mutedColor};border-top:1px solid ${borderColor};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(caption)}</div>` : ''}
-    </div>`;
-  }
-  return `<div style="width:100%;height:100%;border-radius:12px;border:1px dashed ${borderColor};background:${surfaceBg};display:flex;flex-direction:column;align-items:center;justify-content:center;padding:16px;text-align:center;color:${mutedColor};">
-    <div style="font-size:12px;font-weight:600;margin-bottom:4px;">พื้นที่ภาพประกอบ / วิดีโอ 16:9</div>
-    <div style="font-size:11px;line-height:1.4;">${escapeHtml(fallbackText)}</div>
+function renderNaturalBackdropHtml(
+  url: string | undefined,
+  altText: string,
+  align: 'center' | 'right' | 'left' = 'center',
+  scrimCss?: string
+): string {
+  const justify =
+    align === 'right' ? 'flex-end' : align === 'left' ? 'flex-start' : 'center';
+  const imgTag = url?.trim()
+    ? `<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:${justify};background:${DEMO_DARK_BG};pointer-events:none;z-index:0;">
+        <img src="${escapeHtml(url.trim())}" alt="${escapeHtml(altText)}" referrerpolicy="no-referrer" style="max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;display:block;" />
+      </div>`
+    : `<div style="position:absolute;inset:0;background:radial-gradient(circle at 76% 36%, #2C313D 0%, #181A20 72%);pointer-events:none;z-index:0;"></div>`;
+  const scrimTag = scrimCss
+    ? `<div style="position:absolute;inset:0;background:${scrimCss};pointer-events:none;z-index:1;"></div>`
+    : '';
+  return `${imgTag}${scrimTag}`;
+}
+
+function renderSpuCornerBadgeHtml(): string {
+  const logoSrc = getSpuLogoSvgDataUrl('dark');
+  return `<div style="position:absolute;top:12px;right:14px;z-index:20;pointer-events:none;">
+    <img src="${logoSrc}" alt="SPU มหาวิทยาลัยศรีปทุม" style="height:26px;width:auto;object-fit:contain;display:block;" />
+  </div>`;
+}
+
+function renderFramedImageHtml(url: string | undefined, altText: string): string {
+  if (!url?.trim()) return '';
+  return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#12151E;border:1px solid rgba(255,255,255,0.16);border-radius:14px;padding:8px;box-sizing:border-box;">
+    <img src="${escapeHtml(url.trim())}" alt="${escapeHtml(altText)}" referrerpolicy="no-referrer" style="max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;border-radius:10px;display:block;" />
   </div>`;
 }
 
 function renderSlideBodyForEmbed(
   s: SlideItem,
-  theme: SlideThemeConfig,
-  courseLabel: string,
-  weekLabel: string,
-  totalSlides: number,
+  allSlides: SlideItem[],
+  topicTitle: string,
   deckBg?: {
     url?: string;
-    overlayOpacity?: number;
-    overlayTone?: 'light' | 'dark';
-  }
+    credit?: string;
+    sourceUrl?: string;
+  },
+  links?: { attributionSheetUrl?: string; assetFolderUrl?: string }
 ): string {
-  const effectiveBgUrl = (s.backgroundImageUrl ?? deckBg?.url ?? '').trim();
-  const hasBgImage = Boolean(effectiveBgUrl);
-  const bgOverlayOpacity = Math.min(
-    95,
-    Math.max(0, s.backgroundOverlayOpacity ?? deckBg?.overlayOpacity ?? 72)
-  );
-  const bgOverlayTone: 'light' | 'dark' =
-    s.backgroundOverlayTone ??
-    deckBg?.overlayTone ??
-    (theme.presetId === 'premium-dark' ? 'dark' : 'light');
-
-  const isDark = hasBgImage ? bgOverlayTone === 'dark' : theme.presetId === 'premium-dark';
-  const isPastel = theme.presetId === 'pastel-tri';
-  const bg = theme.bgHex || (isDark ? '#0F172A' : '#FFFFFF');
-  const surface = hasBgImage
-    ? isDark
-      ? 'rgba(30,41,59,0.88)'
-      : 'rgba(255,255,255,0.88)'
-    : theme.surfaceHex || (isDark ? '#1E293B' : '#F8FAFC');
-  const text = isDark ? '#F8FAFC' : theme.textHex || '#0F172A';
-  const primary = isDark ? '#38BDF8' : theme.primaryHex || '#0F766E';
-  const accent = isDark ? '#38BDF8' : theme.accentHex || '#0284C7';
-  const muted = isDark ? '#CBD5E1' : '#64748B';
-  const border = isDark ? '#334155' : '#E2E8F0';
-  const roleLabel = s.slideRole ? SLIDE_ROLE_LABELS[s.slideRole] : s.sectionTag;
+  const cleanTopic = sanitizeSlideTeachingTopic(topicTitle);
+  const rawTitle = sanitizeSlideTeachingTopic(s.title, cleanTopic);
+  const cleanTitle =
+    s.slideRole === 'outcomes' && /ผลลัพธ์การเรียนรู้|เรียนวิชานี้แล้วได้อะไร/i.test(rawTitle)
+      ? 'เมื่อเรียนสไลด์นี้จบแล้ว ผู้เรียนทำอะไรได้บ้าง?'
+      : rawTitle;
+  const cleanSubtitle = s.subtitle ? sanitizeSlideTeachingTopic(s.subtitle, cleanTopic) : '';
+  const photoUrl = (s.imageUrl || s.backgroundImageUrl || deckBg?.url || '').trim();
   const layout = s.layout || 'split-left-right';
+  const spuBadge = renderSpuCornerBadgeHtml();
 
-  const pastelCardStyles = [
-    { bg: '#E0F2FE', border: '#7DD3FC', accent: '#0284C7' },
-    { bg: '#D1FAE5', border: '#6EE7B7', accent: '#059669' },
-    { bg: '#FCE7F3', border: '#F9A8D4', accent: '#DB2777' },
-    { bg: '#FEF3C7', border: '#FCD34D', accent: '#D97706' },
-  ];
-
-  const headerHtml = `<div style="padding:16px 26px 12px;border-bottom:1px solid ${border};display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-shrink:0;background:${hasBgImage ? (isDark ? 'rgba(15,23,42,0.84)' : 'rgba(255,255,255,0.86)') : isDark ? '#111C33' : surface};">
-    <div style="min-width:0;">
-      <div style="font-size:11px;font-weight:600;color:${accent};margin-bottom:2px;">${escapeHtml(roleLabel)} · ${escapeHtml(s.alignedSlo || weekLabel)}</div>
-      <h2 style="margin:0;font-size:21px;line-height:1.25;font-weight:700;color:${isDark ? '#FFFFFF' : primary};">${escapeHtml(s.title)}</h2>
-    </div>
-    <div style="font-size:11px;color:${muted};white-space:nowrap;">${escapeHtml(weekLabel)}</div>
-  </div>`;
-
-  const footerHtml = `<div style="padding:8px 26px;border-top:1px solid ${border};display:flex;align-items:center;justify-content:space-between;font-size:11px;color:${muted};flex-shrink:0;background:${hasBgImage ? (isDark ? 'rgba(11,18,32,0.86)' : 'rgba(255,255,255,0.86)') : isDark ? '#0B1220' : bg};">
-    <span>${escapeHtml(courseLabel ? `${courseLabel} · ` : '')}${escapeHtml(roleLabel)}</span>
-    <span style="font-weight:600;color:${isDark ? '#E2E8F0' : text};">${s.slideNumber} / ${totalSlides}</span>
-  </div>`;
-
-  let bodyInner = '';
-
-  if (layout === 'title-hero' || layout === 'title') {
-    const heroBg = hasBgImage
-      ? 'transparent'
-      : isDark
-        ? 'linear-gradient(135deg,#0F172A 0%,#1E293B 100%)'
-        : isPastel
-          ? 'linear-gradient(120deg,#E0F2FE 0%,#D1FAE5 55%,#FCE7F3 100%)'
-          : `linear-gradient(135deg,${surface} 0%,${bg} 100%)`;
-    const hasHeroMedia = Boolean(s.imageUrl || s.videoUrl);
-    bodyInner = `<div style="flex:1;min-height:0;display:grid;grid-template-columns:${hasHeroMedia ? '1.15fr 0.85fr' : '1fr'};gap:24px;align-items:center;padding:34px 36px;background:${heroBg};">
-      <div style="display:flex;flex-direction:column;gap:12px;">
-        <div style="font-size:13px;font-weight:600;color:${accent};">${escapeHtml(courseLabel || weekLabel)} · ${escapeHtml(roleLabel)}</div>
-        <h1 style="margin:0;font-size:34px;line-height:1.2;font-weight:700;color:${isDark ? '#FFFFFF' : '#0F172A'};">${escapeHtml(s.title)}</h1>
-        <p style="margin:0;font-size:16px;line-height:1.5;color:${isDark ? '#CBD5E1' : '#334155'};">${escapeHtml(s.subtitle || s.bulletPoints[0] || s.imageCaption || '')}</p>
-        ${s.bulletPoints.length > 1 ? `<ul style="margin:4px 0 0;padding-left:18px;font-size:14px;line-height:1.55;color:${isDark ? '#E2E8F0' : '#334155'};">${s.bulletPoints.slice(0, 3).map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : ''}
-      </div>
-      ${hasHeroMedia ? `<div style="height:100%;max-height:310px;">${renderEmbedImageHtml(s.imageUrl, s.imageCaption, s.visualCue, surface, border, muted, s)}</div>` : ''}
-    </div>${footerHtml}`;
-  } else if (layout === 'split-left-right' || layout === 'two-column' || layout === 'split-screen') {
-    const imgRight = s.splitDirection === 'image-right';
-    const imgCol = `<div style="height:100%;min-height:0;">${renderEmbedImageHtml(s.imageUrl, s.imageCaption, s.aiImagePrompt || s.visualCue, surface, border, muted, s)}</div>`;
-    const txtCol = `<div style="height:100%;border-radius:12px;border:1px solid ${border};background:${isDark ? '#1E293B' : '#FFFFFF'};padding:20px;display:flex;flex-direction:column;justify-content:center;gap:10px;box-sizing:border-box;">
-      <ul style="margin:0;padding-left:20px;font-size:15px;line-height:1.65;color:${text};">
-        ${(s.bulletPoints.length ? s.bulletPoints : [s.title]).slice(0, 5).map((b) => `<li style="margin-bottom:8px;">${escapeHtml(b)}</li>`).join('')}
-      </ul>
-    </div>`;
-    bodyInner = `${headerHtml}<div style="flex:1;min-height:0;display:grid;grid-template-columns:1fr 1fr;gap:20px;padding:20px 26px;">
-      ${imgRight ? `${txtCol}${imgCol}` : `${imgCol}${txtCol}`}
-    </div>${footerHtml}`;
-  } else if (layout === 'hero-3cards' || layout === 'card-grid') {
-    const items = (s.bulletPoints.length ? s.bulletPoints : ['ประเด็นที่ 1', 'ประเด็นที่ 2', 'ประเด็นที่ 3']).slice(0, 3);
-    bodyInner = `${headerHtml}<div style="flex:1;min-height:0;display:grid;grid-template-columns:repeat(3,1fr);gap:16px;padding:22px 26px;align-items:stretch;">
-      ${items
-        .map((bp, i) => {
-          const parsed = splitCardHeadingBody(bp, `ประเด็นที่ ${i + 1}`);
-          const p = pastelCardStyles[i % 3];
-          const cardBg = isPastel ? p.bg : surface;
-          const cardBorder = isPastel ? p.border : border;
-          const badgeBg = isPastel ? p.accent : primary;
-          return `<div style="border-radius:12px;border:1px solid ${cardBorder};background:${cardBg};padding:18px;display:flex;flex-direction:column;gap:8px;">
-            <div style="width:28px;height:28px;border-radius:8px;background:${badgeBg};color:${isDark ? '#0F172A' : '#FFFFFF'};font-weight:700;font-size:13px;display:flex;align-items:center;justify-content:center;">0${i + 1}</div>
-            <div style="font-size:15px;font-weight:700;color:${isPastel ? p.accent : isDark ? '#FFFFFF' : primary};">${escapeHtml(parsed.heading)}</div>
-            <div style="font-size:13.5px;line-height:1.5;color:${text};">${escapeHtml(parsed.body)}</div>
-          </div>`;
-        })
-        .join('')}
-    </div>${footerHtml}`;
-  } else if (layout === 'four-col-grid') {
-    const items = [...s.bulletPoints.slice(0, 4)];
-    while (items.length < 4) items.push(`มิติที่ ${items.length + 1}: ระบุรายละเอียดสั้นๆ`);
-    bodyInner = `${headerHtml}<div style="flex:1;min-height:0;display:grid;grid-template-columns:repeat(4,1fr);gap:12px;padding:22px 26px;align-items:stretch;">
-      ${items
-        .map((bp, i) => {
-          const parsed = splitCardHeadingBody(bp, `มิติที่ ${i + 1}`);
-          const p = pastelCardStyles[i % 4];
-          return `<div style="border-radius:12px;border:1px solid ${isPastel ? p.border : border};background:${isPastel ? p.bg : surface};padding:14px;display:flex;flex-direction:column;gap:6px;">
-            <div style="font-size:11px;font-weight:700;color:${isPastel ? p.accent : accent};">0${i + 1}</div>
-            <div style="font-size:14px;font-weight:700;color:${isDark ? '#FFFFFF' : '#0F172A'};">${escapeHtml(parsed.heading)}</div>
-            <div style="font-size:12.5px;line-height:1.45;color:${text};">${escapeHtml(parsed.body)}</div>
-          </div>`;
-        })
-        .join('')}
-    </div>${footerHtml}`;
-  } else if (layout === 'timeline-steps' || layout === 'process-steps') {
-    const steps = [...s.bulletPoints.slice(0, 4)];
-    while (steps.length < 4) steps.push(`ขั้นที่ ${steps.length + 1}: สรุปขั้นตอนการปฏิบัติ`);
-    bodyInner = `${headerHtml}<div style="flex:1;min-height:0;padding:24px 26px;display:flex;flex-direction:column;justify-content:center;">
-      <div style="display:grid;grid-template-columns:repeat(${steps.length},1fr);gap:14px;position:relative;">
-        ${steps
-          .map((st, i) => {
-            const parsed = splitCardHeadingBody(st, `ขั้นที่ ${i + 1}`);
-            const p = pastelCardStyles[i % 4];
-            return `<div style="display:flex;flex-direction:column;align-items:center;gap:10px;">
-              <div style="width:36px;height:36px;border-radius:50%;background:${isPastel ? p.accent : primary};color:${isDark ? '#0F172A' : '#FFFFFF'};font-weight:700;font-size:14px;display:flex;align-items:center;justify-content:center;">0${i + 1}</div>
-              <div style="width:100%;flex:1;border-radius:12px;border:1px solid ${isPastel ? p.border : border};background:${isPastel ? p.bg : surface};padding:14px;box-sizing:border-box;">
-                <div style="font-size:13.5px;font-weight:700;color:${isDark ? '#FFFFFF' : primary};margin-bottom:4px;">${escapeHtml(parsed.heading)}</div>
-                <div style="font-size:12.5px;line-height:1.45;color:${text};">${escapeHtml(parsed.body)}</div>
-              </div>
-            </div>`;
-          })
-          .join('')}
-      </div>
-    </div>${footerHtml}`;
-  } else if (layout === 'big-stat') {
-    const hasSecond = Boolean(s.bigStatValue2?.trim());
-    bodyInner = `${headerHtml}<div style="flex:1;min-height:0;display:grid;grid-template-columns:1.1fr 0.9fr;gap:20px;padding:22px 26px;align-items:center;">
-      <div style="display:grid;grid-template-columns:${hasSecond ? '1fr 1fr' : '1fr'};gap:14px;">
-        <div style="border-radius:14px;background:${isDark ? '#1E293B' : primary};color:#FFFFFF;padding:24px;text-align:center;border:1px solid ${border};">
-          <div style="font-size:44px;font-weight:700;line-height:1;color:${isDark ? '#38BDF8' : '#FFFFFF'};">${escapeHtml(s.bigStatValue || '85%')}</div>
-          <div style="font-size:13.5px;margin-top:8px;opacity:0.92;">${escapeHtml(s.bigStatLabel || 'ตัวชี้วัดสำคัญประจำบทเรียน')}</div>
-        </div>
-        ${
-          hasSecond
-            ? `<div style="border-radius:14px;background:${isPastel ? '#D1FAE5' : surface};color:${text};padding:24px;text-align:center;border:1px solid ${border};">
-                <div style="font-size:44px;font-weight:700;line-height:1;color:${accent};">${escapeHtml(s.bigStatValue2 || '')}</div>
-                <div style="font-size:13.5px;margin-top:8px;color:${muted};">${escapeHtml(s.bigStatLabel2 || 'ตัวเลขเปรียบเทียบ')}</div>
+  // Dedicated final slide: Compact Image Sources + Google Sheet / Asset Folder links (zero overflow)
+  if (s.slideRole === 'image-sources') {
+    const sources = collectSlideImageSources(
+      allSlides,
+      deckBg?.url,
+      deckBg?.credit,
+      deckBg?.sourceUrl
+    );
+    const itemsHtml =
+      sources.length > 0
+        ? sources
+            .slice(0, 8)
+            .map(
+              (src) => `<div style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-radius:10px;background:#FFFFFF;border:1px solid #E2E8F0;font-size:12.5px;line-height:1.35;color:${DEMO_INK};">
+                <span style="font-weight:800;color:#FFFFFF;background:${DEMO_NAVY};border-radius:6px;padding:2px 6px;font-size:11px;flex-shrink:0;">${src.slideNumber > 0 ? `#${src.slideNumber}` : 'BG'}</span>
+                <div style="min-width:0;">
+                  <div style="font-weight:700;color:${DEMO_NAVY};">${escapeHtml(src.slideTitle)}</div>
+                  <div style="font-weight:600;color:#475569;font-size:11.5px;">${escapeHtml(src.credit)}</div>
+                </div>
               </div>`
-            : ''
-        }
+            )
+            .join('')
+        : `<div style="font-size:14px;font-weight:600;color:${DEMO_INK};">ภาพประกอบทั้งหมดจาก Pixabay และ Pexels รวบรวมไว้ใน Google Sheet และโฟลเดอร์ Asset</div>`;
+
+    const sheetLinkHtml = links?.attributionSheetUrl
+      ? `<a href="${escapeHtml(links.attributionSheetUrl)}" target="_blank" rel="noreferrer" style="color:#047857;font-weight:700;text-decoration:underline;">เปิด Google Sheet แหล่งที่มาภาพฉบับเต็ม</a>`
+      : `<span>ดูรายละเอียดลิงก์ต้นฉบับครบทั้ง ${sources.length} ภาพใน Google Sheet แหล่งที่มาภาพ</span>`;
+    const assetLinkHtml = links?.assetFolderUrl
+      ? ` · <a href="${escapeHtml(links.assetFolderUrl)}" target="_blank" rel="noreferrer" style="color:#1D4ED8;font-weight:700;text-decoration:underline;">เปิดโฟลเดอร์ Asset บน Drive</a>`
+      : '';
+
+    return `<section class="gs-slide" style="position:relative;display:flex;flex-direction:column;width:100%;aspect-ratio:16/9;background:${DEMO_DARK_BG};border-radius:14px;overflow:hidden;box-sizing:border-box;">
+      ${spuBadge}
+      <div style="padding:18px 180px 14px 32px;background:${DEMO_DARK_BG};flex-shrink:0;">
+        <div style="font-size:13px;font-weight:700;color:${DEMO_GOLD};margin-bottom:3px;">${escapeHtml(cleanTopic)} · Pixabay &amp; Pexels (${sources.length} ภาพ)</div>
+        <h2 style="margin:0;font-size:24px;line-height:1.2;font-weight:800;color:#FFFFFF;">แหล่งที่มาของภาพและไฟล์ Asset</h2>
       </div>
-      <div style="border-radius:12px;border:1px solid ${border};background:${surface};padding:18px;">
-        <ul style="margin:0;padding-left:18px;font-size:14.5px;line-height:1.6;color:${text};">
-          ${(s.bulletPoints.length ? s.bulletPoints : [s.visualCue]).slice(0, 4).map((b) => `<li style="margin-bottom:6px;">${escapeHtml(b)}</li>`).join('')}
-        </ul>
+      <div style="flex:1;min-height:0;background:${DEMO_CREAM_BAND};padding:14px 28px;display:flex;flex-direction:column;justify-content:space-between;gap:10px;overflow:hidden;">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px 16px;align-content:start;">
+          ${itemsHtml}
+        </div>
+        <div style="background:#FFFFFF;border:1.5px solid rgba(30,58,138,0.25);border-radius:10px;padding:10px 14px;font-size:12.5px;font-weight:600;color:${DEMO_INK};">
+          ${sheetLinkHtml}${assetLinkHtml}
+        </div>
       </div>
-    </div>${footerHtml}`;
-  } else if (layout === 'grid-gallery') {
+    </section>`;
+  }
+
+  // 1. Cover / Back Cover (demo01 pages 1 & 22)
+  if (
+    layout === 'title-hero' ||
+    layout === 'title' ||
+    s.slideRole === 'cover' ||
+    s.slideRole === 'back-cover'
+  ) {
+    const isBackCover = s.slideRole === 'back-cover';
+    const subLine = isBackCover
+      ? `จบบทเรียน: ${cleanTopic}`
+      : cleanSubtitle && cleanSubtitle !== cleanTitle
+        ? cleanSubtitle
+        : cleanTopic;
+    return `<section class="gs-slide" style="position:relative;display:flex;align-items:center;width:100%;aspect-ratio:16/9;background:linear-gradient(135deg,#121725 0%,#1E293B 100%);border-radius:14px;overflow:hidden;box-sizing:border-box;padding:48px 36px 28px;gap:24px;">
+      ${spuBadge}
+      <div style="flex:1.18;background:rgba(22,27,40,0.92);border:1px solid rgba(255,255,255,0.16);border-radius:16px;padding:28px 30px;display:flex;flex-direction:column;justify-content:center;gap:14px;">
+        <div style="width:52px;height:4px;background:${DEMO_GOLD};border-radius:2px;"></div>
+        <h1 style="margin:0;font-size:34px;line-height:1.2;font-weight:800;color:#FFFFFF;word-break:break-word;">${escapeHtml(cleanTitle)}</h1>
+        <p style="margin:0;font-size:18px;line-height:1.45;font-weight:700;color:${DEMO_GOLD};word-break:break-word;">${escapeHtml(subLine)}</p>
+      </div>
+      ${photoUrl ? `<div style="flex:0.82;height:84%;">${renderFramedImageHtml(photoUrl, cleanTitle)}</div>` : ''}
+    </section>`;
+  }
+
+  // 2. Card Layouts (hero-3cards / four-col-grid) — with per-card contextual images in spare space
+  if (layout === 'hero-3cards' || layout === 'card-grid' || layout === 'four-col-grid') {
+    const isFourGrid = layout === 'four-col-grid';
+    const colCount = isFourGrid ? 4 : 3;
+    const items = (
+      s.bulletPoints.length > 0
+        ? s.bulletPoints
+        : Array.from({ length: colCount }, (_, i) => `ประเด็นที่ ${i + 1}`)
+    ).slice(0, colCount);
+    const hasPerCardImages = Boolean(s.cardImages?.some((c) => c?.url?.trim()));
+
+    if (isFourGrid) {
+      return `<section class="gs-slide" style="position:relative;display:flex;flex-direction:column;width:100%;aspect-ratio:16/9;background:${DEMO_CREAM_BAND};border-radius:14px;overflow:hidden;box-sizing:border-box;">
+        ${spuBadge}
+        <div style="background:${DEMO_DARK_BAND};padding:18px 32px;padding-right:150px;">
+          <h2 style="margin:0;font-size:25px;line-height:1.22;font-weight:700;color:#FFFFFF;">${escapeHtml(cleanTitle)}</h2>
+        </div>
+        <div style="flex:1;min-height:0;padding:18px 28px;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:14px;">
+          ${items
+            .map((bp, i) => {
+              const parsed = splitCardHeadingBody(bp, `มิติที่ ${i + 1}`);
+              const barColor = i % 2 === 0 ? DEMO_NAVY : '#0284C7';
+              const cUrl = (s.cardImages?.[i]?.url || '').trim();
+              const isSparse = `${parsed.heading} ${parsed.body}`.trim().length <= 165;
+              return `<div style="background:#FFFFFF;border-radius:14px;border:1px solid #CBD5E1;border-left:6px solid ${barColor};padding:14px 16px;display:flex;flex-direction:column;justify-content:space-between;gap:6px;overflow:hidden;">
+                <div>
+                  <div style="font-size:15px;font-weight:800;color:${barColor};line-height:1.3;">${i + 1}. ${escapeHtml(parsed.heading.replace(/^\d+\.\s*/, ''))}</div>
+                  <div style="font-size:13px;font-weight:700;line-height:1.4;color:${DEMO_INK};margin-top:4px;">${escapeHtml(parsed.body)}</div>
+                </div>
+                ${
+                  cUrl && isSparse
+                    ? `<div style="flex:1;min-height:0;display:flex;align-items:flex-end;justify-content:flex-end;">
+                        <img src="${escapeHtml(cUrl)}" alt="${escapeHtml(parsed.heading)}" style="max-width:110px;max-height:70px;width:auto;height:auto;object-fit:contain;border-radius:8px;" />
+                      </div>`
+                    : ''
+                }
+              </div>`;
+            })
+            .join('')}
+        </div>
+      </section>`;
+    }
+
+    if (hasPerCardImages) {
+      return `<section class="gs-slide" style="position:relative;display:flex;flex-direction:column;width:100%;aspect-ratio:16/9;background:${DEMO_CREAM_BAND};border-radius:14px;overflow:hidden;box-sizing:border-box;">
+        ${spuBadge}
+        <div style="background:${DEMO_DARK_BAND};padding:18px 32px;padding-right:150px;">
+          <h2 style="margin:0;font-size:25px;line-height:1.22;font-weight:700;color:#FFFFFF;">${escapeHtml(cleanTitle)}</h2>
+        </div>
+        <div style="flex:1;min-height:0;padding:18px 28px;display:grid;grid-template-columns:repeat(${items.length},1fr);gap:16px;">
+          ${items
+            .map((bp, i) => {
+              const parsed = splitCardHeadingBody(bp, `ประเด็นที่ ${i + 1}`);
+              const cUrl = (s.cardImages?.[i]?.url || '').trim();
+              const isSparse = `${parsed.heading} ${parsed.body}`.trim().length <= 210;
+              return `<div style="background:#FFFFFF;border-radius:14px;border:1px solid #CBD5E1;padding:16px;display:flex;flex-direction:column;justify-content:space-between;gap:10px;overflow:hidden;">
+                <div style="display:flex;flex-direction:column;gap:6px;">
+                  <div style="width:32px;height:4px;background:${DEMO_NAVY};border-radius:2px;"></div>
+                  <div style="font-size:15px;font-weight:800;color:${DEMO_NAVY};line-height:1.3;">${i + 1}. ${escapeHtml(parsed.heading.replace(/^\d+\.\s*/, ''))}</div>
+                  <div style="font-size:13px;font-weight:700;line-height:1.42;color:${DEMO_INK};">${escapeHtml(parsed.body)}</div>
+                </div>
+                ${
+                  cUrl && isSparse
+                    ? `<div style="flex:1;min-height:0;display:flex;align-items:flex-end;justify-content:center;">
+                        <img src="${escapeHtml(cUrl)}" alt="${escapeHtml(parsed.heading)}" style="max-width:100%;max-height:145px;width:auto;height:auto;object-fit:contain;border-radius:8px;" />
+                      </div>`
+                    : ''
+                }
+              </div>`;
+            })
+            .join('')}
+        </div>
+      </section>`;
+    }
+
+    return `<section class="gs-slide" style="position:relative;display:flex;flex-direction:column;width:100%;aspect-ratio:16/9;background:${DEMO_DARK_BG};border-radius:14px;overflow:hidden;box-sizing:border-box;">
+      ${spuBadge}
+      ${renderNaturalBackdropHtml(photoUrl, cleanTitle, 'center')}
+      <div style="position:relative;z-index:2;flex:1;display:flex;flex-direction:column;justify-content:space-between;min-height:0;">
+        <div style="background:${DEMO_DARK_BAND};padding:18px 32px;padding-right:150px;">
+          <h2 style="margin:0;font-size:25px;line-height:1.22;font-weight:700;color:#FFFFFF;">${escapeHtml(cleanTitle)}</h2>
+        </div>
+        <div style="flex:1;min-height:0;"></div>
+        <div style="background:${DEMO_CREAM_BAND};padding:18px 30px;display:grid;grid-template-columns:repeat(${items.length},1fr);gap:18px;">
+          ${items
+            .map((bp, i) => {
+              const parsed = splitCardHeadingBody(bp, `ประเด็นที่ ${i + 1}`);
+              return `<div style="display:flex;flex-direction:column;gap:6px;">
+                <div style="width:28px;height:3px;background:${DEMO_NAVY};border-radius:2px;"></div>
+                <div style="font-size:15px;font-weight:700;color:${DEMO_NAVY};line-height:1.3;">${escapeHtml(parsed.heading)}</div>
+                <div style="font-size:13px;line-height:1.45;color:${DEMO_INK};">${escapeHtml(parsed.body)}</div>
+              </div>`;
+            })
+            .join('')}
+        </div>
+      </div>
+    </section>`;
+  }
+
+  // 3. Comparison / Q&A (demo01 pages 7, 10, 17)
+  if (layout === 'comparison-table') {
+    const isQa = s.slideRole === 'questions';
+    const leftHeader = s.tableHeaders?.[0] || (isQa ? 'คำถามทบทวน' : 'ประเด็นฝั่งที่ 1');
+    const rightHeader = s.tableHeaders?.[1] || (isQa ? 'แนวคำตอบ' : 'ประเด็นฝั่งที่ 2');
+    const rows =
+      s.tableRows && s.tableRows.length > 0
+        ? s.tableRows.slice(0, 3)
+        : [
+            [s.bulletPoints[0] || '', s.bulletPoints[1] || ''],
+            [s.bulletPoints[2] || '', s.bulletPoints[3] || ''],
+          ].filter((r) => r[0] || r[1]);
+
+    const bottomBg = isQa ? DEMO_CREAM_BAND : DEMO_DARK_BAND;
+    const accentBar = isQa ? DEMO_NAVY : DEMO_GOLD;
+    const headColor = isQa ? DEMO_NAVY : DEMO_GOLD;
+    const bodyColor = isQa ? DEMO_INK : '#F1F5F9';
+
+    return `<section class="gs-slide" style="position:relative;display:flex;flex-direction:column;width:100%;aspect-ratio:16/9;background:${DEMO_DARK_BG};border-radius:14px;overflow:hidden;box-sizing:border-box;">
+      ${renderNaturalBackdropHtml(photoUrl, cleanTitle, 'center')}
+      <div style="position:relative;z-index:2;flex:1;display:flex;flex-direction:column;justify-content:space-between;min-height:0;">
+        <div style="background:${DEMO_DARK_BAND};padding:18px 32px;">
+          <h2 style="margin:0;font-size:25px;line-height:1.22;font-weight:700;color:#FFFFFF;">${escapeHtml(cleanTitle)}</h2>
+        </div>
+        <div style="flex:1;min-height:0;"></div>
+        <div style="background:${bottomBg};padding:18px 32px;display:grid;grid-template-columns:1fr 1fr;gap:26px;">
+          <div>
+            <div style="width:30px;height:3px;background:${accentBar};border-radius:2px;margin-bottom:8px;"></div>
+            <div style="font-size:15px;font-weight:700;color:${headColor};margin-bottom:8px;">${escapeHtml(leftHeader)}</div>
+            <div style="display:flex;flex-direction:column;gap:5px;font-size:13px;line-height:1.45;color:${bodyColor};">
+              ${rows.map((r, idx) => `<div>${isQa ? `<strong>Q${idx + 1}:</strong> ` : '• '}${escapeHtml(r[0] || '')}</div>`).join('')}
+            </div>
+          </div>
+          <div>
+            <div style="width:30px;height:3px;background:${accentBar};border-radius:2px;margin-bottom:8px;"></div>
+            <div style="font-size:15px;font-weight:700;color:${headColor};margin-bottom:8px;">${escapeHtml(rightHeader)}</div>
+            <div style="display:flex;flex-direction:column;gap:5px;font-size:13px;line-height:1.45;color:${bodyColor};">
+              ${rows.map((r, idx) => `<div>${isQa ? `<strong>A${idx + 1}:</strong> ` : '• '}${escapeHtml(r[1] || r[r.length - 1] || '')}</div>`).join('')}
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>`;
+  }
+
+  // 4. Roadmap / Steps (demo01 page 4)
+  if (layout === 'timeline-steps' || layout === 'process-steps') {
+    const steps = (
+      s.bulletPoints.length > 0
+        ? s.bulletPoints
+        : ['ขั้นที่ 1', 'ขั้นที่ 2', 'ขั้นที่ 3']
+    ).slice(0, 4);
+
+    return `<section class="gs-slide" style="position:relative;display:flex;flex-direction:column;width:100%;aspect-ratio:16/9;background:${DEMO_DARK_BG};border-radius:14px;overflow:hidden;box-sizing:border-box;">
+      ${renderNaturalBackdropHtml(
+        photoUrl,
+        cleanTitle,
+        'right',
+        'linear-gradient(180deg, rgba(20,22,28,0.82) 0%, rgba(20,22,28,0.34) 48%, rgba(20,22,28,0.88) 100%)'
+      )}
+      <div style="position:relative;z-index:2;flex:1;display:flex;flex-direction:column;justify-content:space-between;padding:26px 32px;min-height:0;">
+        <div style="max-width:68%;">
+          <div style="font-size:13px;font-weight:600;color:${DEMO_GOLD};margin-bottom:4px;">${escapeHtml(cleanTopic)}</div>
+          <h2 style="margin:0;font-size:26px;line-height:1.2;font-weight:700;color:#FFFFFF;">${escapeHtml(cleanTitle)}</h2>
+          <div style="width:42px;height:3px;background:${DEMO_GOLD};border-radius:2px;margin-top:10px;"></div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(${steps.length},1fr);gap:14px;flex:1;min-height:0;margin-top:14px;">
+          ${steps
+            .map((st, idx) => {
+              const item = splitNumberedItem(st, idx);
+              const parsed = splitCardHeadingBody(item.text, item.text);
+              const cUrl = (s.cardImages?.[idx]?.url || '').trim();
+              const isSparse = `${parsed.heading} ${parsed.body}`.trim().length <= 155;
+              return `<div style="background:${DEMO_DARK_CARD};padding:14px 16px;border-radius:10px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;overflow:hidden;">
+                <div style="display:flex;flex-direction:column;gap:6px;">
+                  <div style="width:24px;height:2.5px;background:${DEMO_GOLD};border-radius:2px;"></div>
+                  <div style="font-size:14px;font-weight:700;color:${DEMO_GOLD};">${escapeHtml(item.num)} ${escapeHtml(parsed.heading)}</div>
+                  ${parsed.body !== parsed.heading ? `<div style="font-size:12.5px;line-height:1.45;color:#F1F5F9;">${escapeHtml(parsed.body)}</div>` : ''}
+                </div>
+                ${
+                  cUrl && isSparse
+                    ? `<div style="flex:1;min-height:0;display:flex;align-items:flex-end;justify-content:center;">
+                        <img src="${escapeHtml(cUrl)}" alt="${escapeHtml(parsed.heading)}" style="max-width:100%;max-height:92px;width:auto;height:auto;object-fit:contain;border-radius:8px;" />
+                      </div>`
+                    : ''
+                }
+              </div>`;
+            })
+            .join('')}
+        </div>
+      </div>
+    </section>`;
+  }
+
+  // 5. Image Gallery (ZERO captions below images, natural aspect ratio)
+  if (layout === 'grid-gallery') {
     const gallery =
       s.galleryItems && s.galleryItems.length > 0
         ? s.galleryItems.slice(0, 3)
-        : [
-            { url: s.imageUrl, caption: s.imageCaption || s.bulletPoints[0] || 'ภาพประกอบที่ 1' },
-            { url: undefined, caption: s.bulletPoints[1] || 'ภาพประกอบที่ 2' },
-            { url: undefined, caption: s.bulletPoints[2] || 'ภาพประกอบที่ 3' },
-          ];
-    bodyInner = `${headerHtml}<div style="flex:1;min-height:0;display:grid;grid-template-columns:repeat(${gallery.length},1fr);gap:14px;padding:20px 26px;">
-      ${gallery
-        .map((g, i) =>
-          renderEmbedImageHtml(
-            g.url,
-            g.caption,
-            `ภาพที่ ${i + 1}: ${g.caption}`,
-            isPastel ? pastelCardStyles[i % 3].bg : surface,
-            border,
-            muted
-          )
-        )
-        .join('')}
-    </div>${footerHtml}`;
-  } else if (layout === 'comparison-table') {
-    const isQa = s.slideRole === 'questions';
-    const leftHeader =
-      s.tableHeaders?.[0] || (isQa ? 'คำถามท้ายบท (Questions)' : 'ข้อดี / จุดแข็ง (Pros)');
-    const rightHeader =
-      s.tableHeaders?.[1] || (isQa ? 'คำตอบ / เฉลย (Answers)' : 'ข้อควรระวัง / ข้อจำกัด (Cons)');
-    const rows =
-      s.tableRows && s.tableRows.length > 0
-        ? s.tableRows
-        : [
-            [
-              s.bulletPoints[0] || (isQa ? 'คำถามข้อที่ 1' : 'ประเด็นเปรียบเทียบฝั่งซ้าย 1'),
-              s.bulletPoints[1] || (isQa ? 'แนวคำตอบข้อที่ 1' : 'ประเด็นเปรียบเทียบฝั่งขวา 1'),
-            ],
-            [
-              s.bulletPoints[2] || (isQa ? 'คำถามข้อที่ 2' : 'ประเด็นเปรียบเทียบฝั่งซ้าย 2'),
-              s.bulletPoints[3] || (isQa ? 'แนวคำตอบข้อที่ 2' : 'ประเด็นเปรียบเทียบฝั่งขวา 2'),
-            ],
-          ];
-    const leftBorder = isQa ? (isDark ? '#0284C7' : '#7DD3FC') : isDark ? '#065F46' : '#A7F3D0';
-    const leftBg = isQa ? (isDark ? '#0C2D48' : '#F0F9FF') : isDark ? '#064E3B' : '#ECFDF5';
-    const leftTitle = isQa ? (isDark ? '#7DD3FC' : '#0369A1') : isDark ? '#6EE7B7' : '#047857';
-    const rightBorder = isQa ? (isDark ? '#059669' : '#6EE7B7') : isDark ? '#9D174D' : '#FBCFE8';
-    const rightBg = isQa ? (isDark ? '#064E3B' : '#ECFDF5') : isDark ? '#4C1D3D' : '#FDF2F8';
-    const rightTitle = isQa ? (isDark ? '#6EE7B7' : '#047857') : isDark ? '#F9A8D4' : '#BE185D';
+        : [{ url: photoUrl, caption: '' }];
+    return `<section class="gs-slide" style="position:relative;display:flex;flex-direction:column;width:100%;aspect-ratio:16/9;background:${DEMO_DARK_BG};border-radius:14px;overflow:hidden;box-sizing:border-box;">
+      <div style="background:${DEMO_DARK_BAND};padding:18px 32px;flex-shrink:0;">
+        <h2 style="margin:0;font-size:24px;line-height:1.22;font-weight:700;color:#FFFFFF;">${escapeHtml(cleanTitle)}</h2>
+      </div>
+      <div style="flex:1;min-height:0;padding:18px 26px 24px;display:grid;grid-template-columns:repeat(${gallery.length},1fr);gap:14px;">
+        ${gallery.map((g, idx) => renderNaturalImageHtml(g.url, `${cleanTitle} ${idx + 1}`, 'center')).join('')}
+      </div>
+    </section>`;
+  }
 
-    bodyInner = `${headerHtml}<div style="flex:1;min-height:0;display:grid;grid-template-columns:1fr 1fr;gap:18px;padding:20px 26px;">
-      <div style="border-radius:12px;border:1px solid ${leftBorder};background:${leftBg};padding:18px;">
-        <div style="font-size:15px;font-weight:700;color:${leftTitle};margin-bottom:10px;">${escapeHtml(leftHeader)}</div>
-        <ul style="margin:0;padding-left:${isQa ? '0' : '18px'};list-style:${isQa ? 'none' : 'disc'};font-size:13.5px;line-height:1.58;color:${isDark ? '#F0F9FF' : '#0F172A'};">
-          ${rows.map((r, rIdx) => `<li style="margin-bottom:8px;">${isQa ? `<strong style="color:${leftTitle};">Q${rIdx + 1}:</strong> ` : ''}${escapeHtml(r[0] || '')}</li>`).join('')}
-        </ul>
+  // 6. Big Stat / Key Metric (demo01 editorial callout)
+  if (layout === 'big-stat') {
+    return `<section class="gs-slide" style="position:relative;display:flex;flex-direction:column;width:100%;aspect-ratio:16/9;background:${DEMO_DARK_BG};border-radius:14px;overflow:hidden;box-sizing:border-box;">
+      ${renderNaturalBackdropHtml(
+        photoUrl,
+        cleanTitle,
+        'right',
+        'linear-gradient(90deg, rgba(20,22,28,0.96) 0%, rgba(20,22,28,0.90) 48%, rgba(20,22,28,0.38) 74%, rgba(20,22,28,0.08) 100%)'
+      )}
+      <div style="position:relative;z-index:2;flex:1;display:flex;flex-direction:column;justify-content:center;padding:30px 40px;max-width:58%;gap:12px;">
+        <h2 style="margin:0;font-size:26px;line-height:1.2;font-weight:700;color:#FFFFFF;">${escapeHtml(cleanTitle)}</h2>
+        <div style="width:42px;height:3px;background:${DEMO_GOLD};border-radius:2px;"></div>
+        <div style="display:flex;align-items:baseline;gap:24px;margin-top:4px;">
+          <div>
+            <div style="font-size:46px;font-weight:700;line-height:1;color:${DEMO_GOLD};">${escapeHtml(s.bigStatValue || '85%')}</div>
+            <div style="font-size:13.5px;color:#E2E8F0;margin-top:4px;">${escapeHtml(s.bigStatLabel || '')}</div>
+          </div>
+          ${
+            s.bigStatValue2
+              ? `<div>
+                  <div style="font-size:40px;font-weight:700;line-height:1;color:#FFFFFF;">${escapeHtml(s.bigStatValue2)}</div>
+                  <div style="font-size:13px;color:#CBD5E1;margin-top:4px;">${escapeHtml(s.bigStatLabel2 || '')}</div>
+                </div>`
+              : ''
+          }
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+          ${s.bulletPoints
+            .slice(0, 3)
+            .map((bp) => `<div style="font-size:14px;line-height:1.5;color:#F1F5F9;">${escapeHtml(bp)}</div>`)
+            .join('')}
+        </div>
       </div>
-      <div style="border-radius:12px;border:1px solid ${rightBorder};background:${rightBg};padding:18px;">
-        <div style="font-size:15px;font-weight:700;color:${rightTitle};margin-bottom:10px;">${escapeHtml(rightHeader)}</div>
-        <ul style="margin:0;padding-left:${isQa ? '0' : '18px'};list-style:${isQa ? 'none' : 'disc'};font-size:13.5px;line-height:1.58;color:${isDark ? '#ECFDF5' : '#0F172A'};">
-          ${rows.map((r, rIdx) => `<li style="margin-bottom:8px;">${isQa ? `<strong style="color:${rightTitle};">A${rIdx + 1}:</strong> ` : ''}${escapeHtml(r[1] || r[r.length - 1] || '')}</li>`).join('')}
-        </ul>
+    </section>`;
+  }
+
+  // 7. Quote / Key Takeaway (demo01 pages 11, 18)
+  if (layout === 'quote-takeaway') {
+    const quote = s.quoteText || s.bulletPoints[0] || cleanTitle;
+    const subLines = s.bulletPoints.filter((b) => b !== quote).slice(0, 2);
+    return `<section class="gs-slide" style="position:relative;display:flex;flex-direction:column;width:100%;aspect-ratio:16/9;background:${DEMO_DARK_BG};border-radius:14px;overflow:hidden;box-sizing:border-box;">
+      ${renderNaturalBackdropHtml(
+        photoUrl,
+        cleanTitle,
+        'right',
+        'linear-gradient(90deg, rgba(20,22,28,0.96) 0%, rgba(20,22,28,0.88) 46%, rgba(20,22,28,0.40) 72%, rgba(20,22,28,0.08) 100%)'
+      )}
+      <div style="position:relative;z-index:2;flex:1;display:flex;flex-direction:column;justify-content:center;padding:34px 44px;max-width:60%;gap:12px;">
+        <h2 style="margin:0;font-size:26px;line-height:1.22;font-weight:700;color:#FFFFFF;">${escapeHtml(cleanTitle)}</h2>
+        <div style="width:42px;height:3px;background:${DEMO_GOLD};border-radius:2px;"></div>
+        <div style="font-size:20px;line-height:1.45;font-weight:600;color:${DEMO_GOLD};">${escapeHtml(quote)}</div>
+        ${subLines.map((line) => `<div style="font-size:14px;line-height:1.55;color:#F1F5F9;">${escapeHtml(line)}</div>`).join('')}
       </div>
-    </div>${footerHtml}`;
-  } else if (layout === 'quote-takeaway') {
-    const quote = s.quoteText || s.bulletPoints[0] || s.title;
-    const author = s.quoteAuthor || `${roleLabel} · ${weekLabel}`;
-    bodyInner = `${headerHtml}<div style="flex:1;min-height:0;padding:26px 42px;display:flex;align-items:center;justify-content:center;">
-      <div style="width:100%;max-width:740px;border-radius:16px;border:1px solid ${isPastel ? '#7DD3FC' : border};background:${isPastel ? 'linear-gradient(120deg,#E0F2FE 0%,#D1FAE5 55%,#FCE7F3 100%)' : surface};padding:30px 34px;text-align:center;">
-        <div style="font-size:40px;line-height:0.8;color:${accent};font-weight:700;margin-bottom:10px;">“</div>
-        <div style="font-size:22px;line-height:1.45;font-weight:600;color:${isDark ? '#FFFFFF' : '#0F172A'};">${escapeHtml(quote)}</div>
-        <div style="margin-top:14px;font-size:13px;font-weight:500;color:${muted};">— ${escapeHtml(author)}</div>
+    </section>`;
+  }
+
+  // 8. Visual Top + Bottom Cream Summary (demo01 page 17 / visual-top-bottom)
+  if (layout === 'visual-top-bottom') {
+    const points = (
+      s.bulletPoints.length > 0 ? s.bulletPoints : [cleanTopic]
+    ).slice(0, 3);
+    return `<section class="gs-slide" style="position:relative;display:flex;flex-direction:column;width:100%;aspect-ratio:16/9;background:${DEMO_DARK_BG};border-radius:14px;overflow:hidden;box-sizing:border-box;">
+      <div style="background:${DEMO_DARK_BAND};padding:16px 32px;flex-shrink:0;">
+        <h2 style="margin:0;font-size:24px;line-height:1.22;font-weight:700;color:#FFFFFF;">${escapeHtml(cleanTitle)}</h2>
       </div>
-    </div>${footerHtml}`;
-  } else {
-    // 10. visual-top-bottom (and any fallback)
-    const points = (s.bulletPoints.length ? s.bulletPoints : ['ประเด็นสรุปที่ 1', 'ประเด็นสรุปที่ 2', 'ประเด็นสรุปที่ 3']).slice(0, 3);
-    bodyInner = `${headerHtml}<div style="flex:1;min-height:0;padding:16px 26px;display:flex;flex-direction:column;gap:14px;">
-      <div style="height:56%;min-height:0;">
-        ${renderEmbedImageHtml(s.imageUrl, s.imageCaption, s.aiImagePrompt || s.visualCue, surface, border, muted, s)}
+      <div style="flex:1;min-height:0;padding:10px 24px;">
+        ${renderNaturalImageHtml(photoUrl, cleanTitle, 'center')}
       </div>
-      <div style="flex:1;display:grid;grid-template-columns:repeat(${points.length},1fr);gap:12px;">
+      <div style="background:${DEMO_CREAM_BAND};padding:16px 30px;display:grid;grid-template-columns:repeat(${points.length},1fr);gap:16px;flex-shrink:0;">
         ${points
           .map((bp, i) => {
-            const p = pastelCardStyles[i % 3];
-            return `<div style="border-radius:10px;border:1px solid ${isPastel ? p.border : border};background:${isPastel ? p.bg : surface};padding:12px;font-size:13px;line-height:1.45;color:${text};">
-              <strong style="color:${isPastel ? p.accent : primary};display:block;margin-bottom:3px;">จุดเน้นที่ ${i + 1}</strong>
-              ${escapeHtml(bp)}
+            const parsed = splitCardHeadingBody(bp, `ประเด็นที่ ${i + 1}`);
+            return `<div>
+              <div style="width:24px;height:3px;background:${DEMO_NAVY};border-radius:2px;margin-bottom:6px;"></div>
+              <div style="font-size:14px;font-weight:700;color:${DEMO_NAVY};margin-bottom:3px;">${escapeHtml(parsed.heading)}</div>
+              <div style="font-size:12.5px;line-height:1.45;color:${DEMO_INK};">${escapeHtml(parsed.body)}</div>
             </div>`;
           })
           .join('')}
       </div>
-    </div>${footerHtml}`;
+    </section>`;
   }
 
-  const bgLayerHtml = hasBgImage
-    ? `<img src="${escapeHtml(effectiveBgUrl)}" alt="Slide background" referrerpolicy="no-referrer" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;z-index:0;" />${
-        bgOverlayOpacity > 0
-          ? `<div style="position:absolute;inset:0;pointer-events:none;z-index:0;background:${
-              bgOverlayTone === 'dark'
-                ? `rgba(15,23,42,${(bgOverlayOpacity / 100).toFixed(2)})`
-                : `rgba(255,255,255,${(bgOverlayOpacity / 100).toFixed(2)})`
-            };"></div>`
-          : ''
-      }`
+  // 9. Default Split Left/Right — Enlarged Centered Text Card + Proportional Framed Photo + SPU Logo
+  const imageOnLeft = s.splitDirection === 'image-left';
+  const bullets = (s.bulletPoints.length > 0 ? s.bulletPoints : [cleanTopic]).slice(0, 4);
+  const kicker =
+    s.slideRole === 'case-study'
+      ? 'กรณีศึกษา'
+      : s.slideRole === 'summary'
+        ? 'สรุปประเด็นสำคัญ'
+        : cleanTopic;
+
+  const textCardHtml = `<div style="flex:1.2;background:#202636;border:1px solid rgba(255,255,255,0.16);border-top:4px solid ${DEMO_GOLD};border-radius:16px;padding:24px 28px;display:flex;flex-direction:column;justify-content:center;gap:12px;">
+    <div style="font-size:13px;font-weight:800;color:${DEMO_GOLD};">${escapeHtml(kicker)}</div>
+    <h2 style="margin:0;font-size:26px;line-height:1.22;font-weight:800;color:#FFFFFF;word-break:break-word;">${escapeHtml(cleanTitle)}</h2>
+    <div style="width:44px;height:3.5px;background:${DEMO_GOLD};border-radius:2px;"></div>
+    <div style="display:flex;flex-direction:column;gap:9px;margin-top:2px;">
+      ${bullets
+        .map((bp, idx) => {
+          const item = splitNumberedItem(sanitizeStage6SlideCopy(bp), idx);
+          return `<div style="display:flex;align-items:flex-start;gap:10px;">
+            <span style="font-size:14px;font-weight:800;color:#161922;background:${DEMO_GOLD};border-radius:6px;padding:1px 7px;flex-shrink:0;">${escapeHtml(item.num)}</span>
+            <span style="font-size:15.5px;font-weight:700;line-height:1.45;color:#F8FAFC;word-break:break-word;">${escapeHtml(item.text)}</span>
+          </div>`;
+        })
+        .join('')}
+    </div>
+  </div>`;
+
+  const imgFrameHtml = photoUrl
+    ? `<div style="flex:0.8;height:84%;">${renderFramedImageHtml(photoUrl, cleanTitle)}</div>`
     : '';
 
-  return `<section class="gs-slide" style="position:relative;display:flex;flex-direction:column;width:100%;aspect-ratio:16/9;background:${bg};color:${text};border-radius:14px;overflow:hidden;border:1px solid ${border};box-sizing:border-box;">
-    ${bgLayerHtml}
-    <div style="position:relative;z-index:1;display:flex;flex-direction:column;width:100%;height:100%;min-height:0;">
-      ${bodyInner}
-    </div>
+  return `<section class="gs-slide" style="position:relative;display:flex;align-items:center;width:100%;aspect-ratio:16/9;background:${DEMO_DARK_BG};border-radius:14px;overflow:hidden;box-sizing:border-box;padding:48px 34px 26px;gap:22px;">
+    ${spuBadge}
+    ${imageOnLeft ? `${imgFrameHtml}${textCardHtml}` : `${textCardHtml}${imgFrameHtml}`}
   </section>`;
 }
 
 export function buildStage6HtmlEmbedCode(
   data: Stage6SlidesData,
-  theme: SlideThemeConfig,
-  courseLabel: string,
+  _theme: SlideThemeConfig,
+  _courseLabel: string,
   singleSlideIndex?: number
 ): string {
+  const deckBg = {
+    url: data.designConfig?.backgroundImageUrl,
+    credit: data.designConfig?.backgroundImageCredit,
+    sourceUrl: data.designConfig?.backgroundImageSourceUrl,
+  };
+
+  // Ensure full-deck export always ends with the Image Sources slide
+  const hasSourcesSlide = data.slides.some((s) => s.slideRole === 'image-sources');
+  const fullSlides: SlideItem[] = hasSourcesSlide
+    ? data.slides
+    : [
+        ...data.slides,
+        {
+          id: 'auto-image-sources',
+          slideNumber: data.slides.length + 1,
+          slideRole: 'image-sources',
+          phase: 'Wrap-up & Q&A',
+          sectionTag: 'แหล่งที่มาของภาพ',
+          layout: 'hero-3cards',
+          title: 'แหล่งที่มาของภาพ',
+          bulletPoints: [],
+          visualCue: '',
+          speakerNotes: '',
+          durationMinutes: 1,
+          alignedSlo: '',
+        },
+      ];
+
   const targetSlides =
     typeof singleSlideIndex === 'number' && data.slides[singleSlideIndex]
       ? [data.slides[singleSlideIndex]]
-      : data.slides;
+      : fullSlides;
   const isDeck = targetSlides.length > 1;
-  const isDark = theme.presetId === 'premium-dark';
-  const deckBg = {
-    url: data.designConfig?.backgroundImageUrl,
-    overlayOpacity: data.designConfig?.backgroundOverlayOpacity,
-    overlayTone: data.designConfig?.backgroundOverlayTone,
-  };
+  const cleanTopic = sanitizeSlideTeachingTopic(data.topicTitle);
 
   const slidesMarkup = targetSlides
     .map((s, i) => {
-      const inner = renderSlideBodyForEmbed(
-        s,
-        theme,
-        courseLabel,
-        data.weekLabel,
-        data.slides.length,
-        deckBg
-      );
+      const inner = renderSlideBodyForEmbed(s, fullSlides, cleanTopic, deckBg, {
+        attributionSheetUrl: data.attributionSheetUrl,
+        assetFolderUrl: data.assetFolderUrl,
+      });
       return `<div class="gs-slide-wrap" data-idx="${i}" style="${isDeck && i !== 0 ? 'display:none;' : 'display:block;'}">${inner}</div>`;
     })
     .join('\n');
 
   const controlsMarkup = isDeck
-    ? `<div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;font-size:13px;color:${isDark ? '#E2E8F0' : '#334155'};">
+    ? `<div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;font-size:13px;color:#334155;">
       <button type="button" id="gs-prev" style="padding:6px 14px;border-radius:8px;border:1px solid #CBD5E1;background:#FFFFFF;color:#0F172A;font-family:'Kanit',sans-serif;font-weight:600;cursor:pointer;">← หน้าก่อนหน้า</button>
       <span id="gs-counter" style="font-weight:600;">สไลด์ที่ 1 / ${targetSlides.length}</span>
-      <button type="button" id="gs-next" style="padding:6px 14px;border-radius:8px;border:1px solid #0284C7;background:#0284C7;color:#FFFFFF;font-family:'Kanit',sans-serif;font-weight:600;cursor:pointer;">หน้าถัดไป →</button>
+      <button type="button" id="gs-next" style="padding:6px 14px;border-radius:8px;border:1px solid #1E3A8A;background:#1E3A8A;color:#FFFFFF;font-family:'Kanit',sans-serif;font-weight:600;cursor:pointer;">หน้าถัดไป →</button>
     </div>
     <script>
       (function(){
@@ -578,7 +776,7 @@ export function buildStage6HtmlEmbedCode(
     </script>`
     : '';
 
-  return `<!-- Google Sites Embed Code · ${escapeHtml(data.topicTitle)} (${escapeHtml(data.weekLabel)}) -->
+  return `<!-- Google Sites Embed Code · ${escapeHtml(cleanTopic)} -->
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Kanit:wght@300;400;500;600;700&display=swap" rel="stylesheet" />

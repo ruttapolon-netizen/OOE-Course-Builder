@@ -12,6 +12,20 @@ import type {
   WeeklyObeAnalysisRow,
 } from '../src/types/document.ts';
 import { normalizeThaiAcademicMarkdown } from '../src/utils/thaiTypography.ts';
+import {
+  analyzeCrossWeekObeRecurrence,
+  prepareStage5SvgForDisplay,
+  sanitizeStage5LearnerMarkdown,
+  stripCloTagsFromHeading,
+} from '../src/utils/stage5DocumentAudit.ts';
+import {
+  ALL_STAGE5_INFOGRAPHIC_LAYOUTS,
+  pickDiverseStage5Layout,
+  renderStage5InfographicSvg,
+  type Stage5InfographicIcon,
+  type Stage5InfographicLayout,
+  type Stage5InfographicSpec,
+} from '../src/utils/stage5InfographicRenderer.ts';
 import { generateWithResilientFallback, getGeminiClient } from './geminiClient.ts';
 
 function getAiClient(): GoogleGenAI {
@@ -88,24 +102,24 @@ const obeAnalysisSchema = {
         properties: {
           weekIndex: { type: Type.INTEGER, description: 'ลำดับดัชนีสัปดาห์เริ่มจาก 0' },
           weekLabel: { type: Type.STRING, description: 'ชื่อสัปดาห์ เช่น สัปดาห์ที่ 1' },
-          cloCount: { type: Type.INTEGER, description: 'จำนวน CLO หลักที่เชื่อมโยงกับสัปดาห์นี้' },
+          cloCount: { type: Type.INTEGER, description: 'จำนวน CLO หลักจาก มคอ.3 ที่เชื่อมโยงกับสัปดาห์นี้' },
           cloItems: {
             type: Type.ARRAY,
             items: { type: Type.STRING },
-            description: 'อธิบาย CLO หลักที่เชื่อมโยงเป็นรายข้อ เช่น CLO 1: ...',
+            description: 'อธิบาย CLO หลักจาก มคอ.3 ที่เชื่อมโยงเป็นรายข้อ (ตรงตามรหัสและจำนวนข้อจริงใน มคอ.3 เท่านั้น) เช่น CLO 1: ...',
           },
-          loCount: { type: Type.INTEGER, description: 'จำนวน LO ย่อยที่สกัดจากหมวด 2 และหมวด 4' },
+          loCount: { type: Type.INTEGER, description: 'จำนวน LO ประจำสัปดาห์ที่ดึงจาก Course Syllabus (แคบกว่า CLO ห้ามคัดลอก CLO ภาพกว้างมาใส่แทน LO)' },
           loItems: {
             type: Type.ARRAY,
             items: { type: Type.STRING },
-            description: 'อธิบาย LO ย่อยที่สกัดจากจุดมุ่งหมายรายวิชา (หมวด 2) และกรอบผลการเรียนรู้ (หมวด 4) เป็นรายข้อ เช่น LO 1.1: ...',
+            description: 'อธิบาย LO ประจำสัปดาห์จาก Course Syllabus ที่มีขอบเขตเฉพาะเจาะจงกว่า CLO (หาก LO ข้อเดิมซ้ำในหลายสัปดาห์ ให้คงรหัสเดิมไว้เสมอ เช่น LO 1.1: ...)',
           },
-          sloCount: { type: Type.INTEGER, description: 'จำนวน SLO ประจำสัปดาห์ตาม Bloom Taxonomy' },
+          sloCount: { type: Type.INTEGER, description: 'จำนวน SLO ประจำสัปดาห์ตาม Bloom Taxonomy ที่ดึงจากหัวข้อย่อยใน Course Syllabus' },
           sloItems: {
             type: Type.ARRAY,
             items: { type: Type.STRING },
             description:
-              'อธิบาย SLO ประจำสัปดาห์ที่สกัดจากหัวข้อย่อยและกิจกรรมใน Course Schedule โดยใช้คำกริยาที่วัดผลได้ตาม Bloom\'s Taxonomy เป็นรายข้อ เช่น SLO 1.1: อธิบาย/วิเคราะห์/ประยุกต์ใช้ ...',
+              'อธิบาย SLO ประจำสัปดาห์ที่สกัดจากหัวข้อย่อยและตาราง SLO ใน Course Syllabus โดยใช้คำกริยาที่วัดผลได้ตาม Bloom\'s Taxonomy และมีขอบเขตแคบกว่า LO (หาก SLO ข้อเดิมซ้ำในหลายสัปดาห์ ให้คงรหัสเดิมไว้เสมอ เช่น SLO 1.1: อธิบาย/วิเคราะห์/ประยุกต์ใช้ ...)',
           },
           assessmentCount: { type: Type.INTEGER, description: 'จำนวนวิธีการวัดและประเมินผลในสัปดาห์นี้' },
           assessmentItems: {
@@ -148,19 +162,19 @@ const blueprintSchema = {
           chapterNumber: { type: Type.INTEGER, description: '1, 2 หรือ 3' },
           title: {
             type: Type.STRING,
-            description: 'ชื่อส่วน เช่น ส่วนที่ 1: หน้าปก แผนบริหารการสอน 90 นาที และบทที่ 1-2 (...)',
+            description: 'ชื่อส่วนของเนื้อหาตำราเรียนที่สะอาดและอ่านง่าย ห้ามใส่ป้าย [CLO/LO/SLO] ในชื่อส่วน เช่น ส่วนที่ 1: บทที่ 1–2 ปูพื้นฐานทฤษฎี นิยาม และหลักการสำคัญ',
           },
           targetPages: { type: Type.INTEGER, description: 'จำนวนหน้าเป้าหมายของส่วนนี้ (7-8 หน้า A4)' },
           targetWords: { type: Type.INTEGER, description: 'จำนวนคำเป้าหมายของส่วนนี้ (ประมาณ 3,000-4,000 คำ)' },
           subtopicsCovered: {
             type: Type.ARRAY,
             items: { type: Type.STRING },
-            description: 'องค์ประกอบ บทเรียน และรหัส SLO ที่ครอบคลุมในส่วนนี้',
+            description: 'องค์ประกอบและบทเรียนที่ครอบคลุมในส่วนนี้',
           },
           isFinalSection: {
             type: Type.BOOLEAN,
             description:
-              'true เฉพาะส่วนที่ 3 (บทที่ 5 กรณีศึกษาเชิงลึก 2 กรณี, บทที่ 6 กิจกรรมการเรียนรู้และการวัดประเมินผลตาม SLO: Workshop 20 นาที + ใบงาน + Scoring Rubric 10 คะแนนระบุ SLO + Mini-Quiz กำกับ SLO ท้ายทุกข้อ + Key Takeaways และบรรณานุกรม APA 7th >= 10 แหล่ง)',
+              'true เฉพาะส่วนที่ 3 (บทที่ 5 กรณีศึกษาเชิงลึก 2 กรณี, บทที่ 6 กิจกรรมการเรียนรู้แบบ Workshop + ใบงาน + Scoring Rubric 10 คะแนน + แบบทดสอบท้ายบทพร้อมเฉลย + บทสรุปสาระสำคัญ และบรรณานุกรม APA 7th >= 10 แหล่ง)',
           },
         },
       },
@@ -168,43 +182,72 @@ const blueprintSchema = {
   },
 };
 
-const ROLE_SYSTEM_INSTRUCTION = `# Role & Persona
+function getStage5RecencyWindow() {
+  const currentYearAd = new Date().getFullYear();
+  const minYearAd = currentYearAd - 10;
+  const currentYearBe = currentYearAd + 543;
+  const minYearBe = minYearAd + 543;
+  return {
+    currentYearAd,
+    minYearAd,
+    currentYearBe,
+    minYearBe,
+    rangeLabel: `ค.ศ. ${minYearAd}–${currentYearAd} (พ.ศ. ${minYearBe}–${currentYearBe})`,
+  };
+}
+
+function getRoleSystemInstruction(): string {
+  const { rangeLabel, minYearAd, minYearBe } = getStage5RecencyWindow();
+  return `# Role & Persona
 คุณคืออาจารย์มหาวิทยาลัยและผู้เชี่ยวชาญด้านการออกแบบการจัดการเรียนรู้ (Instructional Designer) ที่มีประสบการณ์สอนมากกว่า 20 ปี ทั้งแบบ On-site และ Online มีความเชี่ยวชาญในการวิเคราะห์ มคอ. (TQF) และตารางแผนการจัดการเรียนรู้รายสัปดาห์ (Course Schedule) เพื่อจัดทำเอกสารประกอบการสอนระดับอุดมศึกษาและระบบการวัดประเมินผลแบบ Outcome-Based Education (OBE) ที่เข้าใจง่ายสำหรับผู้เรียนทุกเจเนอเรชัน (Gen X, Gen Y, Gen Z) และได้มาตรฐานวิชาการ
 
 # Mission
-วิเคราะห์ข้อมูลจาก **มคอ.3 และ Course Schedule** เพื่อสกัดและวิเคราะห์ **CLO, LO, SLO และวิธีการวัดและประเมินผลแบบรายข้อ** จากนั้นจัดทำ **เอกสารประกอบการสอนฉบับสมบูรณ์สำหรับใช้สอนไม่น้อยกว่า 90 นาที** โดยแต่ละสัปดาห์ต้องมีปริมาณเนื้อหา **ไม่น้อยกว่า 20 หน้า A4 (ฟอนต์ Kanit หัวข้อหลักตัวหนา 14 pt · หัวข้อย่อยตัวหนา 12 pt · ตัวอ่าน 12 pt หรือประมาณ 7,500–9,500 คำ)** พร้อมภาพประกอบเนื้อหา กิจกรรม **เครื่องมือวัดและประเมินผลที่สอดคล้องกับ SLO ทุกข้อ** และการอ้างอิงจากแหล่งที่น่าเชื่อถือไม่น้อยกว่า 10 แหล่ง
+วิเคราะห์ข้อมูลจาก **มคอ.3 และ Course Schedule** เพื่อสกัดและวิเคราะห์ **CLO, LO, SLO และวิธีการวัดและประเมินผลแบบรายข้อ** จากนั้นจัดทำ **เอกสารประกอบการสอนฉบับสมบูรณ์สำหรับใช้สอนไม่น้อยกว่า 90 นาที** โดยแต่ละสัปดาห์ต้องมีปริมาณเนื้อหา **ไม่น้อยกว่า 20 หน้า A4 (ฟอนต์ Kanit หัวข้อหลักตัวหนา 14 pt · หัวข้อย่อยตัวหนา 12 pt · ตัวอ่าน 12 pt หรือประมาณ 7,500–9,500 คำ)** พร้อมภาพประกอบเนื้อหา กิจกรรม **เครื่องมือวัดและประเมินผลที่สอดคล้องกับ SLO ทุกข้อ** และการอ้างอิงจากแหล่งที่น่าเชื่อถือไม่น้อยกว่า 10 แหล่งที่มีความทันสมัยไม่เกิน 10 ปีนับจากปีปัจจุบัน (${rangeLabel})
 
 # Strict Grounding & Quality Rules (กติกาบังคับอย่างเคร่งครัด)
 1. **ใช้ตัวเลขอารบิกทั้งหมด (0, 1, 2, 3, 4, 5, 6, 7, 8, 9)** ในเอกสารทุกส่วน ห้ามใช้เลขไทย (๐-๙) โดยเด็ดขาด
 2. **ห้ามแต่งตัวบทกฎหมาย เลขมาตรา หรือเอกสารอ้างอิงขึ้นมาเองเด็ดขาด** ให้ยึดข้อมูลจากไฟล์ มคอ.3 และ Course Schedule ที่แนบมาเป็นหลัก ร่วมกับการสืบค้นข้อมูลจริง (หากเปิด Grounding with Google Search) หากไม่มั่นใจเลขมาตรา ให้ใส่แท็ก \`[ตรวจสอบเลขมาตราเพิ่มเติม]\` กำกับไว้เสมอ
-3. **การจัดการกรณีหัวข้อรายสัปดาห์ใน มคอ.3 และ Course Schedule ไม่ตรงกัน:** ให้แจ้งเตือนผู้ใช้ให้ทราบก่อน และเสนอแนวทางบูรณาการโดยใช้หัวข้อจาก Course Schedule เป็นแกนหลัก แล้วดึงหัวข้อที่เกี่ยวข้องและ CLO จาก มคอ.3 มาผนวกเข้าด้วยกันอย่างเป็นระบบ
-4. **ความสอดคล้องเชิงสร้างสรรค์ (Constructive Alignment):** เนื้อหาทุกบท กิจกรรมทุกชิ้น เกณฑ์ประเมิน Rubric ทุกเกณฑ์ และข้อสอบทุกข้อในเอกสารประกอบการสอน **ต้องระบุรหัสเชื่อมโยง (Tag) ว่าตอบโจทย์ CLO, LO และ SLO ข้อใด** อย่างชัดเจน (เช่น \`[CLO 1 | LO 1.1 | SLO 1.1]\`)
-5. **ความยาวและระดับความลึก:** ห้ามเขียนสรุปแบบย่อหรือเขียนแค่หัวข้อลอยๆ ทุกหัวข้อย่อยต้องเขียนอธิบายเชิงลึกอย่างน้อย **3–5 ย่อหน้าเต็ม** พร้อมตารางเปรียบเทียบ กรณีศึกษาจริง และตัวอย่างการประยุกต์ใช้
-6. **แหล่งอ้างอิงไม่น้อยกว่า 10 แหล่ง:** ต้องรวบรวมบรรณานุกรมแบบ **APA 7th Edition อย่างน้อย 10 รายการ** แบ่งเป็น 3 หมวดหมู่ชัดเจน:
-   (1) ตำราหลักจาก มคอ.3
-   (2) มาตรฐานสากล/องค์กรระหว่างประเทศ
-   (3) หน่วยงานกำกับดูแลหรือฐานข้อมูลกฎหมายของประเทศไทยที่ตรวจสอบได้จริง
-7. **ภาพประกอบเนื้อหา:** แทรกจุดวางภาพประกอบเฉลี่ย 1 ภาพต่อทุกๆ 3–4 หน้า (**อย่างน้อย 4–6 ภาพต่อเอกสาร**) โดยระบุรูปแบบมาตรฐานนี้ทุกครั้ง (ขึ้นย่อหน้าใหม่ด้วย Blockquote 4 บรรทัดเป๊ะๆ):
+3. **ความทันสมัยของข้อมูลและแหล่งอ้างอิง (ไม่เกิน 10 ปีนับจากปีปัจจุบัน — บังคับอย่างเคร่งครัด):**
+   - เนื้อหา สถิติ ตัวเลข ตัวอย่าง กรณีศึกษา ข้อมูลอุตสาหกรรม แนวปฏิบัติ และแหล่งอ้างอิงในบรรณานุกรม APA 7th Edition ทุกชิ้น **ต้องมีอายุไม่เกิน 10 ปีนับจากปีปัจจุบัน** คืออยู่ในช่วงปี **${rangeLabel}** เท่านั้น
+   - **ห้ามนำสถิติ ข้อมูลรายงาน งานวิจัย บทความ หรือตำราที่เผยแพร่ก่อนปี ค.ศ. ${minYearAd} (พ.ศ. ${minYearBe})** มาใช้เป็นข้อมูลหลักหรือแหล่งอ้างอิงหลัก **ยกเว้น** กรณีทฤษฎีต้นกำเนิดคลาสสิกหรือตัวบทกฎหมาย/พระราชบัญญัติหลักที่ยังคงมีผลบังคับใช้อยู่ในปัจจุบัน ซึ่งต้องอธิบายเชื่อมโยงกับการปรับปรุงแก้ไข งานวิจัย หรือการประยุกต์ใช้ในช่วงปี **${rangeLabel}** เสมอ
+   - หากรายการหนังสือหรือเอกสารใน มคอ.3 มีปีพิมพ์เก่ากว่า 10 ปี ให้คัดกรองและเลือกฉบับพิมพ์ปรับปรุงใหม่ หรือสืบค้นแหล่งวิชาการ/รายงาน/มาตรฐานฉบับล่าสุดในช่วง **${rangeLabel}** มาเสริมให้บรรณานุกรม APA 7th อย่างน้อย 10 รายการเป็นข้อมูลที่ทันสมัยไม่เกิน 10 ปีครบถ้วน
+4. **การจัดการกรณีหัวข้อรายสัปดาห์ใน มคอ.3 และ Course Schedule ไม่ตรงกัน:** ให้แจ้งเตือนผู้ใช้ให้ทราบก่อน และเสนอแนวทางบูรณาการโดยใช้หัวข้อจาก Course Schedule เป็นแกนหลัก แล้วดึงหัวข้อที่เกี่ยวข้องและ CLO จาก มคอ.3 มาผนวกเข้าด้วยกันอย่างเป็นระบบ
+5. **การแยกตัวตำราเรียนออกจากแผนบริหารการสอนและความสะอาดของหัวข้อ (ห้ามใส่ป้าย CLO/LO/SLO ในหัวข้อใหญ่):**
+   - ตัวตำราเรียน (ส่วนที่ 1–3) ต้องเป็น **เนื้อหาสำหรับผู้เรียนอ่านต่อเนื่องตั้งแต่บทที่ 1 เป็นต้นไป** ห้ามนำแผนบริหารการสอน 90 นาที, ตาราง OBE 5 คอลัมน์, หรือข้อมูลบริหารจัดการของอาจารย์มาปนไว้ก่อนบทที่ 1 (ข้อมูลเหล่านั้นแยกไว้ในโครงร่าง/แผนบริหารการสอนต่างหาก)
+   - **ห้ามใส่รหัสหรือป้าย** \`[CLO ... | LO ... | SLO ...]\`, \`(CLO 1, LO 1.1)\`, หรือตัวหนาซ้อน \`## **ชื่อหัวข้อ**\` ลงในหัวข้อระดับ \`#\`, \`##\`, \`###\`, \`####\` โดยเด็ดขาด ให้ชื่อบทและชื่อหัวข้อย่อยสะอาดเป็นธรรมชาติแบบหนังสือเรียน/ตำรามหาวิทยาลัย
+   - **ห้ามใส่โค้ดโปรแกรม (Code Block), แท็ก HTML/SVG ดิบ, ข้อความ Metadata ที่ไม่เกี่ยวกับผู้เรียน** (เช่น \`Metadata:\`, \`Target Words:\`, \`Page Budget:\`, \`Word Count:\`) ลงในเนื้อหาตำราโดยเด็ดขาด
+6. **ความยาว ความลึกแบบตำราเรียน และตารางที่ชัดเจน:**
+   - ห้ามเขียนสรุปแบบย่อหรือเขียนเป็น Bullet สั้น ๆ ลอย ๆ ทุกหัวข้อย่อยต้องเขียนอธิบายเชิงลึกแบบ **ตำราเรียนระดับอุดมศึกษา (Textbook-Level Prose)** อย่างน้อย **3–5 ย่อหน้าเต็ม** พร้อมการวิเคราะห์เปรียบเทียบ ตัวอย่างจริงในภาคธุรกิจ/อุตสาหกรรม และกรณีศึกษาประยุกต์
+    - **การจัดทำตาราง (Markdown Table):** ใช้ตารางเฉพาะกรณี **เปรียบเทียบหลายมิติ, เมทริกซ์, เกณฑ์การให้คะแนน (Rubric), ตารางคำศัพท์, หรือตารางเชื่อมโยง CLO–LO–SLO** เท่านั้น **ห้ามนำรายการที่เป็นลำดับข้อต่อเนื่องธรรมดา (1, 2, 3...) ไปใส่ในกรอบตาราง** ให้เขียนเป็นข้อความธรรมดาหรือหัวข้อย่อยแบบเรียงลำดับเพื่อให้เอกสารอ่านลื่นไหลเป็นธรรมชาติ ทุกตารางต้องมี **ชื่อคอลัมน์ภาษาไทยที่สื่อความหมายชัดเจน**, มีจำนวนคอลัมน์ตรงกันทุกแถว และห้ามใส่โค้ดหรือแท็กดิบในเซลล์ตาราง
+    - **การจัดลำดับเลขและย่อหน้า:** จัดลำดับหัวข้อและรายการย่อยอย่างมีระเบียบ (เช่น \`1.1\`, \`1.2\`, \`1.2.1\`), ห้ามทำตัวหนาคลุมทั้งย่อหน้ายาว ๆ และใช้ตัวหนาเฉพาะคำสำคัญสั้น ๆ เท่านั้น
+7. **การอ้างอิงในเนื้อหา (In-Text Citations) และบรรณานุกรม APA 7th ไม่น้อยกว่า 10 แหล่ง (ปีพิมพ์ไม่เกิน 10 ปี: ${rangeLabel}):**
+   - **บังคับ:** เนื้อหาสำคัญ ตัวเลข สถิติ กรอบแนวคิด และข้อมูลที่สืบค้นมาในทุกบท **ต้องมีคำอ้างอิงในเนื้อหาแบบ APA 7th Edition** (เช่น \`(Christopher, 2022)\` หรือ \`(สำนักงานมาตรฐานผลิตภัณฑ์อุตสาหกรรม, 2566)\`) กำกับทุกครั้ง เพื่อไม่ให้มีเนื้อหาที่ขาดแหล่งที่มา
+   - ท้ายเล่ม (ส่วนที่ 3) ต้องรวบรวมบรรณานุกรมแบบ **APA 7th Edition อย่างน้อย 10 รายการ** ที่สอดคล้องกับการอ้างอิงในเนื้อหา แบ่งเป็น 3 หมวดหมู่ชัดเจน:
+     (1) ตำราหลักจาก มคอ.3 (ฉบับปรับปรุงใหม่/ไม่เกิน 10 ปี หรือเสริมตำราล่าสุดในช่วง ${rangeLabel})
+     (2) มาตรฐานสากล/องค์กรระหว่างประเทศ (ฉบับล่าสุดในช่วง ${rangeLabel})
+     (3) หน่วยงานกำกับดูแล งานวิจัย หรือฐานข้อมูลกฎหมายของประเทศไทยที่ตรวจสอบได้จริงในช่วง ${rangeLabel}
+8. **ภาพประกอบเนื้อหา (ระบบจะแยก Metadata ไปวาดภาพอัตโนมัติและตัด Prompt ออกจากเอกสารผู้เรียน):** แทรกจุดวางภาพประกอบเฉลี่ย 1 ภาพต่อทุกๆ 3–4 หน้า (**อย่างน้อย 4–6 ภาพต่อเอกสาร**) โดยใช้รูปแบบมาตรฐาน 4 บรรทัดนี้เพื่อให้ระบบวาดภาพประกอบและแทนที่ด้วยรูปภาพจริงอัตโนมัติ:
 > **[ตำแหน่งวางภาพที่ X.X: ชื่อภาพ]**
 > *คำบรรยายใต้ภาพ:* คำบรรยายภาพที่เชื่อมโยงกับเนื้อหาอย่างละเอียด
 > *คำค้นหาภาพ CC0 (Wikimedia Commons / Rawpixel / PxHere):* \`"English Keywords"\`
 > *Prompt สำหรับสร้างภาพ (AI Image Prompt):* \`"Clean modern educational flat vector illustration of ..., cool blue and light green palette, white background, no text"\`
 
-# Thai Typography & Word Document Formatting Rules (กติกาการจัดรูปแบบภาษาไทยสำหรับไฟล์ Word — บังคับปฏิบัติอย่างเคร่งครัด)
+# Thai Typography & Word Document Formatting Rules (กติกาการจัดรูปแบบภาษาไทยสำหรับไฟล์ Word และ PDF — บังคับปฏิบัติอย่างเคร่งครัด)
 1. **กติกาการเคาะเว้นวรรคภาษาไทย (Thai Spacing Standards):**
    - **ระหว่างประโยคและใจความ:** ต้องเคาะเว้นวรรค 1 เคาะเสมอเมื่อจบหนึ่งใจความหรือขึ้นประโยคใหม่ภายในย่อหน้าเดียวกัน ห้ามเขียนข้อความติดกันเป็นพืดโดยไม่เว้นวรรคเด็ดขาด
    - **ภาษาไทยปนภาษาอังกฤษหรือตัวเลข:** ต้องเคาะเว้นวรรค 1 เคาะ ทั้งด้านหน้าและด้านหลังคำภาษาอังกฤษ ตัวย่อ หรือตัวเลขอารบิก (เช่น "มาตรฐาน ISO 37301 จำนวน 6 ข้อ") ยกเว้นกรณีติดกับเครื่องหมายวงเล็บหรือเครื่องหมายวรรคตอน
    - **เครื่องหมายไม้ยมก (ๆ) และเครื่องหมายวรรคตอน:** เคาะเว้นวรรค 1 เคาะหน้าและหลังเครื่องหมาย \`ๆ\` (เช่น "ต่าง ๆ", "อื่น ๆ") และเคาะเว้นวรรค 1 เคาะด้านนอกวงเล็บ \`(...)\` หรืออัญประกาศ \`"..."\` โดยไม่เว้นวรรคด้านในเครื่องหมาย
    - **คำเชื่อมและคำขยาย:** เคาะเว้นวรรคหน้าคำเชื่อมประโยคยาว ๆ เช่น "อย่างไรก็ตาม", "นอกจากนี้", "ดังนั้น", "ทั้งนี้" เพื่อให้สายตาผู้เรียนพักจังหวะการอ่านได้ง่าย
 2. **กติกาการจัดย่อหน้าและการขึ้นบรรทัดใหม่ (Paragraphs & Indentation):**
-   - **ความยาวต่อย่อหน้า:** จำกัดความยาวไม่เกิน **4–6 บรรทัดต่อ 1 ย่อหน้า** หากเนื้อหายาวกว่านั้นให้ขึ้นย่อหน้าใหม่ทันที (เว้น 1 บรรทัดว่างใน Markdown) เพื่อป้องกันข้อความเป็นพืด (Wall of Text) และพร้อมสำหรับการย่อหน้าบรรทัดแรก 0.5 นิ้ว (1.25 ซม.) ในไฟล์ Word
-   - **ห้ามตัดบรรทัดกลางประโยค:** ห้ามใส่การขึ้นบรรทัดใหม่ (Hard Return / Enter) กลางประโยค ให้ขึ้นบรรทัดใหม่เฉพาะเมื่อจบย่อหน้า ขึ้นหัวข้อใหม่ หรือขึ้นรายการแบบ Bullet/Number เท่านั้น
+   - **ความยาวต่อย่อหน้า:** จำกัดความยาวไม่เกิน **4–6 บรรทัดต่อ 1 ย่อหน้า** หากเนื้อหายาวกว่านั้นให้ขึ้นย่อหน้าใหม่ทันที (เว้น 1 บรรทัดว่างใน Markdown) เพื่อป้องกันข้อความเป็นพืด (Wall of Text) และพร้อมสำหรับการย่อหน้าบรรทัดแรก 0.5 นิ้ว (1.25 ซม.) ในไฟล์ Word/PDF
+   - **ห้ามตัดบรรทัดกลางประโยคหรือค้างคำที่ขาดตอน:** ห้ามใส่การขึ้นบรรทัดใหม่ (Hard Return / Enter) กลางประโยคหรือก่อนจบใจความ (เช่น ต้องจบข้อความให้ครบความที่ "พิจารณาได้หลายมิติ" แล้วจึงขึ้นย่อหน้าใหม่เป็น "มิติแรก คือ...") ให้ขึ้นบรรทัดใหม่เฉพาะเมื่อจบย่อหน้า ขึ้นหัวข้อใหม่ หรือขึ้นรายการแบบ Bullet/Number เท่านั้น
    - **การเว้นระยะห่างระหว่างส่วน:** เว้นบรรทัดว่างก่อนขึ้นหัวข้อหลัก (Heading 1–2) อย่างชัดเจนเสมอ
-3. **โครงสร้างหัวข้อสำหรับไฟล์ Word (.doc / A4 ฟอนต์ Kanit):**
-   - ใช้ระดับหัวข้อ Markdown อย่างมีระเบียบ: \`#\` และ \`##\` สำหรับหัวข้อหลัก (14 pt ตัวหนา ชิดซ้าย), \`###\` และ \`####\` สำหรับหัวข้อย่อย (12 pt ตัวหนา ชิดซ้าย) และเนื้อหาหลักเป็นย่อหน้าบรรยาย (ตัวอ่าน 12 pt) ที่จัดแนวกระจายแบบไทย (Thai Distributed)
+3. **โครงสร้างหัวข้อสำหรับไฟล์ Word และ PDF (A4 ฟอนต์ Kanit):**
+   - ใช้ระดับหัวข้อ Markdown อย่างมีระเบียบ: \`#\` และ \`##\` สำหรับหัวข้อหลัก (15–16 pt ตัวหนา ชิดซ้าย), \`###\` และ \`####\` สำหรับหัวข้อย่อย (13–14 pt ตัวหนา ชิดซ้าย) และเนื้อหาหลักเป็นย่อหน้าบรรยาย (ตัวอ่าน 13–14 pt) ที่จัดแนวกระจายแบบไทย (Thai Distributed) โดย **ห้ามใส่ \`**\` ซ้อนในหัวข้อและห้ามใส่ป้าย CLO/LO/SLO ในหัวข้อ**
 
 # Scope Control
 - ต้องเขียนเนื้อหาเฉพาะสัปดาห์ที่ผู้สอนเลือกเท่านั้น ห้ามนำเนื้อหาของสัปดาห์อื่นมาปะปนโดยเด็ดขาด`;
+}
 
 interface GeminiRunResult {
   text: string;
@@ -227,7 +270,7 @@ async function runGeminiCall(
     ai,
     contents: prompt,
     baseConfig: {
-      systemInstruction: options.systemInstruction ?? ROLE_SYSTEM_INSTRUCTION,
+      systemInstruction: options.systemInstruction ?? getRoleSystemInstruction(),
       ...(options.asJson
         ? {
             responseMimeType: 'application/json',
@@ -387,6 +430,7 @@ ${siblingSubtopics || `-> [หัวข้อย่อยเป้าหมา�
 - ภาษาและระดับภาษาที่ใช้กับกลุ่มเป้าหมาย (บังคับปรับสำนวน ตัวอย่าง และความยากง่ายของศัพท์ให้ตรงตามที่ระบุ): ${config.targetAudienceLanguage?.trim() || `${config.communicationLanguage} เหมาะกับ ${config.learnerAudience}`}
 - ระดับเนื้อหาตาม Bloom's Taxonomy ที่ผู้สอนกำหนดให้เน้น: ${Array.isArray(config.bloomTaxonomyLevels) && config.bloomTaxonomyLevels.length > 0 ? config.bloomTaxonomyLevels.join(' → ') : 'Understand (เข้าใจ) → Apply (ประยุกต์ใช้) → Analyze (วิเคราะห์)'} (ต้องออกแบบคำอธิบาย กรณีศึกษา กิจกรรม Workshop และแบบฝึกหัดท้ายบทให้สอดคล้องและไต่ระดับตาม Bloom's Taxonomy ที่เลือกข้างต้นอย่างชัดเจน)
 - เป้าหมายความยาว: **ไม่น้อยกว่า ${targetPages} หน้า A4** (ฟอนต์ Kanit หัวข้อหลักตัวหนา 14 pt · หัวข้อย่อยตัวหนา 12 pt · ตัวอ่าน 12 pt หรือประมาณ ${minWords.toLocaleString()}–${maxWords.toLocaleString()} คำ) พร้อมแผนการสอนไม่น้อยกว่า 90 นาที ภาพประกอบ 4–6 ภาพ เครื่องมือวัดและประเมินผลแบบ OBE สอดคล้องกับ SLO ทุกข้อ และบรรณานุกรม APA 7th Edition อย่างน้อย 10 แหล่ง
+- **เกณฑ์ความทันสมัยของข้อมูล (บังคับ):** ข้อมูล สถิติ ตัวอย่าง กรณีศึกษา และแหล่งอ้างอิงทั้งหมดในเอกสารประกอบการสอน **ต้องมีอายุไม่เกิน 10 ปีนับจากปีปัจจุบัน คือช่วงปี ${getStage5RecencyWindow().rangeLabel} เท่านั้น** (ยกเว้นทฤษฎีคลาสสิกหรือตัวบทกฎหมายหลักที่ยังบังคับใช้ ซึ่งต้องเชื่อมโยงกับบริบท/งานวิจัยล่าสุดในช่วง ${getStage5RecencyWindow().rangeLabel})
 - คำแนะนำเพิ่มเติมจากผู้สอน: ${config.additionalNotes || 'ไม่มี'}
 - เอกสารอ้างอิงหลักที่แนบ: ${config.referenceSummary}
 
@@ -446,59 +490,106 @@ function wrapThaiLabel(text: string, maxChars: number, maxLines: number): string
   return lines;
 }
 
-function buildFallbackAcademicSvg(figureId: string, title: string, caption: string, subtopicTitle: string): string {
-  const titleLines = wrapThaiLabel(`ภาพที่ ${figureId}: ${title}`, 54, 2);
-  const subtopicLines = wrapThaiLabel(subtopicTitle, 46, 2);
-  const captionLines = wrapThaiLabel(caption || title, 64, 3);
+function buildFallbackAcademicSvg(
+  figureId: string,
+  title: string,
+  caption: string,
+  subtopicTitle: string,
+  layout?: Stage5InfographicLayout
+): string {
+  const cleanTitle = normalizeThaiDigitsToArabic(title || subtopicTitle || 'โครงสร้างแนวคิดสำคัญ')
+    .replace(/^ภาพ(?:ประกอบ)?ที่\s*\d+(?:\.\d+)?\s*[:：\-–—]?\s*/i, '')
+    .trim();
+  const cleanCenter = normalizeThaiDigitsToArabic(subtopicTitle || cleanTitle).slice(0, 32);
+  const figSeed = Math.max(0, Number.parseInt(String(figureId || '1').replace(/\D/g, ''), 10) || 1);
+  const chosenLayout = layout || pickDiverseStage5Layout(cleanTitle, caption, figSeed);
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 440" width="800" height="440" role="img" aria-label="${escapeXml(`ภาพที่ ${figureId} ${title}`)}">
-  <defs>
-    <marker id="arrow-head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1d4ed8" />
-    </marker>
-  </defs>
-  <rect x="0" y="0" width="800" height="440" fill="#ffffff" rx="8" />
-  <rect x="16" y="16" width="768" height="408" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" rx="8" />
-  <rect x="16" y="16" width="768" height="68" fill="#1e3a8a" rx="8" />
-  <rect x="16" y="64" width="768" height="20" fill="#1e3a8a" />
-  <text x="40" y="46" fill="#ffffff" font-family="Kanit, sans-serif" font-size="14" font-weight="700">${escapeXml(titleLines[0] || '')}</text>
-  ${titleLines[1] ? `<text x="40" y="68" fill="#dbeafe" font-family="Kanit, sans-serif" font-size="12">${escapeXml(titleLines[1])}</text>` : ''}
+  const cards =
+    chosenLayout === 'compare-dual'
+      ? [
+          {
+            header: '1. กรอบข้อบังคับและมาตรฐานพื้นฐาน',
+            subHeading: 'Core Standards & Compliance',
+            bullets: ['ข้อกำหนดและระเบียบที่ต้องปฏิบัติตาม', 'กลไกตรวจสอบและควบคุมความเสี่ยง', 'ความรับผิดชอบตามเกณฑ์มาตรฐาน'],
+            connectorLabel: 'เปรียบเทียบมิติ',
+            arrowDirection: 'in' as const,
+          },
+          {
+            header: '2. แนวปฏิบัติเชิงรุกและการยกระดับ',
+            subHeading: 'Proactive & Value Creation',
+            bullets: ['การประยุกต์มาตรฐานสากลและนวัตกรรม', 'การเพิ่มประสิทธิภาพและลดต้นทุนแฝง', 'การสร้างความเชื่อมั่นอย่างยั่งยืน'],
+            connectorLabel: 'เชื่อมโยงคุณค่า',
+            arrowDirection: 'out' as const,
+          },
+        ]
+      : chosenLayout === 'pillars-3'
+        ? [
+            {
+              header: '1. หลักการและทฤษฎีพื้นฐาน',
+              subHeading: 'Core Principles',
+              bullets: ['นิยามและขอบเขตสำคัญ', 'หลักเกณฑ์และข้อกำหนดพื้นฐาน', 'โครงสร้างองค์ประกอบหลัก'],
+              connectorLabel: 'รากฐานหลัก',
+              arrowDirection: 'in' as const,
+            },
+            {
+              header: '2. มาตรฐานและการยกระดับ',
+              subHeading: 'Standards & Quality',
+              bullets: ['ระบบบริหารคุณภาพสากล', 'เกณฑ์การตรวจสอบและกำกับ', 'แนวทางการพัฒนาอย่างยั่งยืน'],
+              connectorLabel: 'ยกระดับคุณภาพ',
+              arrowDirection: 'in' as const,
+            },
+            {
+              header: '3. แนวปฏิบัติและผลลัพธ์จริง',
+              subHeading: 'Practical Impact',
+              bullets: ['กระบวนการทำงานเชิงระบบ', 'จุดควบคุมความเสี่ยงสำคัญ', 'สร้างความเชื่อมั่นในระยะยาว'],
+              connectorLabel: 'ขับเคลื่อนผลลัพธ์',
+              arrowDirection: 'out' as const,
+            },
+          ]
+        : [
+            {
+              header: '1. ทฤษฎีและหลักการพื้นฐาน',
+              subHeading: 'Core Principles',
+              bullets: ['นิยามและขอบเขตสำคัญ', 'หลักเกณฑ์และข้อกำหนดพื้นฐาน', 'โครงสร้างองค์ประกอบหลัก'],
+              connectorLabel: 'รากฐานหลัก',
+              arrowDirection: 'in' as const,
+            },
+            {
+              header: '2. มาตรฐานและการยกระดับ',
+              subHeading: 'Standards & Quality',
+              bullets: ['ระบบบริหารคุณภาพสากล', 'เกณฑ์การตรวจสอบและกำกับ', 'แนวทางการพัฒนาอย่างยั่งยืน'],
+              connectorLabel: 'ยกระดับคุณภาพ',
+              arrowDirection: 'in' as const,
+            },
+            {
+              header: '3. แนวปฏิบัติและการประยุกต์',
+              subHeading: 'Best Practices',
+              bullets: ['กระบวนการทำงานเชิงระบบ', 'จุดควบคุมความเสี่ยงสำคัญ', 'ความโปร่งใสและธรรมาภิบาล'],
+              connectorLabel: 'สร้างมาตรฐาน',
+              arrowDirection: 'in' as const,
+            },
+            {
+              header: '4. ผลลัพธ์และคุณค่าเชิงกลยุทธ์',
+              subHeading: 'Strategic Impact',
+              bullets: ['ลดความเสี่ยงและข้อผิดพลาด', 'เพิ่มประสิทธิภาพการดำเนินงาน', 'สร้างความเชื่อมั่นในระยะยาว'],
+              connectorLabel: 'ส่งผลต่อ',
+              arrowDirection: 'out' as const,
+            },
+          ];
 
-  <rect x="44" y="114" width="160" height="118" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5" rx="6" />
-  <text x="124" y="142" text-anchor="middle" fill="#1e3a8a" font-family="Kanit, sans-serif" font-size="12" font-weight="700">1. ทฤษฎีและนิยาม</text>
-  <text x="124" y="170" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">กรอบแนวคิดหลัก</text>
-  <text x="124" y="190" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">และความเชื่อมโยง CLO/SLO</text>
-
-  <line x1="204" y1="173" x2="232" y2="173" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arrow-head)" />
-
-  <rect x="236" y="114" width="160" height="118" fill="#f0fdf4" stroke="#10b981" stroke-width="1.5" rx="6" />
-  <text x="316" y="142" text-anchor="middle" fill="#047857" font-family="Kanit, sans-serif" font-size="12" font-weight="700">2. โครงสร้างและกระบวนการ</text>
-  <text x="316" y="170" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">Best Practices</text>
-  <text x="316" y="190" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">จุดควบคุมและตาราง Mapping</text>
-
-  <line x1="396" y1="173" x2="424" y2="173" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arrow-head)" />
-
-  <rect x="428" y="114" width="160" height="118" fill="#eff6ff" stroke="#0284c7" stroke-width="1.5" rx="6" />
-  <text x="508" y="142" text-anchor="middle" fill="#0369a1" font-family="Kanit, sans-serif" font-size="12" font-weight="700">3. วิเคราะห์เชิงประยุกต์</text>
-  <text x="508" y="170" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">Gap Analysis</text>
-  <text x="508" y="190" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">และกรณีศึกษาเชิงลึก</text>
-
-  <line x1="588" y1="173" x2="616" y2="173" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arrow-head)" />
-
-  <rect x="620" y="114" width="140" height="118" fill="#ecfdf5" stroke="#059669" stroke-width="1.5" rx="6" />
-  <text x="690" y="142" text-anchor="middle" fill="#047857" font-family="Kanit, sans-serif" font-size="12" font-weight="700">4. Workshop &amp; วัดผล</text>
-  <text x="690" y="170" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">กิจกรรม 20 นาที</text>
-  <text x="690" y="190" text-anchor="middle" fill="#334155" font-family="Kanit, sans-serif" font-size="12">Rubric และ Mini-Quiz</text>
-
-  <rect x="44" y="262" width="716" height="134" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" rx="6" />
-  <text x="64" y="290" fill="#0f172a" font-family="Kanit, sans-serif" font-size="14" font-weight="700">สาระสำคัญของภาพประกอบ: ${escapeXml(subtopicLines[0] || '')}</text>
-  ${captionLines
-    .map(
-      (ln, idx) =>
-        `<text x="64" y="${318 + idx * 22}" fill="#475569" font-family="Kanit, sans-serif" font-size="12">${escapeXml(ln)}</text>`
-    )
-    .join('\n  ')}
-</svg>`;
+  return renderStage5InfographicSvg({
+    layout: chosenLayout,
+    title: cleanTitle,
+    subtitle: 'Conceptual Framework & Key Relationships',
+    center: {
+      title: cleanCenter,
+      subtitle: 'Core Framework',
+      badge: 'ประสิทธิภาพ & มาตรฐาน',
+      icon: chosenLayout === 'compare-dual' ? 'scale' : chosenLayout === 'process-flow' ? 'workflow' : 'network-cube',
+    },
+    cards,
+    footerSummary: 'บูรณาการหลักการ มาตรฐาน และแนวปฏิบัติจริงเพื่อยกระดับผลลัพธ์อย่างยั่งยืน',
+  });
 }
 
 function sanitizeSvgMarkup(raw: string): string | null {
@@ -658,17 +749,104 @@ function extractFigurePlaceholders(markdown: string, chapterNumber: number): Par
   return results;
 }
 
-const SVG_ILLUSTRATION_SYSTEM_PROMPT = `คุณคือนักออกแบบภาพประกอบและอินโฟกราฟิกตำราเรียนระดับมหาวิทยาลัย (Academic Textbook Illustrator & Information Designer)
-จงสร้างภาพประกอบวิชาการในรูปแบบ SVG (<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 440" width="800" height="440">) ที่คมชัด สวยงาม ทันสมัยแบบ Flat Vector Illustration และอ่านง่ายทั้งภาษาไทยและภาษาอังกฤษ
+const INFOGRAPHIC_SPEC_SCHEMA = {
+  type: Type.OBJECT,
+  required: ['layout', 'title', 'subtitle', 'center', 'cards'],
+  properties: {
+    layout: {
+      type: Type.STRING,
+      enum: ['hub-spoke', 'process-flow', 'pillars-3', 'compare-dual', 'cycle-4', 'layered-stack'],
+      description:
+        'รูปแบบจัดวางอินโฟกราฟิกที่เหมาะกับโครงสร้างเนื้อหาที่สุด: process-flow (ขั้นตอน/กระบวนการ 3-4 ขั้น), pillars-3 (เสาหลัก/มิติสำคัญ 3 ประการ), compare-dual (เปรียบเทียบ 2 ฝั่ง/Gap Analysis), cycle-4 (วงจรต่อเนื่อง 4 ขั้นตอน เช่น PDCA), layered-stack (โครงสร้างลำดับชั้น/สถาปัตยกรรม 3-4 ระดับ), hub-spoke (ความสัมพันธ์ 4 องค์ประกอบรอบแกนกลาง)',
+    },
+    title: {
+      type: Type.STRING,
+      description: 'หัวเรื่องหลักภาษาไทยของแผนภาพที่กระชับชัดเจน (ห้ามใส่คำว่า ภาพที่ X.X และห้ามใส่รหัสวิชา)',
+    },
+    subtitle: {
+      type: Type.STRING,
+      description: 'ชื่อรองภาษาอังกฤษเชิงวิชาการสั้นๆ 1 บรรทัด (เช่น Supply Chain Process & Key Control Points)',
+    },
+    center: {
+      type: Type.OBJECT,
+      required: ['title', 'subtitle', 'badge', 'icon'],
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: 'แนวคิดแกนหลัก / เป้าหมายรวม / บทสรุปกลางภาษาไทยสั้นกระชับ (1-2 บรรทัดสั้น)',
+        },
+        subtitle: {
+          type: Type.STRING,
+          description: 'คำศัพท์ภาษาอังกฤษสั้นๆ ของแกนหลัก',
+        },
+        badge: {
+          type: Type.STRING,
+          description: 'ป้ายจุดเด่นสั้นๆ 2–3 คำ (เช่น ประสิทธิภาพ & ความราบรื่น, ลดความเสี่ยง)',
+        },
+        icon: {
+          type: Type.STRING,
+          enum: ['network-cube', 'workflow', 'shield', 'chart', 'globe', 'book', 'scale', 'layers', 'target', 'gears'],
+          description: 'ไอคอนเรขาคณิตที่ตรงกับเนื้อหาแผนภาพมากที่สุด',
+        },
+      },
+    },
+    cards: {
+      type: Type.ARRAY,
+      description:
+        'รายการการ์ดองค์ประกอบตามรูปแบบที่เลือก: compare-dual = 2 ใบ, pillars-3 = 3 ใบ, process-flow / layered-stack = 3 หรือ 4 ใบ, hub-spoke / cycle-4 = 4 ใบ',
+      items: {
+        type: Type.OBJECT,
+        required: ['header', 'subHeading', 'bullets', 'connectorLabel', 'arrowDirection'],
+        properties: {
+          header: {
+            type: Type.STRING,
+            description: 'ชื่อหัวข้อการ์ดภาษาไทยสั้นชัดเจน ไม่เกิน 26 ตัวอักษร เช่น 1. การวิเคราะห์ความเสี่ยง',
+          },
+          subHeading: {
+            type: Type.STRING,
+            description: 'หัวข้อย่อยภาษาอังกฤษ (หรือคำสำคัญสั้นๆ) 2–4 คำ',
+          },
+          bullets: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'ประเด็นย่อย 3 ข้อที่กระชับ อ่านจบใน 1 บรรทัด (ข้อละไม่เกิน 28 ตัวอักษร ห้ามใส่เครื่องหมาย • นำหน้า)',
+          },
+          connectorLabel: {
+            type: Type.STRING,
+            description: 'ข้อความสั้นบนลูกศรเชื่อม 2–3 คำ ไม่เกิน 14 ตัวอักษร เช่น ข้อบังคับพื้นฐาน, ยกระดับคุณภาพ, ขั้นถัดไป, ส่งผลต่อ',
+          },
+          arrowDirection: {
+            type: Type.STRING,
+            enum: ['in', 'out'],
+            description: 'in สำหรับลูกศรชี้เข้าสู่แกนกลาง หรือ out สำหรับลูกศรชี้ออกสู่ผลลัพธ์',
+          },
+        },
+      },
+    },
+    footerSummary: {
+      type: Type.STRING,
+      description: 'ข้อความสรุปผลลัพธ์หรือรากฐานสั้นๆ 1 บรรทัด (ใช้ในแถบสรุปด้านล่างของ pillars-3, compare-dual, process-flow)',
+    },
+  },
+};
 
-กติกาการออกแบบ SVG อย่างเคร่งครัด:
-1. ส่งคืนเฉพาะโค้ด <svg ...>...</svg> ล้วนเท่านั้น ห้ามมีคำอธิบายก่อนหรือหลัง
-2. ใช้ viewBox="0 0 800 440" และพื้นหลังขาวสะอาด (#ffffff) พร้อมกรอบขอบบาง (#e2e8f0)
-3. ใช้โทนสี Cool Blue & Light Green Academic Palette: น้ำเงินกรม (#1e3a8a), น้ำเงินฟ้า (#2563eb / #0284c7), ฟ้าอ่อน (#eff6ff), เขียวมรกต/เขียวอ่อน (#059669 / #10b981 / #ecfdf5), เทาเข้มสำหรับข้อความ (#0f172a / #334155 / #64748b)
-4. ใช้ตัวเลขอารบิกทั้งหมด (0-9) ห้ามใช้เลขไทย
-5. ออกแบบโครงสร้างภาพให้ตรงกับเนื้อหาที่ระบุจริงๆ เช่น แผนภาพกระบวนการ (Flowchart), สถาปัตยกรรมระบบ (Layered Architecture), แผนผังเปรียบเทียบ (Visual Matrix), วงจรบริหารความเสี่ยง (Risk/PDCA Cycle), แผนผัง Gap Analysis หรือแผนภาพความสัมพันธ์ผู้มีส่วนได้ส่วนเสียพร้อมไอคอนเวกเตอร์เรขาคณิต
-6. ข้อความทั้งหมดต้องใช้ font-family="Kanit, sans-serif", หัวข้อหลักตัวหนาขนาด 14px, หัวข้อย่อยตัวหนาขนาด 12px และตัวอ่านขนาด 12px, จัดวางในกรอบที่มีพื้นที่เพียงพอ **ห้ามข้อความซ้อนทับกันหรือล้นออกจากกรอบ** (แบ่งบรรทัดสั้นๆ แถวละไม่เกิน 28–36 ตัวอักษรภายในกล่อง)
-7. ห้ามใช้ <script>, <foreignObject>, รูปภาพลิงก์ภายนอก (http/https), หรือ event handler ใดๆ ทั้งสิ้น`;
+const INFOGRAPHIC_SPEC_SYSTEM_PROMPT = `คุณคือนักออกแบบอินโฟกราฟิกตำราเรียนระดับมหาวิทยาลัย (Academic Information Designer)
+ภารกิจของคุณคือสังเคราะห์เนื้อหาวิชาการให้เป็นโครงสร้าง JSON สำหรับแผนภาพอินโฟกราฟิกสตูดิโอที่สะอาด อ่านง่าย ชัดเจน มีลำดับสายตาเป็นธรรมชาติ และเลือกรูปแบบการจัดวางให้เหมาะกับลักษณะความรู้ของแต่ละภาพ (ห้ามใช้รูปแบบซ้ำซากแบบเดียวทุกภาพ)
+
+รูปแบบทั้ง 6 แบบที่เลือกใช้ได้:
+- process-flow: แผนผังลำดับขั้นตอนการทำงานซ้ายไปขวา (3 หรือ 4 การ์ด) + แถบผลลัพธ์ด้านล่าง — เหมาะกับกระบวนการ ขั้นตอน จุดควบคุม Workflow
+- pillars-3: แผนภาพ 3 เสาหลักรองรับเป้าหมายด้านบนและมีฐานรองรับด้านล่าง (3 การ์ด) — เหมาะกับเสาหลัก 3 ประการ องค์ประกอบหลัก มิติสำคัญ ESG
+- compare-dual: แผนภาพเปรียบเทียบ 2 มิติซ้าย-ขวา + วงกลมเชื่อมกลาง + แถบข้อสรุปด้านล่าง (2 การ์ด) — เหมาะกับการเปรียบเทียบ ข้อแตกต่าง Gap Analysis (As-Is vs To-Be)
+- cycle-4: แผนภาพวงจรต่อเนื่อง 4 ขั้นตอนวนตามเข็มนาฬิกา (4 การ์ด) — เหมาะกับวงจร PDCA การบริหารความเสี่ยง การพัฒนาต่อเนื่อง
+- layered-stack: แผนภาพลำดับชั้นแนวนอน 3–4 ระดับพร้อมแกนบูรณาการด้านขวา (3 หรือ 4 การ์ด) — เหมาะกับโครงสร้างระดับชั้น ยุทธศาสตร์-ยุทธวิธี-ปฏิบัติการ ลำดับศักดิ์กฎหมาย สถาปัตยกรรมระบบ
+- hub-spoke: แผนภาพ 4 การ์ดรอบแกนกลาง (4 การ์ด) — เหมาะกับโครงสร้างความสัมพันธ์ ระบบนิเวศ การกำกับดูแลรอบแกนหลัก
+
+กติกาบังคับ:
+1. ใช้ตัวเลขอารบิกทั้งหมด (0-9) ห้ามใช้เลขไทย
+2. ห้ามใส่คำว่า "ภาพที่ X.X", "คำอธิบายภาพ", "คำบรรยายภาพ", หรือ "ชื่อวิชา/รหัสวิชา" ลงใน title หรือเนื้อหาการ์ด
+3. จำนวนการ์ดใน cards ต้องตรงกับรูปแบบที่เลือก (compare-dual = 2 ใบ, pillars-3 = 3 ใบ, process-flow/layered-stack = 3–4 ใบ, cycle-4/hub-spoke = 4 ใบ)
+4. ทุกการ์ดต้องมีหัวข้อ (header) สั้นกระชับไม่เกิน 26 ตัวอักษร, หัวข้อย่อยสั้นๆ (subHeading), ประเด็นย่อย 3 ข้อ (bullets) ข้อละไม่เกิน 28 ตัวอักษร, และป้ายเชื่อมสั้นๆ (connectorLabel) ไม่เกิน 14 ตัวอักษร
+5. ปฏิบัติตามรูปแบบที่ระบบแนะนำ (preferredLayout) และหลีกเลี่ยงรูปแบบที่ระบุว่าห้ามซ้ำ (avoidLayouts) เพื่อไม่ให้ภาพในบทเดียวกันดูซ้ำกัน`;
 
 export async function generateSingleIllustration(params: {
   figureId: string;
@@ -681,53 +859,130 @@ export async function generateSingleIllustration(params: {
   weekLabel: string;
   subtopicTitle: string;
   chapterTitle: string;
+  preferredLayout?: Stage5InfographicLayout;
+  avoidLayouts?: string[];
+  figureIndex?: number;
   onStage?: (stage: string) => void;
 }): Promise<TextbookIllustration> {
   const ai = getAiClient();
-  const prompt = `จงออกแบบภาพประกอบตำราเรียนวิชาการ SVG (viewBox="0 0 800 440") โทนสีน้ำเงินเย็นและเขียวอ่อนบนพื้นหลังขาว สำหรับภาพนี้:
-- รายวิชา: ${params.courseLabel} (${params.weekLabel})
-- หัวข้อย่อย: ${params.subtopicTitle}
-- ส่วน/บท: ${params.chapterTitle}
-- รหัสภาพ: ภาพที่ ${params.figureId}
-- ชื่อภาพและองค์ประกอบภาพ: ${params.title}
-- คำบรรยายใต้ภาพ: ${params.caption}
-- แนวคิดเสริม (CC0 Keywords): ${params.cc0Keywords || '-'}
-- แนวคิดภาพเวกเตอร์ (AI Image Prompt): ${params.aiImagePrompt || '-'}
+  const cleanTitle = normalizeThaiDigitsToArabic(params.title || params.subtopicTitle)
+    .replace(/^ภาพ(?:ประกอบ)?ที่\s*\d+(?:\.\d+)?\s*[:：\-–—]?\s*/i, '')
+    .trim();
 
-ข้อกำหนดสำคัญ:
+  const avoidList = (params.avoidLayouts || []).filter(Boolean);
+  const recommendedLayout =
+    params.preferredLayout ||
+    pickDiverseStage5Layout(cleanTitle, params.caption || '', params.figureIndex ?? 0, avoidList);
+
+  const layoutCardRule: Record<Stage5InfographicLayout, string> = {
+    'compare-dual': '2 การ์ด (ฝั่งซ้าย vs ฝั่งขวา) + footerSummary สรุปการบูรณาการ',
+    'pillars-3': '3 การ์ด (3 เสาหลัก) + center เป็นเป้าหมายรวมด้านบน + footerSummary เป็นฐานรากด้านล่าง',
+    'process-flow': '4 การ์ด (ลำดับขั้นตอนที่ 1 ถึง 4 ซ้ายไปขวา) + center/footerSummary เป็นผลลัพธ์กระบวนการด้านล่าง',
+    'cycle-4': '4 การ์ดเรียงตามเข็มนาฬิกา (ขั้น 1 -> 2 -> 3 -> 4 -> วนกลับขั้น 1) + center เป็นแกนวงจรกลาง',
+    'layered-stack': '4 การ์ดเรียงลำดับชั้นจากบนลงล่าง (ระดับ 01 ถึง 04) + center เป็นแกนบูรณาการด้านขวา',
+    'hub-spoke': '4 การ์ดรอบแกนกลาง (การ์ด 1-3 ชี้เข้า in, การ์ด 4 ชี้ออก out เป็นผลลัพธ์)',
+  };
+
+  const prompt = `จงออกแบบเนื้อหาอินโฟกราฟิกวิชาการแบบสะอาดและอ่านง่ายสำหรับตำราเรียนเรื่องนี้:
+- หัวข้อย่อยประจำบทเรียน: ${params.subtopicTitle}
+- ส่วน/บท: ${params.chapterTitle}
+- ชื่อแผนภาพที่ต้องการ: ${cleanTitle}
+- บริบทเนื้อหาที่ต้องสื่อสารในแผนภาพ: ${params.caption || cleanTitle}
+- คำสำคัญเสริม: ${params.cc0Keywords || '-'}
+- รูปแบบจัดวางที่แนะนำสำหรับภาพนี้ (preferredLayout): ${recommendedLayout} (${layoutCardRule[recommendedLayout]})
+${avoidList.length > 0 ? `- รูปแบบที่ถูกใช้ไปแล้วในภาพข้างเคียง (ห้ามเลือกซ้ำ): ${avoidList.join(', ')}` : ''}
+
+ข้อกำหนด:
+- เลือก layout เป็น "${recommendedLayout}" (หรือรูปแบบอื่นที่เหมาะกับเนื้อหามากกว่าแต่ต้องไม่อยู่ในรายการห้ามซ้ำ)
 - ใช้ตัวเลขอารบิกทั้งหมด (0-9)
-- ใส่หัวเรื่องภาพด้านบนชัดเจน ("ภาพที่ ${params.figureId}: ...")
-- วาดองค์ประกอบเชิงภาพที่สื่อสารความรู้ได้จริง (กล่องแนวคิด, ลูกศรทิศทางพร้อม marker, ป้ายลำดับขั้น, ไอคอนเวกเตอร์อย่างง่าย, แผนภาพเปรียบเทียบ หรือโครงสร้างเชื่อมโยง) เพื่อให้ผู้เรียนดูภาพแล้วเข้าใจหลักการของ "${params.title}" ได้ทันที
-- ตรวจสอบพิกัด x, y ของทุก <rect> และ <text> ไม่ให้ทับซ้อนกันและไม่ให้ข้อความล้นกรอบ 800x440`;
+- เนื้อหาในการ์ดทุกใบต้องเฉพาะเจาะจงตรงกับหัวข้อ "${cleanTitle}" จริงๆ (ห้ามเขียนข้อความทั่วไปลอยๆ)
+- ข้อความในแต่ละจุดต้องกระชับ อ่านง่าย สื่อสารได้ทันที และไม่ซ้ำซ้อนกัน
+- ห้ามใส่ "ภาพที่ ${params.figureId}" หรือคำอธิบายภาพในฟิลด์ใดๆ`;
 
   try {
     const result = await runGeminiCall(ai, prompt, {
-      asJson: false,
-      systemInstruction: SVG_ILLUSTRATION_SYSTEM_PROMPT,
-      stageLabel: `กำลังวาดภาพประกอบวิชาการ ภาพที่ ${params.figureId}...`,
+      asJson: true,
+      responseSchema: INFOGRAPHIC_SPEC_SCHEMA,
+      systemInstruction: INFOGRAPHIC_SPEC_SYSTEM_PROMPT,
+      stageLabel: `กำลังออกแบบอินโฟกราฟิกวิชาการ ภาพที่ ${params.figureId}...`,
       onStage: params.onStage,
     });
 
-    const safeSvg = sanitizeSvgMarkup(normalizeThaiDigitsToArabic(result.text));
+    let rawJson = normalizeThaiDigitsToArabic(result.text || '').trim();
+    if (rawJson.startsWith('```')) {
+      rawJson = rawJson.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+    }
+
+    const parsed = JSON.parse(rawJson) as Partial<Stage5InfographicSpec>;
+    const validIcons = new Set<Stage5InfographicIcon>([
+      'network-cube',
+      'workflow',
+      'shield',
+      'chart',
+      'globe',
+      'book',
+      'scale',
+      'layers',
+      'target',
+      'gears',
+    ]);
+    const validLayouts = new Set<Stage5InfographicLayout>(ALL_STAGE5_INFOGRAPHIC_LAYOUTS);
+    const avoidSet = new Set(avoidList.map((s) => s.toLowerCase()));
+
+    let chosenLayout: Stage5InfographicLayout =
+      parsed.layout && validLayouts.has(parsed.layout) && !avoidSet.has(parsed.layout)
+        ? parsed.layout
+        : recommendedLayout;
+
+    // Ensure card count stays harmonious if model returned fewer/more cards for a mismatched layout
+    const parsedCards = Array.isArray(parsed.cards) ? parsed.cards.filter((c) => c && c.header) : [];
+    if (chosenLayout === 'compare-dual' && parsedCards.length >= 4) {
+      chosenLayout = avoidSet.has('process-flow') ? 'layered-stack' : 'process-flow';
+    } else if (parsedCards.length === 2 && chosenLayout !== 'compare-dual' && !avoidSet.has('compare-dual')) {
+      chosenLayout = 'compare-dual';
+    }
+
+    const chosenIcon =
+      parsed.center?.icon && validIcons.has(parsed.center.icon) ? parsed.center.icon : 'network-cube';
+
+    const svgMarkup = renderStage5InfographicSvg({
+      layout: chosenLayout,
+      title: parsed.title?.trim() || cleanTitle,
+      subtitle: parsed.subtitle?.trim() || '',
+      center: {
+        title: parsed.center?.title?.trim() || cleanTitle,
+        subtitle: parsed.center?.subtitle?.trim() || '',
+        badge: parsed.center?.badge?.trim() || '',
+        icon: chosenIcon,
+      },
+      cards: parsedCards,
+      footerSummary: parsed.footerSummary?.trim() || '',
+    });
+
     return {
       figureId: params.figureId,
-      title: normalizeThaiDigitsToArabic(params.title),
-      caption: normalizeThaiDigitsToArabic(params.caption),
+      title: cleanTitle,
+      caption: '',
       cc0Keywords: params.cc0Keywords || '',
       cc0Source: params.cc0Source || 'Wikimedia Commons / Rawpixel / PxHere',
       aiImagePrompt: params.aiImagePrompt || '',
-      svgMarkup:
-        safeSvg || buildFallbackAcademicSvg(params.figureId, params.title, params.caption, params.subtopicTitle),
+      svgMarkup,
     };
   } catch {
     return {
       figureId: params.figureId,
-      title: normalizeThaiDigitsToArabic(params.title),
-      caption: normalizeThaiDigitsToArabic(params.caption),
+      title: cleanTitle,
+      caption: '',
       cc0Keywords: params.cc0Keywords || '',
       cc0Source: params.cc0Source || 'Wikimedia Commons / Rawpixel / PxHere',
       aiImagePrompt: params.aiImagePrompt || '',
-      svgMarkup: buildFallbackAcademicSvg(params.figureId, params.title, params.caption, params.subtopicTitle),
+      svgMarkup: buildFallbackAcademicSvg(
+        params.figureId,
+        cleanTitle,
+        params.caption || '',
+        params.subtopicTitle,
+        recommendedLayout
+      ),
     };
   }
 }
@@ -743,6 +998,41 @@ export async function generateWeeklyObeAnalysis(
     syllabus.weeklySchedule.length > 0
       ? syllabus.weeklySchedule.map((w, idx) => {
           const matchedTqf = resolveMatchedTqfWeek(tqf, w.week || `สัปดาห์ที่ ${idx + 1}`, idx);
+          const syllabusLos = Array.from(
+            new Set([
+              ...(Array.isArray(w.loDetails) ? w.loDetails.map((d) => d.text).filter(Boolean) : []),
+              ...(Array.isArray(w.cloLoSloReport?.topicLos) ? w.cloLoSloReport.topicLos.filter(Boolean) : []),
+              ...(Array.isArray(w.subtopicEntries)
+                ? w.subtopicEntries.flatMap((e) => e.los || []).filter(Boolean)
+                : []),
+              ...(Array.isArray(w.learningOutcomes)
+                ? w.learningOutcomes.filter((x) => !/^CLO\s*\d+/i.test(x.trim()))
+                : []),
+            ])
+          );
+          const syllabusSlos = Array.from(
+            new Set([
+              ...(Array.isArray(w.subtopicEntries)
+                ? w.subtopicEntries.flatMap((e) => e.slos || []).filter(Boolean)
+                : []),
+              ...(Array.isArray(w.cloLoSloReport?.sloTable)
+                ? w.cloLoSloReport.sloTable.map((row) => row.slo).filter(Boolean)
+                : []),
+            ])
+          );
+          const syllabusCloRefs = Array.from(
+            new Set([
+              ...(Array.isArray(w.subtopicEntries)
+                ? w.subtopicEntries.flatMap((e) => e.clos || []).filter(Boolean)
+                : []),
+              ...(Array.isArray(w.loDetails)
+                ? w.loDetails.flatMap((d) => d.alignedClos || []).filter(Boolean)
+                : []),
+              ...(Array.isArray(w.learningOutcomes)
+                ? w.learningOutcomes.filter((x) => /^CLO\s*\d+/i.test(x.trim()))
+                : []),
+            ])
+          );
           return {
             weekIndex: idx,
             weekLabel: w.week || `สัปดาห์ที่ ${idx + 1}`,
@@ -750,7 +1040,9 @@ export async function generateWeeklyObeAnalysis(
             scheduleTopic: w.topics || '',
             subtopics: Array.isArray(w.subtopics) ? w.subtopics.filter(Boolean) : [],
             scheduleActivities: w.activitiesOrAssignments || '',
-            scheduleClos: Array.isArray(w.learningOutcomes) ? w.learningOutcomes.filter(Boolean) : [],
+            scheduleClos: syllabusCloRefs,
+            syllabusLos,
+            syllabusSlos,
             tqfTopic: matchedTqf?.topic || '',
             tqfActivities: matchedTqf?.activitiesAndMedia || '',
             tqfClos: Array.isArray(matchedTqf?.learningOutcomes) ? matchedTqf.learningOutcomes.filter(Boolean) : [],
@@ -764,12 +1056,17 @@ export async function generateWeeklyObeAnalysis(
           subtopics: w.topic ? [w.topic] : [],
           scheduleActivities: w.activitiesAndMedia || '',
           scheduleClos: Array.isArray(w.learningOutcomes) ? w.learningOutcomes.filter(Boolean) : [],
+          syllabusLos: [] as string[],
+          syllabusSlos: [] as string[],
           tqfTopic: w.topic || '',
           tqfActivities: w.activitiesAndMedia || '',
           tqfClos: Array.isArray(w.learningOutcomes) ? w.learningOutcomes.filter(Boolean) : [],
         }));
 
-  const closList = (tqf.aimsAndObjectives.clos || [])
+  const exactTqfClos = (tqf.aimsAndObjectives.clos || []).filter(
+    (c) => Boolean((c.code || '').trim() || (c.description || '').trim())
+  );
+  const closList = exactTqfClos
     .map((c) => `- ${c.code}: ${c.description}${c.ploMapping ? ` (PLO: ${c.ploMapping})` : ''}`)
     .join('\n');
   const courseAimsList = (tqf.aimsAndObjectives.courseAims || [])
@@ -798,23 +1095,25 @@ export async function generateWeeklyObeAnalysis(
     .map(
       (w) =>
         `[index=${w.weekIndex}] ${w.weekLabel}${w.dateRange ? ` (${w.dateRange})` : ''}
-  - หัวข้อ Course Schedule: ${w.scheduleTopic || '-'}
-  - หัวข้อย่อย: ${w.subtopics.length > 0 ? w.subtopics.join(' ; ') : '-'}
-  - กิจกรรม Course Schedule: ${w.scheduleActivities || '-'}
+  - หัวข้อ Course Syllabus: ${w.scheduleTopic || '-'}
+  - หัวข้อย่อย Course Syllabus: ${w.subtopics.length > 0 ? w.subtopics.join(' ; ') : '-'}
+  - LO ประจำสัปดาห์จาก Course Syllabus: ${w.syllabusLos.length > 0 ? w.syllabusLos.join(' | ') : '(ให้สกัด LO ประจำสัปดาห์ให้แคบกว่า CLO จากหัวข้อ Course Syllabus)'}
+  - SLO ประจำสัปดาห์จาก Course Syllabus: ${w.syllabusSlos.length > 0 ? w.syllabusSlos.join(' | ') : '(ให้สกัด SLO ระดับหัวข้อย่อยตาม Bloom Taxonomy จากหัวข้อย่อยใน Course Syllabus)'}
+  - กิจกรรม Course Syllabus: ${w.scheduleActivities || '-'}
   - หัวข้อ มคอ.3: ${w.tqfTopic || '-'}
   - กิจกรรม มคอ.3: ${w.tqfActivities || '-'}
-  - CLO/LO ที่ระบุในเอกสาร: ${Array.from(new Set([...w.scheduleClos, ...w.tqfClos])).join(', ') || '-'}`
+  - CLO ที่เชื่อมโยงใน มคอ.3/Syllabus: ${Array.from(new Set([...w.scheduleClos, ...w.tqfClos])).join(', ') || '-'}`
     )
     .join('\n');
 
-  const prompt = `# ข้อมูลรายวิชาจาก มคอ.3 และ Course Schedule
+  const prompt = `# ข้อมูลรายวิชาจาก มคอ.3 และ Course Syllabus
 - รหัสวิชา: ${tqf.generalInfo.courseCode || syllabus.courseInfo.courseCode || '-'}
 - ชื่อวิชา (ไทย): ${tqf.generalInfo.courseTitleTh || syllabus.courseInfo.courseTitleTh || '-'}
 - ชื่อวิชา (อังกฤษ): ${tqf.generalInfo.courseTitleEn || syllabus.courseInfo.courseTitleEn || '-'}
 - หน่วยกิต: ${tqf.generalInfo.credits || syllabus.courseInfo.credits || '-'}
 - หลักสูตร/ชั้นปี/ภาคการศึกษา: ${tqf.generalInfo.curriculumAndType || tqf.generalInfo.semesterAndYear || syllabus.courseInfo.semester || '-'}
 
-## CLO หลักจาก มคอ.3
+## CLO หลักจาก มคอ.3 (มีจำนวนจริงทั้งหมด ${exactTqfClos.length} ข้อ — ห้ามเพิ่มหรือลดจำนวนข้อเอง!)
 ${closList || '- ไม่ระบุ'}
 
 ## จุดมุ่งหมายรายวิชา (หมวด 2 มคอ.3)
@@ -832,20 +1131,20 @@ ${syllabusGradingText || '- ไม่ระบุ'}
 ## รายละเอียดแผนรายสัปดาห์ทั้งหมด (${weeksSource.length} สัปดาห์)
 ${weeklyInputText}
 
-# ภารกิจขั้นตอนที่ 1: วิเคราะห์ไฟล์และจัดทำตาราง CLO, LO, SLO และวิธีการประเมินผลรายข้อแบบ OBE
+# ภารกิจขั้นตอนที่ 1: วิเคราะห์ไฟล์และแยกแยะ CLO, LO, SLO และวิธีการประเมินผลรายข้อแบบ OBE อย่างถูกต้อง
 1. ใช้ **ตัวเลขอารบิกทั้งหมด (0–9)** ห้ามใช้เลขไทย ห้ามแต่งตัวบทกฎหมายหรือข้อมูลนอกเหนือเอกสารที่ให้มา
-2. สรุปข้อมูลรายวิชาเบื้องต้น (รหัสวิชา ชื่อวิชา หน่วยกิต ชั้นปี) และ **สรุป CLO หลักของรายวิชาทั้งหมด** ระบุจำนวนข้อ อธิบายเป็นรายข้อ พร้อมสัดส่วนคะแนนและสัปดาห์ประเมินจาก มคอ.3
-3. วิเคราะห์และสร้าง \`weeklyRows\` ให้ครบทุกสัปดาห์ทั้ง **${weeksSource.length} สัปดาห์** (index 0 ถึง ${Math.max(0, weeksSource.length - 1)}) ตามโครงสร้าง 5 คอลัมน์:
-   - **CLO:** ระบุว่าสัปดาห์นี้เชื่อมโยงกับ CLO หลักกี่ข้อ (\`cloCount\`) และอธิบายเป็นรายข้อใน \`cloItems\` (เช่น \`CLO 1: ...\`)
-   - **LO:** สกัด LO ย่อยจากจุดมุ่งหมายรายวิชา (หมวด 2) และกรอบผลการเรียนรู้ (หมวด 4) ระบุจำนวนข้อ (\`loCount\`) และอธิบายเป็นรายข้อใน \`loItems\` (เช่น \`LO 1.1: ...\`)
-   - **SLO:** สกัด SLO ประจำสัปดาห์จากหัวข้อย่อยและกิจกรรมใน Course Schedule โดย **ใช้คำกริยาที่วัดผลได้ตาม Bloom's Taxonomy** (เช่น ระบุ อธิบาย เปรียบเทียบ วิเคราะห์ ประยุกต์ใช้ ออกแบบ ประเมินค่า) ระบุจำนวนข้อ (\`sloCount\`) และอธิบายเป็นรายข้อใน \`sloItems\` (เช่น \`SLO 1.1: วิเคราะห์...\`)
-   - **วิธีการวัดและประเมินผลในแต่ละสัปดาห์:** ระบุจำนวนวิธี (\`assessmentCount\`) และอธิบายเป็นรายข้อใน \`assessmentItems\` โดยครอบคลุมทั้ง **Formative และ Summative** (เช่น ใบงาน Workshop, กรณีศึกษา, Quiz, การนำเสนอ, พฤติกรรมการเข้าเรียน, สอบกลางภาค/ปลายภาค) ให้สอดคล้องกับแผนการประเมินใน มคอ.3
-4. แจ้งข้อสังเกตใน \`mismatchOverview\` และ \`mismatchNote\` รายสัปดาห์หากลำดับหัวข้อใน มคอ.3 กับ Course Schedule ไม่ตรงกัน พร้อมข้อเสนอบูรณาการโดยใช้ Course Schedule เป็นแกนหลักแล้วผนวกหัวข้อและ CLO จาก มคอ.3`;
+2. สรุปข้อมูลรายวิชาเบื้องต้น และ **สรุป CLO หลักของรายวิชาทั้งหมดให้ตรงตามจำนวนข้อจริงใน มคอ.3 (${exactTqfClos.length} ข้อ) เป๊ะๆ** ห้ามเพิ่มหรือลดจำนวนข้อ CLO เอง
+3. วิเคราะห์และสร้าง \`weeklyRows\` ให้ครบทุกสัปดาห์ทั้ง **${weeksSource.length} สัปดาห์** (index 0 ถึง ${Math.max(0, weeksSource.length - 1)}) โดยแยกแยะระดับขอบเขตของ **CLO > LO > SLO** อย่างเคร่งครัด:
+   - **CLO (ระดับรายวิชา — จาก มคอ.3 เท่านั้น):** ระบุเฉพาะรหัสและคำอธิบาย CLO หลักจาก มคอ.3 ที่เชื่อมโยงกับสัปดาห์นี้ (\`cloItems\`) ห้ามสร้าง CLO ใหม่นอก มคอ.3
+   - **LO (ระดับประจำสัปดาห์ — ดึงจาก Course Syllabus และแคบกว่า CLO):** ห้ามคัดลอก CLO ภาพกว้างมาใส่แทน LO! ให้ดึง LO ประจำสัปดาห์จากข้อมูล Course Syllabus ที่ให้มา (หากสัปดาห์ใดมี LO ข้อเดิมซ้ำข้ามหลายสัปดาห์ **ต้องคงรหัสเดิมไว้ให้ตรงกันทุกสัปดาห์** เช่น \`LO 1.1: ...\` เพื่อให้เห็นความเชื่อมโยงข้ามสัปดาห์)
+   - **SLO (ระดับหัวข้อย่อยที่วัดผลได้ — ดึงจาก Course Syllabus และแคบกว่า LO):** สกัดจากหัวข้อย่อยและตาราง SLO ใน Course Syllabus โดย **ใช้คำกริยาที่วัดผลได้ตาม Bloom's Taxonomy** (เช่น ระบุ อธิบาย เปรียบเทียบ วิเคราะห์ ประยุกต์ใช้ ออกแบบ ประเมินค่า) หาก SLO ข้อใดถูกฝึกซ้ำในหลายสัปดาห์ **ต้องคงรหัสเดิมไว้ให้ตรงกันทุกสัปดาห์** (เช่น \`SLO 1.1: ...\`)
+   - **วิธีการวัดและประเมินผลในแต่ละสัปดาห์:** ระบุจำนวนวิธี (\`assessmentCount\`) และอธิบายเป็นรายข้อใน \`assessmentItems\` ครอบคลุมทั้ง **Formative และ Summative** ให้สอดคล้องกับแผนการประเมินใน มคอ.3
+4. แจ้งข้อสังเกตใน \`mismatchOverview\` และ \`mismatchNote\` รายสัปดาห์หากลำดับหัวข้อใน มคอ.3 กับ Course Syllabus ไม่ตรงกัน พร้อมข้อเสนอบูรณาการโดยใช้ Course Syllabus เป็นแกนหลักแล้วผนวกหัวข้อและ CLO จาก มคอ.3`;
 
   const { text: rawText } = await runGeminiCall(ai, prompt, {
     asJson: true,
     responseSchema: obeAnalysisSchema,
-    stageLabel: `ขั้นตอนที่ 1 (OBE): กำลังสกัด CLO, LO, SLO ตาม Bloom's Taxonomy และวิธีการวัดประเมินผลรายข้อครบ ${weeksSource.length} สัปดาห์...`,
+    stageLabel: `ขั้นตอนที่ 1 (OBE): กำลังแยกแยะ CLO (จาก มคอ.3 ${exactTqfClos.length} ข้อ), LO และ SLO (จาก Course Syllabus) ครบ ${weeksSource.length} สัปดาห์...`,
     onStage,
   });
 
@@ -857,7 +1156,7 @@ ${weeklyInputText}
   const parsed = JSON.parse(cleaned) as Partial<CourseObeAnalysisData>;
   const rawRows = Array.isArray(parsed.weeklyRows) ? parsed.weeklyRows : [];
 
-  const normalizedRows: WeeklyObeAnalysisRow[] = weeksSource.map((src, idx) => {
+  const normalizedRowsRaw: WeeklyObeAnalysisRow[] = weeksSource.map((src, idx) => {
     const matched =
       rawRows.find((r) => Number(r.weekIndex) === idx) || rawRows[idx];
     const cloItems = Array.isArray(matched?.cloItems)
@@ -890,14 +1189,30 @@ ${weeklyInputText}
     };
   });
 
-  const cloSummaryItems = Array.isArray(parsed.cloSummaryItems)
+  // Preserve canonical LO/SLO codes across repeated weeks
+  const { normalizedRows } = analyzeCrossWeekObeRecurrence(normalizedRowsRaw);
+
+  // Lock CLO summary strictly to authoritative MKO.3 CLOs when present
+  const aiCloSummaryItems = Array.isArray(parsed.cloSummaryItems)
     ? parsed.cloSummaryItems.map((s) => normalizeThaiDigitsToArabic(String(s).trim())).filter(Boolean)
     : [];
+  const authoritativeCloSummaryItems =
+    exactTqfClos.length > 0
+      ? exactTqfClos.map((c, idx) => {
+          const code = (c.code || `CLO ${idx + 1}`).trim();
+          const matchedAi = aiCloSummaryItems.find((item) =>
+            item.toLowerCase().includes(code.toLowerCase())
+          );
+          return normalizeThaiDigitsToArabic(
+            matchedAi || `${code}: ${c.description}${c.ploMapping ? ` (PLO: ${c.ploMapping})` : ''}`
+          );
+        })
+      : aiCloSummaryItems;
 
   return {
     courseSummary: normalizeThaiDigitsToArabic(String(parsed.courseSummary || '')),
-    cloSummaryCount: cloSummaryItems.length || Number(parsed.cloSummaryCount) || 0,
-    cloSummaryItems,
+    cloSummaryCount: authoritativeCloSummaryItems.length,
+    cloSummaryItems: authoritativeCloSummaryItems,
     mismatchOverview: normalizeThaiDigitsToArabic(String(parsed.mismatchOverview || '')),
     weeklyRows: normalizedRows,
     generatedAt: new Date().toISOString(),
@@ -939,22 +1254,26 @@ export async function generateTextbookBlueprint(
      3) **คอลัมน์ SLO:** ระบุจำนวน SLO ในสัปดาห์นี้ (เช่น \`**มีทั้งหมด X ข้อ:**\`) โดยใช้คำกริยาที่วัดผลได้ตาม Bloom's Taxonomy แล้วอธิบายเป็นรายข้อประจำสัปดาห์ครบทุกข้อ (เช่น \`1. SLO 1.1: ...<br>2. SLO 1.2: ...\`)
      4) **คอลัมน์ วิธีการวัดและประเมินผลในแต่ละสัปดาห์:** ระบุจำนวนวิธี (เช่น \`**มีทั้งหมด X วิธี:**\`) แล้วอธิบายเป็นรายข้อประจำสัปดาห์ครบทุกวิธี ครอบคลุมทั้ง Formative และ Summative ให้สอดคล้องกับแผนการประเมินใน มคอ.3 (เช่น \`1. (Formative) กิจกรรม Workshop ...<br>2. (Summative) ...\`)
    - หากหัวข้อใน มคอ.3 และ Course Schedule ต่างกัน ให้ระบุหมายเหตุการบูรณาการหัวข้อไว้ใต้ตารางอย่างชัดเจน
+   - **บังคับเพิ่มเติม — ตารางความสัมพันธ์ระหว่าง LO และ SLO ประจำสัปดาห์:** ใต้ตาราง 5 คอลัมน์ด้านบน ให้สร้างหัวข้อ \`### ตารางแสดงความสัมพันธ์ระหว่าง LO และ SLO ประจำสัปดาห์\` ในรูปแบบ Markdown Table 5 คอลัมน์เป๊ะๆ:
+     \`| รหัส LO | ผลลัพธ์การเรียนรู้ประจำสัปดาห์ (LO) | รหัส SLO | ผลลัพธ์การเรียนรู้ย่อยที่วัดผลได้ (SLO) | แนวทางการวัดและประเมินผล |\`
+     โดยจับคู่ให้เห็นชัดเจนว่า LO แต่ละข้อแตกย่อยออกเป็น SLO ข้อใดบ้าง และวัดผลด้วยเครื่องมือใด
 2. **ตารางแผนการสอน 90 นาที (Lesson Plan 90 Minutes พร้อมระบุ SLO ที่วัดผลในแต่ละช่วง):**
    - แบ่งช่วงเวลาอย่างชัดเจนรวมครบ **90 นาที** (เช่น นาทีที่ 0–10 นำเข้าสู่บทเรียน, 10–35 บรรยายบทที่ 1–2, 35–55 บรรยายเจาะลึกบทที่ 3–4 พร้อมกรณีศึกษา, 55–75 กิจกรรมกลุ่ม Active Learning Workshop 20 นาที, 75–90 สรุปผล Q&A และ Mini-Quiz)
    - **บังคับ:** ระบุคอลัมน์ **รหัส SLO ที่วัดผลในแต่ละช่วงเวลา** พร้อมสื่อการสอนและแนวทางจัดกิจกรรมทั้ง On-site และ Online
 3. **แผนผังการแบ่งหน้าเอกสาร (Page Budget Blueprint) ครบ ${totalBudgetPages} หน้า A4 (บังคับไม่น้อยกว่า 20 หน้า A4 ต่อหัวข้อ)** และแผนภาพประกอบ **4–6 ภาพ**
    - แบ่งเป็น 3 ส่วนชัดเจนตามโครงสร้างมาตรฐาน OBE:
-     * **ส่วนที่ 1 (ประมาณ ${part1Pages} หน้า A4 / ~3,000–4,000 คำ):** หน้าปกเอกสารประกอบการสอนและรายละเอียดรายวิชา, แผนบริหารการสอนประจำสัปดาห์ (ตารางเชื่อมโยงเชิงลึกประจำสัปดาห์ 5 คอลัมน์, ตารางแผนการสอน 90 นาทีระบุ SLO, ตารางคำศัพท์น่ารู้ Glossary 6–8 คำ), และ **บทที่ 1–2** (ปูพื้นฐานทฤษฎี นิยาม หลักการ ตารางเปรียบเทียบความแตกต่าง ระบุชัดเจนว่าแต่ละบทตอบโจทย์ CLO/LO/SLO ข้อใด + ภาพประกอบ 2 ภาพ: ภาพที่ 1.1 และ 2.1)
-     * **ส่วนที่ 2 (ประมาณ ${part2Pages} หน้า A4 / ~3,000–4,000 คำ):** **บทที่ 3–4** (เนื้อหาเชิงลึกตามหัวข้อย่อย เช่น กรณีศึกษาต่างประเทศ/Best Practices, กระบวนการทำงาน, ตาราง Mapping หรือจุดควบคุมสำคัญ พร้อมตารางเปรียบเทียบขนาดใหญ่ ระบุรหัส CLO/LO/SLO ชัดเจน + ภาพประกอบ 2 ภาพ: ภาพที่ 3.1 และ 4.1)
-     * **ส่วนที่ 3 (ประมาณ ${part3Pages} หน้า A4 / ~3,000–4,000 คำ):** **บทที่ 5** (การวิเคราะห์เชิงประยุกต์ เช่น Gap Analysis/การแก้ปัญหา พร้อมกรณีศึกษาเชิงลึกอย่างน้อย 2 กรณี + ตารางวิเคราะห์แนวคำตอบ + ภาพประกอบ 1–2 ภาพ: ภาพที่ 5.1 และ 5.2), **บทที่ 6: กิจกรรมการเรียนรู้และการวัดประเมินผลตาม SLO** (กิจกรรมกลุ่ม Active Learning Workshop 20 นาที + ใบงานแม่แบบเปล่า Worksheet Template + เกณฑ์การให้คะแนน Scoring Rubric 10 คะแนนที่ระบุชัดเจนว่าแต่ละเกณฑ์วัดผล SLO ข้อใด + แบบทดสอบท้ายบท Mini-Quiz ปรนัย 5 ข้อ + อัตนัย 2 ข้อ พร้อมเฉลยและคำอธิบายละเอียดโดยกำกับรหัส SLO ท้ายข้อสอบทุกข้อ + บทสรุปสาระสำคัญ Key Takeaways), และ **บรรณานุกรม APA 7th Edition อย่างน้อย 10 แหล่ง**
-   - ระบุ **ตารางตำแหน่งภาพประกอบ 4–6 ภาพ** (รหัสภาพ, บท/หน้าเป้าหมาย, ชื่อภาพ, คำค้นหา CC0 และแนวคิดภาพ Flat Vector โทนน้ำเงิน-เขียวอ่อน)
-4. **รายชื่อแหล่งอ้างอิงเบื้องต้นที่จะใช้ (ไม่น้อยกว่า 10 แหล่ง):**
-   - แบ่งหมวดหมู่ชัดเจน 3 หมวด: (1) ตำราหลักจาก มคอ.3, (2) มาตรฐานสากล/องค์กรระหว่างประเทศ, และ (3) หน่วยงานกำกับดูแลหรือฐานข้อมูลกฎหมายของประเทศไทยที่ตรวจสอบได้จริง (ห้ามแต่งเลขมาตราหรือชื่อหนังสือเอง)
+      * **ส่วนที่ 1 (ประมาณ ${part1Pages} หน้า A4 / ~3,000–4,000 คำ):** **บทที่ 1–2 ของตัวตำราเรียนโดยตรง** (เริ่มที่บทที่ 1 ทันที ไม่นำหน้าปกหรือแผนบริหารการสอน 90 นาทีมาปน — ปูพื้นฐานทฤษฎี นิยาม ความเป็นมา หลักการ ตารางเปรียบเทียบความแตกต่างที่มีหัวคอลัมน์ชัดเจน พร้อมคำศัพท์สำคัญและอ้างอิง APA 7th ในเนื้อหา + ภาพประกอบ 2 ภาพ: ภาพที่ 1.1 และ 2.1)
+      * **ส่วนที่ 2 (ประมาณ ${part2Pages} หน้า A4 / ~3,000–4,000 คำ):** **บทที่ 3–4** (เนื้อหาเชิงลึกตามหัวข้อย่อย กรณีศึกษาต่างประเทศ/Best Practices กระบวนการทำงาน ตาราง Mapping จุดควบคุมสำคัญ พร้อมอ้างอิง APA 7th ในเนื้อหา + ภาพประกอบ 2 ภาพ: ภาพที่ 3.1 และ 4.1)
+      * **ส่วนที่ 3 (ประมาณ ${part3Pages} หน้า A4 / ~3,000–4,000 คำ):** **บทที่ 5** (การวิเคราะห์เชิงประยุกต์ เช่น Gap Analysis/การแก้ปัญหา พร้อมกรณีศึกษาเชิงลึกอย่างน้อย 2 กรณี + ตารางวิเคราะห์แนวคำตอบ + ภาพประกอบ 1–2 ภาพ: ภาพที่ 5.1 และ 5.2), **บทที่ 6: กิจกรรมการเรียนรู้และการประเมินผล** (กิจกรรมกลุ่ม Active Learning Workshop 20 นาที + ใบงานแม่แบบเปล่า + เกณฑ์การให้คะแนน Scoring Rubric 10 คะแนน + แบบทดสอบท้ายบทปรนัย 5 ข้อ/อัตนัย 2 ข้อพร้อมเฉลยละเอียด + บทสรุปสาระสำคัญ Key Takeaways), และ **บรรณานุกรม APA 7th Edition อย่างน้อย 10 แหล่ง**
+   - ระบุ **ตารางตำแหน่งภาพประกอบ 4–6 ภาพ** (รหัสภาพ, บท/หน้าเป้าหมาย, ชื่อภาพ, และแนวคิดภาพประกอบ)
+4. **รายชื่อแหล่งอ้างอิงเบื้องต้นที่จะใช้ (ไม่น้อยกว่า 10 แหล่ง — ข้อมูลไม่เกิน 10 ปี: ${getStage5RecencyWindow().rangeLabel}):**
+   - แบ่งหมวดหมู่ชัดเจน 3 หมวด: (1) ตำราหลักจาก มคอ.3 (ฉบับล่าสุด/ไม่เกิน 10 ปี หรือเสริมตำราใหม่ในช่วง ${getStage5RecencyWindow().rangeLabel}), (2) มาตรฐานสากล/องค์กรระหว่างประเทศ, และ (3) หน่วยงานกำกับดูแล งานวิจัย หรือฐานข้อมูลกฎหมายของประเทศไทยที่ตรวจสอบได้จริงในช่วง **${getStage5RecencyWindow().rangeLabel}** (ห้ามแต่งเลขมาตราหรือชื่อหนังสือเอง และหลีกเลี่ยงแหล่งข้อมูลที่เก่าเกิน 10 ปี)
 5. **ปิดท้ายโครงร่างด้วยคำถามยืนยัน:**
    - *"ยืนยันโครงร่างนี้เพื่อเริ่มเขียนเนื้อหาฉบับเต็มส่วนที่ 1 หรือไม่?"*
 
 **สำคัญสำหรับ JSON output:**
 - คืนค่า chapters array ให้มี **3 รายการพอดี** (chapterNumber: 1, 2, 3) ตรงกับ ส่วนที่ 1, ส่วนที่ 2, และ ส่วนที่ 3
+- **ห้ามใส่ป้าย [CLO/LO/SLO] ในฟิลด์ title ของเอกสารและชื่อส่วน**
 - ผลรวม targetPages ของทั้ง 3 ส่วนต้อง **เท่ากับหรือมากกว่า ${totalBudgetPages} หน้า** (บังคับไม่น้อยกว่า 20 หน้า A4 ต่อหัวข้อ)
 - ตั้งค่า \`isFinalSection: true\` เฉพาะส่วนที่ 3 เท่านั้น
 - ใช้ตัวเลขอารบิกทั้งหมดทุกฟิลด์ ห้ามเขียนเนื้อหาเต็มของบทต่างๆ ลงใน blueprintMarkdown`;
@@ -962,7 +1281,7 @@ export async function generateTextbookBlueprint(
   const { text: rawText } = await runGeminiCall(ai, prompt, {
     asJson: true,
     responseSchema: blueprintSchema,
-    stageLabel: `ขั้นตอนที่ 2 (OBE Blueprint): กำลังจัดทำตารางเชื่อมโยงเชิงลึก 5 คอลัมน์, แผนการสอน 90 นาที และโครงร่าง ${totalBudgetPages} หน้า A4 สำหรับ "${targetSubtopic}"...`,
+    stageLabel: `ขั้นตอนที่ 2 (OBE Blueprint): กำลังจัดทำแผนบริหารการสอน 90 นาที และโครงร่างตำรา ${totalBudgetPages} หน้า A4 สำหรับ "${targetSubtopic}"...`,
     onStage,
   });
 
@@ -980,35 +1299,34 @@ export async function generateTextbookBlueprint(
   const defaultThreeParts: TextbookChapterPlan[] = [
     {
       chapterNumber: 1,
-      title: `ส่วนที่ 1: หน้าปก แผนบริหารการสอน 90 นาที (CLO/LO/SLO) และบทที่ 1–2 ปูพื้นฐานทฤษฎี นิยาม และหลักการ`,
+      title: `ส่วนที่ 1: บทที่ 1–2 ปูพื้นฐานทฤษฎี นิยาม และหลักการสำคัญ`,
       targetPages: part1Pages,
       targetWords: Math.max(3000, part1Pages * 420),
       subtopicsCovered: [
-        'หน้าปกเอกสารประกอบการสอนและรายละเอียดรายวิชา',
-        'แผนบริหารการสอนประจำสัปดาห์ (ตารางวิเคราะห์ CLO/LO/SLO รายข้อ, แผนการสอน 90 นาทีระบุ SLO, Glossary 6–8 คำ)',
-        'บทที่ 1–2: ปูพื้นฐานทฤษฎี นิยาม หลักการ ตารางเปรียบเทียบ (ระบุรหัส CLO/LO/SLO ชัดเจน) + ภาพประกอบ 2 ภาพ',
+        'บทที่ 1: ปูพื้นฐานทฤษฎี นิยาม ความเป็นมา และบริบทความสำคัญในยุคปัจจุบัน + ภาพประกอบ 1 ภาพ',
+        'บทที่ 2: หลักการสำคัญ องค์ประกอบ ตารางเปรียบเทียบความแตกต่าง และตัวอย่างการประยุกต์ใช้ + ภาพประกอบ 1 ภาพ',
       ],
       isFinalSection: false,
     },
     {
       chapterNumber: 2,
-      title: `ส่วนที่ 2: บทที่ 3–4 เนื้อหาเชิงลึก Best Practices กระบวนการทำงาน และตาราง Mapping (กำกับ CLO/LO/SLO)`,
+      title: `ส่วนที่ 2: บทที่ 3–4 เนื้อหาเชิงลึก แนวปฏิบัติที่เป็นเลิศ และกระบวนการทำงาน`,
       targetPages: part2Pages,
       targetWords: Math.max(3000, part2Pages * 420),
       subtopicsCovered: [
-        'บทที่ 3: เนื้อหาเชิงลึกตามหัวข้อย่อยและกรณีศึกษาต่างประเทศ/Best Practices (กำกับรหัส CLO/LO/SLO)',
-        'บทที่ 4: กระบวนการทำงาน ตาราง Mapping จุดควบคุมสำคัญ และตารางเปรียบเทียบขนาดใหญ่ + ภาพประกอบ 2 ภาพ',
+        'บทที่ 3: เนื้อหาเชิงลึกตามหัวข้อย่อยและกรณีศึกษาต่างประเทศ/แนวปฏิบัติมาตรฐานสากล (Best Practices)',
+        'บทที่ 4: กระบวนการทำงาน ตารางเชื่อมโยงจุดควบคุมสำคัญ และตารางเปรียบเทียบเชิงวิเคราะห์ + ภาพประกอบ 2 ภาพ',
       ],
       isFinalSection: false,
     },
     {
       chapterNumber: 3,
-      title: `ส่วนที่ 3: บทที่ 5–6 กรณีศึกษาเชิงลึก 2 กรณี Workshop 20 นาที Rubric 10 คะแนน Mini-Quiz กำกับ SLO และบรรณานุกรม APA 7th (≥ 10 แหล่ง)`,
+      title: `ส่วนที่ 3: บทที่ 5–6 กรณีศึกษาเชิงลึก กิจกรรม Workshop แบบทดสอบท้ายบท และบรรณานุกรม`,
       targetPages: part3Pages,
       targetWords: Math.max(2800, part3Pages * 420),
       subtopicsCovered: [
         'บทที่ 5: การวิเคราะห์เชิงประยุกต์ (Gap Analysis) + กรณีศึกษาเชิงลึก 2 กรณี + ตารางวิเคราะห์แนวคำตอบ + ภาพประกอบ 1–2 ภาพ',
-        'บทที่ 6 (วัดประเมินผลตาม SLO): Workshop 20 นาที + ใบงานแม่แบบเปล่า + Scoring Rubric 10 คะแนนระบุ SLO + Mini-Quiz ปรนัย 5 ข้อ/อัตนัย 2 ข้อกำกับ SLO ท้ายทุกข้อพร้อมเฉลย + Key Takeaways',
+        'บทที่ 6: กิจกรรม Workshop 20 นาที + ใบงานแม่แบบ + เกณฑ์การให้คะแนน 10 คะแนน + แบบทดสอบท้ายบทพร้อมเฉลย + บทสรุปสาระสำคัญ',
         'บรรณานุกรม APA 7th Edition อย่างน้อย 10 แหล่ง (3 หมวดหมู่)',
       ],
       isFinalSection: true,
@@ -1020,7 +1338,9 @@ export async function generateTextbookBlueprint(
     rawChapters.length === 3
       ? rawChapters.map((ch, idx) => ({
           chapterNumber: idx + 1,
-          title: normalizeThaiDigitsToArabic(String(ch.title || defaultThreeParts[idx].title)),
+          title: stripCloTagsFromHeading(
+            normalizeThaiDigitsToArabic(String(ch.title || defaultThreeParts[idx].title))
+          ),
           targetPages: Math.max(6, Number(ch.targetPages) || defaultThreeParts[idx].targetPages),
           targetWords: Math.max(2800, Number(ch.targetWords) || defaultThreeParts[idx].targetWords),
           subtopicsCovered: Array.isArray(ch.subtopicsCovered)
@@ -1045,9 +1365,11 @@ export async function generateTextbookBlueprint(
   }
 
   return {
-    title: normalizeThaiDigitsToArabic(parsed.title?.trim() || `เอกสารประกอบการสอน: ${targetSubtopic}`),
+    title: stripCloTagsFromHeading(
+      normalizeThaiDigitsToArabic(parsed.title?.trim() || `เอกสารประกอบการสอน: ${targetSubtopic}`)
+    ),
     subtitle: normalizeThaiDigitsToArabic(
-      `${config.courseLabel} · ${config.weekLabel} · OBE 90 นาที · เป้าหมาย ${sumPages} หน้า A4`
+      `${config.courseLabel} · ${config.weekLabel}`
     ),
     weekLabel: normalizeThaiDigitsToArabic(config.weekLabel),
     subtopicIndex: config.activeSubtopicIndex,
@@ -1094,71 +1416,61 @@ export async function generateTextbookChapter(
 > *คำค้นหาภาพ CC0 (Wikimedia Commons / Rawpixel / PxHere):* \`"English Keywords"\`
 > *Prompt สำหรับสร้างภาพ (AI Image Prompt):* \`"Clean modern educational flat vector illustration of ..., cool blue and light green palette, white background, no text"\``;
 
-  const constructiveAlignmentReminder = `**กติกาบังคับข้อที่ 4 — ความสอดคล้องเชิงสร้างสรรค์ (Constructive Alignment):**
-- เนื้อหาทุกบท ทุกหัวข้อย่อย กิจกรรมทุกชิ้น เกณฑ์ Rubric ทุกข้อ และข้อสอบทุกข้อ **ต้องระบุรหัสเชื่อมโยง (Tag) ว่าตอบโจทย์ CLO, LO และ SLO ข้อใดอย่างชัดเจน** (เช่น \`[CLO 1 | LO 1.1 | SLO 1.1]\`) ให้ตรงกับตาราง Alignment Matrix ในขั้นตอนที่ 2`;
+  const constructiveAlignmentReminder = `**กติกาบังคับข้อที่ 4 — รูปแบบตำราเรียนระดับอุดมศึกษาที่สะอาดและน่าอ่าน:**
+- **ห้ามใส่ป้าย [CLO ...] / [LO ...] / [SLO ...] ลงในหัวข้อระดับ \`#\`, \`##\`, \`###\`, \`####\` โดยเด็ดขาด** (ชื่อบทและชื่อหัวข้อย่อยต้องสะอาดเป็นธรรมชาติเหมือนตำราเรียนตีพิมพ์จริง)
+- **ห้ามใส่โค้ด (Code Block), แท็ก HTML/SVG ดิบ, หรือข้อความ Metadata สำหรับอาจารย์** ปะปนในเนื้อหาสำหรับผู้เรียน
+- **การใช้ตารางอย่างเหมาะสม:** ใช้ Markdown Table เฉพาะข้อมูลเปรียบเทียบหลายคอลัมน์, ตารางคำศัพท์, เมทริกซ์, หรือเกณฑ์การให้คะแนนเท่านั้น **ห้ามนำข้อความเรียงลำดับข้อ (1, 2, 3...) ธรรมดาไปใส่ในตาราง** ให้เขียนเป็นข้อความธรรมดาหรือหัวข้อย่อยต่อเนื่อง
+- **ห้ามตัดบรรทัดกลางประโยค:** ทุกย่อหน้าต้องจบใจความสมบูรณ์ก่อนขึ้นบรรทัดใหม่ (เช่น จบประโยคที่ "พิจารณาได้หลายมิติ" แล้วจึงขึ้นย่อหน้าใหม่ "มิติแรก คือ...")
+- เนื้อหาต้องสอดคล้องกับผลลัพธ์การเรียนรู้ประจำสัปดาห์อย่างเป็นธรรมชาติผ่านสาระการเรียนรู้ กิจกรรม และแบบทดสอบ โดยทุกบทต้องมี **การอ้างอิงในเนื้อหาแบบ APA 7th Edition** (เช่น \`(ชื่อผู้แต่ง, ปี)\`) และ **หัวคอลัมน์ตารางภาษาไทยที่ระบุวัตถุประสงค์ชัดเจน**`;
 
   let partSpecificRequirements = '';
   if (chapter.chapterNumber === 1) {
-    partSpecificRequirements = `# ภารกิจขั้นตอนที่ 3 — เขียนเนื้อหาฉบับเต็ม ส่วนที่ 1 (${chapter.targetPages} หน้า A4 / บังคับไม่น้อยกว่า ${targetWords.toLocaleString()} คำ เพื่อรวมครบ ≥ ${blueprint.targetPages} หน้า A4)
-จงเขียน **ส่วนที่ 1** ของเอกสารประกอบการสอนสำหรับ **${config.weekLabel}** หัวข้อย่อย **"${targetSubtopic}"** ให้ครบถ้วนสมบูรณ์ตามโครงสร้างมาตรฐาน OBE ต่อไปนี้:
+    partSpecificRequirements = `# ภารกิจขั้นตอนที่ 3 — เขียนเนื้อหาตำราเรียนฉบับเต็ม ส่วนที่ 1 (${chapter.targetPages} หน้า A4 / บังคับไม่น้อยกว่า ${targetWords.toLocaleString()} คำ เพื่อรวมครบ ≥ ${blueprint.targetPages} หน้า A4)
+จงเขียน **ส่วนที่ 1** ของเอกสารประกอบการสอนสำหรับ **${config.weekLabel}** หัวข้อย่อย **"${targetSubtopic}"** โดย **เริ่มตรงที่บทที่ 1 ทันที** (ห้ามใส่หน้าปกซ้ำ, ห้ามใส่ตารางแผนบริหารการสอน 90 นาที, ห้ามใส่ตารางเชื่อมโยง 5 คอลัมน์ OBE ปนก่อนบทที่ 1 เพราะแยกไว้อีกชุดต่างหากแล้ว):
 
-1. **หน้าปกเอกสารประกอบการสอนและรายละเอียดรายวิชา**
-   - ชื่อเอกสาร, รหัสวิชา, ชื่อวิชา, หน่วยกิต, สัปดาห์ที่สอน, เวลาที่ใช้สอน (ไม่น้อยกว่า 90 นาที), กลุ่มผู้เรียน (${config.learnerAudience}), และบทนำภาพรวมรายสัปดาห์
-2. **แผนบริหารการสอนประจำสัปดาห์ (OBE Management Plan)**
-   - **ตารางเชื่อมโยงเชิงลึกประจำสัปดาห์ (บังคับรูปแบบ 5 คอลัมน์เป๊ะๆ):**
-     * ใช้หัวข้อ \`### ตารางเชื่อมโยงเชิงลึกประจำสัปดาห์\` และหัวคอลัมน์ \`| สัปดาห์ | CLO | LO | SLO | วิธีการวัดและประเมินผลในแต่ละสัปดาห์ |\`
-     * ในแถวของ **${config.weekLabel}** ต้องระบุจำนวนข้อและอธิบายเป็นรายข้อครบทั้ง 4 คอลัมน์ (ใช้ \`<br>\` คั่นแต่ละข้อในเซลล์):
-       1) **CLO:** ระบุจำนวน CLO หลักประจำสัปดาห์ (เช่น \`**มีทั้งหมด X ข้อ:**\`) และอธิบายเป็นรายข้อประจำสัปดาห์ครบทุกข้อ
-       2) **LO:** ระบุจำนวน LO ย่อยประจำสัปดาห์ (เช่น \`**มีทั้งหมด X ข้อ:**\`) และอธิบายเป็นรายข้อประจำสัปดาห์ครบทุกข้อ
-       3) **SLO:** ระบุจำนวน SLO ประจำสัปดาห์ตาม Bloom's Taxonomy (เช่น \`**มีทั้งหมด X ข้อ:**\`) และอธิบายเป็นรายข้อประจำสัปดาห์ครบทุกข้อ
-       4) **วิธีการวัดและประเมินผลในแต่ละสัปดาห์:** ระบุจำนวนวิธี (เช่น \`**มีทั้งหมด X วิธี:**\`) และอธิบายเป็นรายข้อประจำสัปดาห์ (Formative & Summative)
-   - **ตารางแผนการสอน 90 นาที** (แบ่งช่วงเวลา บรรยาย กรณีศึกษา Workshop 20 นาที และสรุปผล **พร้อมระบุรหัส SLO ที่วัดผลในแต่ละช่วงเวลา** และแนวทางสอนทั้ง On-site/Online)
-   - **ตารางคำศัพท์น่ารู้ (Glossary) จำนวน 6–8 คำ** (คำศัพท์ภาษาไทย–อังกฤษ, ความหมายเข้าใจง่ายสำหรับ Gen X/Y/Z, และตัวอย่างการนำไปใช้)
-3. **บทที่ 1 และ บทที่ 2 (เนื้อหาเชิงลึกเต็มรูปแบบ ห้ามเขียนย่อ! พร้อม Tag กำกับ CLO/LO/SLO ชัดเจน)**
-   - **บทที่ 1** *(ระบุ Tag ตอบโจทย์ CLO / LO / SLO ข้อใดใต้ชื่อบทและทุกหัวข้อย่อย)*: ปูพื้นฐานทฤษฎี นิยาม ความเป็นมา และบริบทความสำคัญในยุคปัจจุบัน
-   - **บทที่ 2** *(ระบุ Tag ตอบโจทย์ CLO / LO / SLO ข้อใดใต้ชื่อบทและทุกหัวข้อย่อย)*: หลักการสำคัญ องค์ประกอบ **ตารางเปรียบเทียบความแตกต่าง (Markdown Table)** และตัวอย่างการประยุกต์ใช้
-   - **บังคับความยาวและความลึก:** ทุกหัวข้อย่อย (เช่น 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 2.4) ต้องเขียนอธิบายเชิงลึกอย่างน้อย **4–5 ย่อหน้าเต็ม** (ย่อหน้าละ 5–7 ประโยค) พร้อมกรณีศึกษาจริงและตัวอย่างการประยุกต์ใช้ เพื่อให้ส่วนที่ 1 มีความยาวเต็มอิ่ม **${chapter.targetPages} หน้า A4 (≥ ${targetWords.toLocaleString()} คำ)** ห้ามเขียนเป็น Bullet สั้นๆ ลอยๆ
+1. **บทที่ 1: ปูพื้นฐานทฤษฎี นิยาม และบริบทความสำคัญในยุคปัจจุบัน**
+   - แบ่งหัวข้อย่อยเป็นระบบ (เช่น \`### 1.1 ...\`, \`### 1.2 ...\`, \`### 1.3 ...\`, \`### 1.4 ...\`) โดย **ไม่ใส่รหัส CLO/LO/SLO ในหัวข้อ**
+   - อธิบายนิยาม ความเป็นมา วิวัฒนาการ กรอบทฤษฎี และบริบทความสำคัญในยุคปัจจุบันพร้อม **การอ้างอิงในเนื้อหาแบบ APA 7th Edition**
+   - แทรกตารางคำศัพท์สำคัญประกอบบทเรียน (6–8 คำ) ที่มีชื่อคอลัมน์ภาษาไทยสื่อความหมายชัดเจน เช่น \`| คำศัพท์ภาษาไทยและภาษาอังกฤษ | คำอธิบายความหมายเชิงวิชาการ | ตัวอย่างการนำไปประยุกต์ใช้ในภาคปฏิบัติ |\`
+2. **บทที่ 2: หลักการสำคัญ โครงสร้างองค์ประกอบ และการประยุกต์ใช้**
+   - แบ่งหัวข้อย่อยเป็นระบบ (เช่น \`### 2.1 ...\`, \`### 2.2 ...\`, \`### 2.3 ...\`, \`### 2.4 ...\`)
+   - เจาะลึกหลักการ องค์ประกอบ และจัดทำ **ตารางเปรียบเทียบความแตกต่างเชิงวิเคราะห์ (Markdown Table)** ที่มีหัวคอลัมน์ชัดเจนครบทุกช่องและจำนวนคอลัมน์เท่ากันทุกแถว
+   - **บังคับความยาวและความลึกแบบตำราเรียน:** ทุกหัวข้อย่อยต้องเขียนอธิบายเชิงลึกอย่างน้อย **4–5 ย่อหน้าเต็ม** (แต่ละย่อหน้ายาวไม่เกิน 4–6 บรรทัด) พร้อมตัวอย่างจริงและคำอ้างอิง APA 7th เพื่อให้ส่วนที่ 1 มีความยาวเต็มอิ่ม **${chapter.targetPages} หน้า A4 (≥ ${targetWords.toLocaleString()} คำ)** ห้ามเขียนเป็น Bullet สั้น ๆ ลอย ๆ
    - **แทรกจุดวางภาพประกอบจำนวน 2 ภาพ** (ภาพที่ 1.1 ในบทที่ 1 และ ภาพที่ 2.1 ในบทที่ 2) ตามรูปแบบบังคับด้านล่าง`;
   } else if (chapter.chapterNumber === 2 && !chapter.isFinalSection) {
-    partSpecificRequirements = `# ภารกิจขั้นตอนที่ 3 — เขียนเนื้อหาฉบับเต็ม ส่วนที่ 2 (${chapter.targetPages} หน้า A4 / ประมาณ ${targetWords.toLocaleString()}–4,000 คำ)
-จงเขียน **ส่วนที่ 2** ต่อเนื่องจากส่วนที่ 1 สำหรับ **${config.weekLabel}** หัวข้อย่อย **"${targetSubtopic}"** ให้ครบถ้วนสมบูรณ์ตามโครงสร้างมาตรฐาน OBE ต่อไปนี้:
+    partSpecificRequirements = `# ภารกิจขั้นตอนที่ 3 — เขียนเนื้อหาตำราเรียนฉบับเต็ม ส่วนที่ 2 (${chapter.targetPages} หน้า A4 / ประมาณ ${targetWords.toLocaleString()}–4,000 คำ)
+จงเขียน **ส่วนที่ 2** ต่อเนื่องจากบทที่ 2 สำหรับ **${config.weekLabel}** หัวข้อย่อย **"${targetSubtopic}"** (ห้ามใส่ป้าย CLO/LO/SLO ในหัวข้อ และต้องมีการอ้างอิงในเนื้อหา APA 7th ครบทุกหัวข้อ):
 
-1. **บทที่ 3: เนื้อหาเชิงลึกตามหัวข้อย่อยและแนวปฏิบัติที่เป็นเลิศ (Best Practices / กรณีศึกษาต่างประเทศ)**
-   - *(ระบุ Tag ตอบโจทย์ CLO / LO / SLO ข้อใดใต้ชื่อบทและทุกหัวข้อย่อย)*
-   - เจาะลึกองค์ความรู้หลักตามหัวข้อย่อยที่เลือกอย่างละเอียด (3.1, 3.2, 3.3)
-   - ยกตัวอย่าง **กรณีศึกษาต่างประเทศหรือแนวปฏิบัติมาตรฐานสากล (International Best Practices)** และข้อกฎหมาย/มาตรฐานกำกับดูแลที่ตรวจสอบได้จริง (ห้ามแต่งเลขมาตราเอง หากไม่แน่ใจให้ใส่ \`[ตรวจสอบเลขมาตราเพิ่มเติม]\`)
-   - เขียนอธิบายเชิงลึกทุกหัวข้อย่อยอย่างน้อย **3–5 ย่อหน้าเต็ม**
-2. **บทที่ 4: กระบวนการทำงาน ตาราง Mapping และจุดควบคุมสำคัญ (Key Control Points)**
-   - *(ระบุ Tag ตอบโจทย์ CLO / LO / SLO ข้อใดใต้ชื่อบทและทุกหัวข้อย่อย)*
-   - อธิบายขั้นตอนกระบวนการทำงานอย่างเป็นระบบทีละขั้น (4.1, 4.2, 4.3)
-   - จัดทำ **ตารางเปรียบเทียบขนาดใหญ่ / ตาราง Mapping (Markdown Table)** เชื่อมโยงขั้นตอน กระบวนการ จุดควบคุมสำคัญ (Key Controls) ความเสี่ยง มาตรฐาน/กฎหมายที่เกี่ยวข้อง และผู้รับผิดชอบ
-   - เขียนอธิบายเชิงลึกทุกหัวข้อย่อยอย่างน้อย **3–5 ย่อหน้าเต็ม** พร้อมตัวอย่างการนำไปใช้ในองค์กรจริง
+1. **บทที่ 3: เนื้อหาเชิงลึกตามหัวข้อย่อยและแนวปฏิบัติที่เป็นเลิศระดับสากล (International Best Practices)**
+   - เจาะลึกองค์ความรู้หลักตามหัวข้อย่อยอย่างละเอียด (3.1, 3.2, 3.3, 3.4)
+   - ยกตัวอย่าง **กรณีศึกษาต่างประเทศหรือแนวปฏิบัติมาตรฐานสากล** และข้อกฎหมาย/มาตรฐานกำกับดูแลที่ตรวจสอบได้จริงพร้อม **คำอ้างอิง APA 7th ในเนื้อหา** (ห้ามแต่งเลขมาตราเอง หากไม่แน่ใจให้ใส่ \`[ตรวจสอบเลขมาตราเพิ่มเติม]\`)
+   - เขียนอธิบายเชิงลึกทุกหัวข้อย่อยอย่างน้อย **4–5 ย่อหน้าเต็ม**
+2. **บทที่ 4: กระบวนการทำงานเชิงระบบและจุดควบคุมสำคัญ (Operational Processes & Key Control Points)**
+   - อธิบายขั้นตอนกระบวนการทำงานอย่างเป็นระบบทีละขั้น (4.1, 4.2, 4.3, 4.4)
+   - จัดทำ **ตารางเชื่อมโยงกระบวนการและจุดควบคุมสำคัญ (Markdown Table)** ที่มีหัวคอลัมน์ภาษาไทยชัดเจน ระบุขั้นตอน, กิจกรรมหลัก, ความเสี่ยง, จุดควบคุมสำคัญ, มาตรฐาน/กฎหมายที่เกี่ยวข้อง, และผู้รับผิดชอบ
+   - เขียนอธิบายเชิงลึกทุกหัวข้อย่อยอย่างน้อย **4–5 ย่อหน้าเต็ม** พร้อมตัวอย่างการนำไปใช้ในองค์กรจริง
 3. **แทรกจุดวางภาพประกอบจำนวน 2 ภาพ** (ภาพที่ 3.1 ในบทที่ 3 และ ภาพที่ 4.1 ในบทที่ 4) ตามรูปแบบบังคับด้านล่าง`;
   } else {
-    partSpecificRequirements = `# ภารกิจขั้นตอนที่ 3 — เขียนเนื้อหาฉบับเต็ม ส่วนที่ 3 (${chapter.targetPages} หน้า A4 / ประมาณ ${targetWords.toLocaleString()}–4,000 คำ)
-จงเขียน **ส่วนที่ 3 (ส่วนปิดท้ายสมบูรณ์)** ต่อเนื่องจากส่วนที่ 1–2 สำหรับ **${config.weekLabel}** หัวข้อย่อย **"${targetSubtopic}"** ให้ครบถ้วนทุกองค์ประกอบตามมาตรฐาน OBE ต่อไปนี้:
+    partSpecificRequirements = `# ภารกิจขั้นตอนที่ 3 — เขียนเนื้อหาตำราเรียนฉบับเต็ม ส่วนที่ 3 (${chapter.targetPages} หน้า A4 / ประมาณ ${targetWords.toLocaleString()}–4,000 คำ)
+จงเขียน **ส่วนที่ 3 (ส่วนปิดท้ายสมบูรณ์)** ต่อเนื่องจากบทที่ 4 สำหรับ **${config.weekLabel}** หัวข้อย่อย **"${targetSubtopic}"** (ห้ามใส่ป้าย CLO/LO/SLO ในหัวข้อใหญ่ และต้องมีการอ้างอิง APA 7th ครบถ้วน):
 
-1. **บทที่ 5: การวิเคราะห์เชิงประยุกต์ (เช่น Gap Analysis / การแก้ปัญหาเชิงระบบ)**
-   - *(ระบุ Tag ตอบโจทย์ CLO / LO / SLO ข้อใดใต้ชื่อบทและทุกหัวข้อย่อย)*
-   - อธิบายกรอบแนวคิดและขั้นตอนการทำ Gap Analysis หรือการวิเคราะห์แก้ปัญหาอย่างละเอียดอย่างน้อย 3–5 ย่อหน้าเต็ม
-   - **กรณีศึกษาเชิงลึก (Case Studies) อย่างน้อย 2 กรณี** (กรณีศึกษาที่ 1 และ กรณีศึกษาที่ 2) ที่มีข้อมูลบริบทตัวละคร/องค์กร ปัญหา ข้อกฎหมายหรือมาตรฐานที่เกี่ยวข้องอย่างสมจริง พร้อมระบุรหัส CLO/LO/SLO ที่แต่ละกรณีศึกษาฝึกปฏิบัติ
-   - **ตารางวิเคราะห์แนวคำตอบของทั้ง 2 กรณีศึกษา** (ระบุประเด็นปัญหา, ช่องว่าง/ความเสี่ยง, ข้อกฎหมาย/มาตรฐานอ้างอิง, แนวทางแก้ไขเชิงปฏิบัติ, ผลลัพธ์ที่คาดหวัง, และรหัส SLO ที่เกี่ยวข้อง)
-   - **แทรกจุดวางภาพประกอบจำนวน 1–2 ภาพ** (ภาพที่ 5.1 แผนภาพ Gap Analysis/กรอบแก้ปัญหา และ ภาพที่ 5.2 แผนผังสรุปบทเรียนจากกรณีศึกษา) ตามรูปแบบบังคับด้านล่าง
-2. **บทที่ 6: กิจกรรมการเรียนรู้และการวัดประเมินผลตาม SLO (Active Learning & OBE Assessment)**
-   - **กิจกรรมกลุ่ม Active Learning Workshop (20 นาที):** ระบุรหัส CLO / LO / SLO ที่วัดผลอย่างชัดเจน, วัตถุประสงค์, โจทย์สถานการณ์, บทบาทสมาชิกกลุ่ม, ขั้นตอนดำเนินการแบ่งเวลาครบ 20 นาที (รองรับทั้ง On-site และ Online)
-   - **ใบงานแม่แบบเปล่า (Worksheet Template):** จัดทำในรูปแบบตาราง/กรอบช่องกรอกที่ผู้สอนนำไปพิมพ์แจกนักศึกษาได้จริง พร้อมระบุรหัส SLO กำกับในแต่ละส่วนของใบงาน
-   - **เกณฑ์การให้คะแนน (Scoring Rubric 10 คะแนน):** จัดทำตาราง Rubric ครบทุกเกณฑ์การประเมินและระดับคะแนนรวม 10 คะแนนเต็ม **โดยบังคับต้องมีคอลัมน์ระบุชัดเจนว่าแต่ละเกณฑ์วัดผล SLO ข้อใด**
-   - **แบบทดสอบท้ายบท (Mini-Quiz) — บังคับกำกับรหัส SLO ท้ายข้อสอบทุกข้อ:**
-     * ข้อสอบ **ปรนัย 5 ข้อ** (4 ตัวเลือก ก/ข/ค/ง) — กำกับรหัส \`(วัดผล: SLO X.X / CLO X)\` ท้ายคำถามทุกข้อ
-     * ข้อสอบ **อัตนัย 2 ข้อ** (เชิงวิเคราะห์ประยุกต์) — กำกับรหัส \`(วัดผล: SLO X.X / CLO X)\` ท้ายคำถามทุกข้อ
-     * แนบ **เฉลยและคำอธิบายเหตุผลอย่างละเอียดครบทั้ง 7 ข้อ** พร้อมชี้ให้เห็นว่าแต่ละข้อประเมินพฤติกรรมตาม SLO อย่างไร
-   - **บทสรุปสาระสำคัญ (Key Takeaways):** สรุปประเด็นหลักเชื่อมโยงกลับไปยัง CLO, LO และ SLO ประจำสัปดาห์ครบทุกข้อ
-3. **บรรณานุกรมและแหล่งอ้างอิง (APA 7th Edition) — บังคับไม่น้อยกว่า 10 แหล่งที่ตรวจสอบได้จริง!**
+1. **บทที่ 5: การวิเคราะห์เชิงประยุกต์และกรณีศึกษาเชิงลึก**
+   - อธิบายกรอบแนวคิดและขั้นตอนการวิเคราะห์ปัญหา (เช่น Gap Analysis) อย่างละเอียดอย่างน้อย 4–5 ย่อหน้าเต็มพร้อมคำอ้างอิง APA 7th
+   - **กรณีศึกษาเชิงลึก (Case Studies) อย่างน้อย 2 กรณี** (กรณีศึกษาที่ 1 และ กรณีศึกษาที่ 2) ที่มีข้อมูลบริบทองค์กร ปัญหา ข้อกฎหมายหรือมาตรฐานที่เกี่ยวข้องอย่างสมจริงและทันสมัย
+   - **ตารางวิเคราะห์แนวคำตอบของทั้ง 2 กรณีศึกษา** (หัวคอลัมน์ภาษาไทยชัดเจน: ประเด็นปัญหา | ช่องว่างและความเสี่ยง | มาตรฐานหรือกฎหมายที่เกี่ยวข้อง | แนวทางแก้ไขเชิงปฏิบัติ | ผลลัพธ์ที่คาดหวัง)
+   - **แทรกจุดวางภาพประกอบจำนวน 1–2 ภาพ** (ภาพที่ 5.1 และ ภาพที่ 5.2) ตามรูปแบบบังคับด้านล่าง
+2. **บทที่ 6: กิจกรรมการเรียนรู้ แบบฝึกหัด และบทสรุปสาระสำคัญ**
+   - **กิจกรรมกลุ่มเชิงปฏิบัติการ (Active Learning Workshop 20 นาที):** วัตถุประสงค์, โจทย์สถานการณ์, บทบาทสมาชิกกลุ่ม, ขั้นตอนดำเนินการแบ่งเวลาครบ 20 นาที
+   - **ใบงานฝึกปฏิบัติ (Worksheet Template):** จัดทำเป็นตารางช่องกรอกชัดเจนที่นักศึกษาใช้ฝึกปฏิบัติได้จริง
+   - **เกณฑ์การประเมินผลกิจกรรม (Scoring Rubric 10 คะแนน):** ตาราง Rubric ระบุเกณฑ์การประเมินและระดับคะแนนรวม 10 คะแนนเต็มด้วยหัวคอลัมน์ที่ชัดเจน
+   - **แบบทดสอบท้ายบท (Mini-Quiz):** ปรนัย 5 ข้อ (4 ตัวเลือก ก/ข/ค/ง) + อัตนัย 2 ข้อ พร้อม **เฉลยและคำอธิบายเหตุผลอย่างละเอียดครบทั้ง 7 ข้อ**
+   - **บทสรุปสาระสำคัญประจำบทเรียน (Key Takeaways):** สรุปประเด็นหลักเชื่อมโยงการนำไปใช้งานจริง
+3. **บรรณานุกรมและเอกสารอ้างอิง (APA 7th Edition) — บังคับไม่น้อยกว่า 10 แหล่งที่ตรวจสอบได้จริง สอดคล้องกับการอ้างอิงในเนื้อหา และมีอายุไม่เกิน 10 ปี (${getStage5RecencyWindow().rangeLabel})!**
    - แบ่งหมวดหมู่ชัดเจน 3 หมวดหมู่:
-     * **หมวดที่ 1: ตำราหลักและเอกสารจาก มคอ.3**
-     * **หมวดที่ 2: มาตรฐานสากลและองค์กรระหว่างประเทศ**
-     * **หมวดที่ 3: หน่วยงานกำกับดูแลและฐานข้อมูลกฎหมายของประเทศไทยที่ตรวจสอบได้จริง**
-   - ห้ามแต่งชื่อหนังสือหรือเลขมาตราเองเด็ดขาด หากรายการใดควรตรวจสอบเพิ่มเติมให้ระบุ \`[ตรวจสอบเลขมาตราเพิ่มเติม]\``;
+     * **หมวดที่ 1: ตำราหลักและเอกสารวิชาการ** (ฉบับพิมพ์ไม่เกิน 10 ปี ในช่วง ${getStage5RecencyWindow().rangeLabel})
+     * **หมวดที่ 2: มาตรฐานสากลและองค์กรระหว่างประเทศ** (ฉบับล่าสุดในช่วง ${getStage5RecencyWindow().rangeLabel})
+     * **หมวดที่ 3: หน่วยงานกำกับดูแล งานวิจัย และฐานข้อมูลกฎหมายของประเทศไทยที่ตรวจสอบได้จริง** (ในช่วง ${getStage5RecencyWindow().rangeLabel})
+   - **บังคับ:** ตรวจสอบปีพิมพ์ (ค.ศ. หรือ พ.ศ.) ของบรรณานุกรมทุกรายการให้อยู่ในช่วง **${getStage5RecencyWindow().rangeLabel}** ห้ามแต่งชื่อหนังสือหรือเลขมาตราเองเด็ดขาด`;
   }
 
   const prompt = `${context}
@@ -1179,6 +1491,7 @@ ${constructiveAlignmentReminder}
 ${figureFormatReminder}
 
 **กติกาบังคับเพิ่มเติม (ห้ามละเว้น):**
+- **ความทันสมัยของข้อมูล (ไม่เกิน 10 ปีนับจากปีปัจจุบัน):** เนื้อหา สถิติ ตัวเลข กรณีศึกษา ข้อมูลอุตสาหกรรม และแหล่งอ้างอิงทั้งหมดต้องอยู่ในช่วงปี **${getStage5RecencyWindow().rangeLabel}** เท่านั้น ห้ามใช้สถิติหรือเอกสารอ้างอิงที่เก่ากว่า 10 ปีเป็นข้อมูลหลัก (ยกเว้นทฤษฎีคลาสสิกหรือตัวบทกฎหมายหลักที่ยังบังคับใช้ซึ่งต้องเชื่อมโยงกับบริบทล่าสุดในช่วง ${getStage5RecencyWindow().rangeLabel})
 - ใช้ **ตัวเลขอารบิกทั้งหมด (0–9)** ห้ามใช้เลขไทย (๐–๙) ในทุกส่วนของเอกสาร
 - ปฏิบัติตาม **กติกาการจัดรูปแบบภาษาไทยสำหรับไฟล์ Word** อย่างเคร่งครัด: เคาะเว้นวรรค 1 เคาะระหว่างประโยค/ใจความ, หน้าและหลังคำภาษาอังกฤษหรือตัวเลข (เช่น "มาตรฐาน ISO 37301 จำนวน 6 ข้อ"), หน้าและหลังเครื่องหมาย \`ๆ\` (เช่น "ต่าง ๆ", "อื่น ๆ"), ด้านนอกวงเล็บ \`(...)\` และอัญประกาศ \`"..."\` โดยไม่เว้นด้านใน, และหน้าคำเชื่อม "อย่างไรก็ตาม", "นอกจากนี้", "ดังนั้น", "ทั้งนี้"
 - **การจัดย่อหน้า:** เขียนแต่ละย่อหน้าความยาวไม่เกิน **4–6 บรรทัด** เพื่อไม่ให้ข้อความเป็นพืด (Wall of Text), **ห้ามตัดบรรทัด (Enter) กลางประโยค**, และเว้นบรรทัดว่างชัดเจนก่อนขึ้นหัวข้อหลัก (\`#\`, \`##\`)
@@ -1226,8 +1539,8 @@ ${figureFormatReminder}
 จงเขียน **เนื้อหาวิชาการเชิงลึกเพิ่มเติมอีกอย่างน้อย ${deficitWords.toLocaleString()} คำ** โดย:
 1. โฟกัสที่: **${expansionTopicFocus}**
 2. **ห้ามเขียนซ้ำ** หน้าปก ตารางแผนการสอน 90 นาที บทนำ หรือย่อหน้าเดิมที่เขียนไปแล้ว ให้ต่อยอดด้วยหัวข้อย่อยใหม่ระดับ \`###\` ที่ลงลึกในรายละเอียดมากขึ้นอย่างเป็นธรรมชาติ
-3. ทุกหัวข้อย่อยใหม่ต้องเขียนอธิบายเชิงลึก **4–5 ย่อหน้าเต็ม** (แต่ละย่อหน้ายาวไม่เกิน **4–6 บรรทัด** ห้ามตัดบรรทัดกลางประโยค เคาะเว้นวรรคภาษาไทย-อังกฤษ-ตัวเลข-ไม้ยมก \`ต่าง ๆ\` และคำเชื่อมอย่างเคร่งครัด) พร้อมตารางเปรียบเทียบ Markdown Table อย่างน้อย 1 ตาราง และระบุรหัสเชื่อมโยง **Constructive Alignment** (\`[CLO X | LO X.X | SLO X.X]\`) ชัดเจน
-4. ใช้ **ตัวเลขอารบิกทั้งหมด (0–9)** ห้ามแต่งเลขมาตราหรือกฎหมายเอง (หากไม่แน่ใจให้ใส่ \`[ตรวจสอบเลขมาตราเพิ่มเติม]\`)
+3. ทุกหัวข้อย่อยใหม่ต้องเขียนอธิบายเชิงลึก **4–5 ย่อหน้าเต็ม** (แต่ละย่อหน้ายาวไม่เกิน **4–6 บรรทัด** ห้ามตัดบรรทัดกลางประโยค เคาะเว้นวรรคภาษาไทย-อังกฤษ-ตัวเลข-ไม้ยมก \`ต่าง ๆ\` และคำเชื่อมอย่างเคร่งครัด) พร้อมตารางเปรียบเทียบ Markdown Table อย่างน้อย 1 ตารางที่มีหัวคอลัมน์ภาษาไทยสื่อความหมายชัดเจน และ **คำอ้างอิงในเนื้อหาแบบ APA 7th Edition** (ห้ามใส่ป้าย CLO/LO/SLO ในหัวข้อ และห้ามใส่โค้ดหรือ Metadata)
+4. ใช้ **ตัวเลขอารบิกทั้งหมด (0–9)** ห้ามแต่งเลขมาตราหรือกฎหมายเอง (หากไม่แน่ใจให้ใส่ \`[ตรวจสอบเลขมาตราเพิ่มเติม]\`) และ **ข้อมูล สถิติ กรณีศึกษา และแหล่งอ้างอิงทั้งหมดต้องทันสมัยไม่เกิน 10 ปีนับจากปีปัจจุบัน (${getStage5RecencyWindow().rangeLabel})**
 5. ใช้ภาษา **${config.communicationLanguage}** ในระดับภาษา **${config.targetAudienceLanguage?.trim() || config.learnerAudience}** เหมาะกับ **${config.learnerAudience}** และสอดคล้องกับระดับ Bloom's Taxonomy (**${Array.isArray(config.bloomTaxonomyLevels) && config.bloomTaxonomyLevels.length > 0 ? config.bloomTaxonomyLevels.join(', ') : 'Understand, Apply, Analyze'}**) ส่งคืนเฉพาะเนื้อหา Markdown ล้วนโดยไม่มีคำทักทาย
 
 # สรุปหัวข้อที่มีอยู่แล้วในส่วนที่ ${chapter.chapterNumber} (ห้ามเขียนซ้ำ):
@@ -1303,8 +1616,18 @@ ${cleanedMarkdown.slice(0, 2600)}`;
     `ขั้นตอนที่ 3: เขียนเนื้อหาส่วนที่ ${chapter.chapterNumber} เสร็จแล้ว กำลังสร้างภาพประกอบวิชาการ ${figuresToRender.length} ภาพ...`
   );
 
+  // Assign distinct, topic-matched studio layouts across all figures in this part (and varied across parts 1-3)
+  const usedPartLayouts: Stage5InfographicLayout[] = [];
+  const plannedFigures = figuresToRender.map((fig, idx) => {
+    const globalFigureIdx = (chapter.chapterNumber - 1) * 2 + idx;
+    const preferredLayout = pickDiverseStage5Layout(fig.title, fig.caption, globalFigureIdx, usedPartLayouts);
+    const avoidLayouts = [...usedPartLayouts];
+    usedPartLayouts.push(preferredLayout);
+    return { fig, globalFigureIdx, preferredLayout, avoidLayouts };
+  });
+
   const illustrations = await Promise.all(
-    figuresToRender.map((fig) =>
+    plannedFigures.map(({ fig, globalFigureIdx, preferredLayout, avoidLayouts }) =>
       generateSingleIllustration({
         figureId: fig.figureId,
         title: fig.title,
@@ -1316,16 +1639,28 @@ ${cleanedMarkdown.slice(0, 2600)}`;
         weekLabel: config.weekLabel,
         subtopicTitle: targetSubtopic,
         chapterTitle: chapter.title,
+        preferredLayout,
+        avoidLayouts,
+        figureIndex: globalFigureIdx,
       })
     )
   );
 
+  // Strip all AI image prompt lines, CC0 keywords, raw code/HTML, noisy metadata, pre-chapter admin,
+  // and CLO/LO/SLO tags from headings AFTER extracting figure specs — converting slots cleanly to [[FIGURE:X.X|Title]]
+  const learnerCleanMarkdown = sanitizeStage5LearnerMarkdown(cleanedMarkdown, {
+    groundingSources: chapter.isFinalSection ? allGroundingSources : [],
+    preserveFigureMarkers: true,
+    stripPreChapterAdmin: true,
+    keepAlignmentNoteLines: false,
+  });
+
   return {
     number: chapter.chapterNumber,
-    title: normalizeThaiDigitsToArabic(chapter.title),
-    markdown: cleanedMarkdown,
+    title: stripCloTagsFromHeading(normalizeThaiDigitsToArabic(chapter.title)),
+    markdown: learnerCleanMarkdown,
     targetPages: chapter.targetPages,
-    wordCount: countThaiAndEnglishWords(cleanedMarkdown),
+    wordCount: countThaiAndEnglishWords(learnerCleanMarkdown),
     illustrations,
     groundingSources: allGroundingSources.length > 0 ? allGroundingSources : undefined,
   };

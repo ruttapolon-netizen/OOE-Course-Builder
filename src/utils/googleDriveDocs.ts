@@ -32,6 +32,11 @@ export function getStageDriveSubfolderName(stage: number): string | null {
   return STAGE_DRIVE_SUBFOLDER_NAMES[stage] ?? null;
 }
 
+export function formatDriveWeekFolderName(weekNumber: number): string {
+  const safeWeek = Math.max(1, Math.floor(Number(weekNumber) || 1));
+  return `week${String(safeWeek).padStart(2, '0')}`;
+}
+
 export const GOOGLE_CLOUD_PROJECT_ID = firebaseConfig.projectId;
 export const OAUTH_TEST_USERS_CONSOLE_URL = `https://console.cloud.google.com/auth/audience?project=${encodeURIComponent(firebaseConfig.projectId)}`;
 
@@ -126,9 +131,22 @@ export class GoogleDriveUploadError extends Error {
 // Strict in-memory OAuth access token cache (never persisted to localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
 let cachedVerifiedEmail: string | null = null;
+let cachedProfile: GoogleAccountProfile | null = null;
 let isSigningIn = false;
+let inFlightSignInPromise: Promise<{
+  profile: GoogleAccountProfile;
+  accessToken: string;
+}> | null = null;
 let firebaseAppInstance: FirebaseApp | null = null;
 let firebaseAuthInstance: Auth | null = null;
+let firebaseAuthObserverInitialized = false;
+
+type GoogleWorkspaceAuthListener = (
+  profile: GoogleAccountProfile | null,
+  hasAccessToken: boolean
+) => void;
+
+const authStateListeners = new Set<GoogleWorkspaceAuthListener>();
 
 function getFirebaseAuth(): Auth {
   if (!firebaseAppInstance) {
@@ -150,6 +168,103 @@ function toAccountProfile(user: User | null): GoogleAccountProfile | null {
   };
 }
 
+function resolveCurrentSnapshot(): {
+  profile: GoogleAccountProfile | null;
+  hasAccessToken: boolean;
+} {
+  const auth = getFirebaseAuth();
+  const currentUser = auth.currentUser;
+
+  if (cachedProfile && isAllowedSpuEmail(cachedProfile.email)) {
+    const activeToken = getCachedGoogleAccessToken();
+    return {
+      profile: cachedProfile,
+      hasAccessToken: Boolean(activeToken),
+    };
+  }
+
+  if (currentUser && isAllowedSpuEmail(currentUser.email)) {
+    const base = toAccountProfile(currentUser);
+    const resolvedEmail =
+      cachedVerifiedEmail && isAllowedSpuEmail(cachedVerifiedEmail)
+        ? cachedVerifiedEmail
+        : base?.email || '';
+    const profile = base ? { ...base, email: resolvedEmail } : null;
+    if (profile) {
+      cachedProfile = profile;
+    }
+    const activeToken = getCachedGoogleAccessToken();
+    return {
+      profile,
+      hasAccessToken: Boolean(activeToken),
+    };
+  }
+
+  return {
+    profile: null,
+    hasAccessToken: false,
+  };
+}
+
+function notifyAuthStateListeners(): void {
+  const { profile, hasAccessToken } = resolveCurrentSnapshot();
+  authStateListeners.forEach((listener) => {
+    try {
+      listener(profile, hasAccessToken);
+    } catch {
+      // Isolate individual React subscriber failures
+    }
+  });
+}
+
+function ensureFirebaseAuthObserver(): void {
+  if (firebaseAuthObserverInitialized) return;
+  firebaseAuthObserverInitialized = true;
+  const auth = getFirebaseAuth();
+  onAuthStateChanged(auth, (user) => {
+    // Wait until active popup sign-in finishes setting cachedAccessToken & verifying @spu.ac.th
+    if (isSigningIn) {
+      return;
+    }
+    if (!user) {
+      cachedAccessToken = null;
+      cachedVerifiedEmail = null;
+      cachedProfile = null;
+      notifyAuthStateListeners();
+      return;
+    }
+    if (!isAllowedSpuEmail(user.email)) {
+      cachedAccessToken = null;
+      cachedVerifiedEmail = null;
+      cachedProfile = null;
+      void signOut(auth).catch(() => {});
+      notifyAuthStateListeners();
+      return;
+    }
+    const base = toAccountProfile(user);
+    if (base) {
+      const resolvedEmail =
+        cachedVerifiedEmail && isAllowedSpuEmail(cachedVerifiedEmail)
+          ? cachedVerifiedEmail
+          : base.email;
+      cachedProfile = { ...base, email: resolvedEmail };
+    }
+    notifyAuthStateListeners();
+  });
+}
+
+/**
+ * Returns the synchronous in-memory snapshot of the shared Google Workspace session
+ * so every stage mounts immediately with the latest authenticated state.
+ */
+export function getGoogleWorkspaceAuthSnapshot(): {
+  profile: GoogleAccountProfile | null;
+  hasAccessToken: boolean;
+} {
+  ensureFirebaseAuthObserver();
+  return resolveCurrentSnapshot();
+}
+
 function sanitizeDriveId(rawId?: string | null): string {
   const cleaned = (rawId || '').trim();
   if (!cleaned) return DEFAULT_DRIVE_FOLDER_ID;
@@ -162,13 +277,15 @@ function sanitizeDriveId(rawId?: string | null): string {
 
 function assertAuthorizedSpuSession(): string {
   const auth = getFirebaseAuth();
-  const activeEmail = cachedVerifiedEmail || auth.currentUser?.email || '';
+  const activeEmail = cachedVerifiedEmail || cachedProfile?.email || auth.currentUser?.email || '';
   if (!isAllowedSpuEmail(activeEmail)) {
     cachedAccessToken = null;
     cachedVerifiedEmail = null;
+    cachedProfile = null;
     if (auth.currentUser) {
       void signOut(auth).catch(() => {});
     }
+    notifyAuthStateListeners();
     throw new GoogleDriveUploadError(
       `กรุณาเข้าสู่ระบบด้วยอีเมลของ${REQUIRED_ORG_NAME_TH} (@${REQUIRED_GOOGLE_EMAIL_DOMAIN}) ก่อนอ่านหรือบันทึกไฟล์เข้า Google Drive`,
       'UNAUTHENTICATED',
@@ -208,6 +325,7 @@ function throwMappedDriveError(
 ): never {
   if (status === 401) {
     cachedAccessToken = null;
+    notifyAuthStateListeners();
     throw new GoogleDriveUploadError(
       `สิทธิ์การเชื่อมต่อ Google Drive หมดอายุแล้ว กรุณากด "Sign in with Google (@${REQUIRED_GOOGLE_EMAIL_DOMAIN})" เพื่อเชื่อมต่อใหม่แล้วลองอีกครั้ง`,
       'UNAUTHENTICATED',
@@ -238,141 +356,196 @@ function throwMappedDriveError(
 }
 
 /**
- * Subscribe to Firebase Auth state. Automatically clears non-@spu.ac.th sessions and
- * clears the in-memory OAuth access token on sign-out.
+ * Subscribe to the unified Google Workspace auth session across all stages.
+ * Emits the current snapshot immediately and broadcasts every sign-in, token expiry, or sign-out.
  */
 export function subscribeGoogleWorkspaceAuth(
   onChange: (profile: GoogleAccountProfile | null, hasAccessToken: boolean) => void
 ): () => void {
-  const auth = getFirebaseAuth();
-  return onAuthStateChanged(auth, (user) => {
-    if (!user) {
-      cachedAccessToken = null;
-      cachedVerifiedEmail = null;
-      onChange(null, false);
-      return;
-    }
-    if (!isAllowedSpuEmail(user.email)) {
-      cachedAccessToken = null;
-      cachedVerifiedEmail = null;
-      void signOut(auth).catch(() => {});
-      onChange(null, false);
-      return;
-    }
-    onChange(toAccountProfile(user), Boolean(cachedAccessToken));
-  });
+  ensureFirebaseAuthObserver();
+  authStateListeners.add(onChange);
+
+  // Immediately deliver current shared session state to newly mounted components/stages
+  const snapshot = resolveCurrentSnapshot();
+  onChange(snapshot.profile, snapshot.hasAccessToken);
+
+  return () => {
+    authStateListeners.delete(onChange);
+  };
 }
 
 export function getCachedGoogleAccessToken(): string | null {
   if (!cachedAccessToken) return null;
   const auth = getFirebaseAuth();
-  const activeEmail = cachedVerifiedEmail || auth.currentUser?.email || '';
+  const activeEmail = cachedVerifiedEmail || cachedProfile?.email || auth.currentUser?.email || '';
   if (!isAllowedSpuEmail(activeEmail)) {
     cachedAccessToken = null;
     cachedVerifiedEmail = null;
+    cachedProfile = null;
     return null;
   }
   return cachedAccessToken;
 }
 
 export function clearCachedGoogleAccessToken(): void {
-  cachedAccessToken = null;
+  if (cachedAccessToken !== null) {
+    cachedAccessToken = null;
+    notifyAuthStateListeners();
+  }
+}
+
+/**
+ * Ensures a valid in-memory Google Drive access token is available across any stage.
+ * Reuses the existing login session without reopening a popup whenever already authenticated.
+ */
+export async function ensureGoogleDriveAccessToken(): Promise<string> {
+  const existing = getCachedGoogleAccessToken();
+  if (existing) {
+    return existing;
+  }
+  const { accessToken } = await signInWithGoogleDrive(false);
+  return accessToken;
 }
 
 /**
  * Opens the Google OAuth popup restricted to Sripatum University (@spu.ac.th),
- * requesting Google Drive scope and caching the access token strictly in memory.
+ * requesting Google Drive scope and caching the access token strictly in memory
+ * so a single sign-in is shared across all stages.
  */
 export async function signInWithGoogleDrive(forceConsent = false): Promise<{
   profile: GoogleAccountProfile;
   accessToken: string;
 }> {
-  if (isSigningIn) {
-    throw new Error('กำลังเปิดหน้าต่างลงชื่อเข้าใช้ Google อยู่ กรุณารอสักครู่');
+  ensureFirebaseAuthObserver();
+
+  // Reuse active in-memory session when already signed in (unless user explicitly requested re-consent)
+  if (!forceConsent) {
+    const existingToken = getCachedGoogleAccessToken();
+    const { profile: existingProfile } = resolveCurrentSnapshot();
+    if (existingToken && existingProfile) {
+      notifyAuthStateListeners();
+      return { profile: existingProfile, accessToken: existingToken };
+    }
   }
+
+  // Deduplicate concurrent sign-in requests so only one popup opens
+  if (inFlightSignInPromise) {
+    return inFlightSignInPromise;
+  }
+
   isSigningIn = true;
-  try {
-    const auth = getFirebaseAuth();
-    const provider = new GoogleAuthProvider();
-    for (const scope of GOOGLE_DRIVE_SCOPES) {
-      provider.addScope(scope);
-    }
-    provider.setCustomParameters({
-      hd: REQUIRED_GOOGLE_EMAIL_DOMAIN,
-      prompt: forceConsent ? 'consent select_account' : 'select_account',
-    });
+  inFlightSignInPromise = (async () => {
+    try {
+      const auth = getFirebaseAuth();
+      const provider = new GoogleAuthProvider();
+      for (const scope of GOOGLE_DRIVE_SCOPES) {
+        provider.addScope(scope);
+      }
 
-    const result = await signInWithPopup(auth, provider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    const accessToken = credential?.accessToken;
+      const knownSpuEmail = [cachedVerifiedEmail, cachedProfile?.email, auth.currentUser?.email].find(
+        (email): email is string => Boolean(email && isAllowedSpuEmail(email))
+      );
 
-    if (!accessToken) {
-      await signOut(auth).catch(() => {});
-      throw new Error(
-        'ไม่สามารถรับสิทธิ์เข้าถึง Google Drive (Access Token) ได้ กรุณาลองลงชื่อเข้าใช้ด้วยอีเมล @spu.ac.th และอนุญาตสิทธิ์ Google Drive อีกครั้ง'
-      );
-    }
+      const customParams: Record<string, string> = {
+        hd: REQUIRED_GOOGLE_EMAIL_DOMAIN,
+      };
+      if (forceConsent) {
+        customParams.prompt = 'consent select_account';
+      } else if (knownSpuEmail) {
+        customParams.login_hint = knownSpuEmail;
+      } else {
+        customParams.prompt = 'select_account';
+      }
+      provider.setCustomParameters(customParams);
 
-    const tokenEmail = await verifyTokenEmailWithGoogle(accessToken);
-    const resolvedEmail = (tokenEmail || result.user.email || '').trim();
+      const result = await signInWithPopup(auth, provider);
+      const credential = GoogleAuthProvider.credentialFromResult(result);
+      const accessToken = credential?.accessToken;
 
-    if (!isAllowedSpuEmail(resolvedEmail)) {
-      cachedAccessToken = null;
-      cachedVerifiedEmail = null;
-      await signOut(auth).catch(() => {});
-      throw new GoogleDriveUploadError(
-        `อนุญาตให้เข้าสู่ระบบและบันทึกไฟล์ด้วยอีเมลของ${REQUIRED_ORG_NAME_TH} (@${REQUIRED_GOOGLE_EMAIL_DOMAIN}) เท่านั้น — บัญชี "${resolvedEmail || 'ไม่ทราบอีเมล'}" ไม่ได้รับอนุญาต กรุณาเลือกบัญชี @${REQUIRED_GOOGLE_EMAIL_DOMAIN} แล้วลองใหม่`,
-        'FORBIDDEN',
-        403
-      );
-    }
+      if (!accessToken) {
+        await signOut(auth).catch(() => {});
+        cachedAccessToken = null;
+        cachedVerifiedEmail = null;
+        cachedProfile = null;
+        throw new Error(
+          'ไม่สามารถรับสิทธิ์เข้าถึง Google Drive (Access Token) ได้ กรุณาลองลงชื่อเข้าใช้ด้วยอีเมล @spu.ac.th และอนุญาตสิทธิ์ Google Drive อีกครั้ง'
+        );
+      }
 
-    cachedAccessToken = accessToken;
-    cachedVerifiedEmail = resolvedEmail;
-    const baseProfile = toAccountProfile(result.user);
-    if (!baseProfile) {
-      throw new Error('ไม่พบข้อมูลบัญชี Google หลังลงชื่อเข้าใช้');
+      const tokenEmail = await verifyTokenEmailWithGoogle(accessToken);
+      const resolvedEmail = (tokenEmail || result.user.email || '').trim();
+
+      if (!isAllowedSpuEmail(resolvedEmail)) {
+        cachedAccessToken = null;
+        cachedVerifiedEmail = null;
+        cachedProfile = null;
+        await signOut(auth).catch(() => {});
+        throw new GoogleDriveUploadError(
+          `อนุญาตให้เข้าสู่ระบบและบันทึกไฟล์ด้วยอีเมลของ${REQUIRED_ORG_NAME_TH} (@${REQUIRED_GOOGLE_EMAIL_DOMAIN}) เท่านั้น — บัญชี "${resolvedEmail || 'ไม่ทราบอีเมล'}" ไม่ได้รับอนุญาต กรุณาเลือกบัญชี @${REQUIRED_GOOGLE_EMAIL_DOMAIN} แล้วลองใหม่`,
+          'FORBIDDEN',
+          403
+        );
+      }
+
+      const baseProfile = toAccountProfile(result.user);
+      if (!baseProfile) {
+        throw new Error('ไม่พบข้อมูลบัญชี Google หลังลงชื่อเข้าใช้');
+      }
+      const profile: GoogleAccountProfile = {
+        ...baseProfile,
+        email: resolvedEmail,
+      };
+
+      cachedAccessToken = accessToken;
+      cachedVerifiedEmail = resolvedEmail;
+      cachedProfile = profile;
+
+      // Broadcast authenticated state synchronously to App + all stages (Stage 1–10)
+      notifyAuthStateListeners();
+      return { profile, accessToken };
+    } catch (err: unknown) {
+      notifyAuthStateListeners();
+      if (err instanceof GoogleDriveUploadError) {
+        throw err;
+      }
+      const code = (err as { code?: string })?.code;
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (rawMsg.toLowerCase().includes('access_denied') || code === 'auth/operation-not-allowed') {
+        throw new Error(
+          `บัญชีอีเมล @${REQUIRED_GOOGLE_EMAIL_DOMAIN} นี้ยังไม่ได้รับอนุญาตในรายชื่อ Test users ของโปรเจกต์ ${firebaseConfig.projectId} (Error 403: access_denied) — กรุณาเพิ่มอีเมล @${REQUIRED_GOOGLE_EMAIL_DOMAIN} ใน Google Cloud Console > Google Auth Platform > Audience > Test users (หรือกด Publish App เป็น In production) แล้วลองใหม่อีกครั้ง`
+        );
+      }
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        throw new Error(
+          `ยกเลิกการลงชื่อเข้าใช้ Google (กรุณาเลือกบัญชี @${REQUIRED_GOOGLE_EMAIL_DOMAIN} ให้เสร็จสิ้น — หากขึ้น Error 403: access_denied กรุณาเพิ่มอีเมล @${REQUIRED_GOOGLE_EMAIL_DOMAIN} ใน Test users ของ Google Cloud Console ก่อน)`
+        );
+      }
+      if (code === 'auth/popup-blocked') {
+        throw new Error('เบราว์เซอร์บล็อกหน้าต่างป๊อปอัป กรุณาอนุญาตป๊อปอัปแล้วลองคลิก Sign in with Google (@spu.ac.th) อีกครั้ง');
+      }
+      if (code === 'auth/unauthorized-domain') {
+        throw new Error(
+          'โดเมนปัจจุบันยังไม่ได้รับอนุญาตใน Firebase Auth (Authorized domains) กรุณาเพิ่มโดเมนของแอปใน Firebase Console > Authentication > Settings > Authorized domains'
+        );
+      }
+      throw err instanceof Error ? err : new Error('ไม่สามารถลงชื่อเข้าใช้ Google ได้');
+    } finally {
+      isSigningIn = false;
+      inFlightSignInPromise = null;
     }
-    const profile: GoogleAccountProfile = {
-      ...baseProfile,
-      email: resolvedEmail,
-    };
-    return { profile, accessToken };
-  } catch (err: unknown) {
-    if (err instanceof GoogleDriveUploadError) {
-      throw err;
-    }
-    const code = (err as { code?: string })?.code;
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    if (rawMsg.toLowerCase().includes('access_denied') || code === 'auth/operation-not-allowed') {
-      throw new Error(
-        `บัญชีอีเมล @${REQUIRED_GOOGLE_EMAIL_DOMAIN} นี้ยังไม่ได้รับอนุญาตในรายชื่อ Test users ของโปรเจกต์ ${firebaseConfig.projectId} (Error 403: access_denied) — กรุณาเพิ่มอีเมล @${REQUIRED_GOOGLE_EMAIL_DOMAIN} ใน Google Cloud Console > Google Auth Platform > Audience > Test users (หรือกด Publish App เป็น In production) แล้วลองใหม่อีกครั้ง`
-      );
-    }
-    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-      throw new Error(
-        `ยกเลิกการลงชื่อเข้าใช้ Google (กรุณาเลือกบัญชี @${REQUIRED_GOOGLE_EMAIL_DOMAIN} ให้เสร็จสิ้น — หากขึ้น Error 403: access_denied กรุณาเพิ่มอีเมล @${REQUIRED_GOOGLE_EMAIL_DOMAIN} ใน Test users ของ Google Cloud Console ก่อน)`
-      );
-    }
-    if (code === 'auth/popup-blocked') {
-      throw new Error('เบราว์เซอร์บล็อกหน้าต่างป๊อปอัป กรุณาอนุญาตป๊อปอัปแล้วลองคลิก Sign in with Google (@spu.ac.th) อีกครั้ง');
-    }
-    if (code === 'auth/unauthorized-domain') {
-      throw new Error(
-        'โดเมนปัจจุบันยังไม่ได้รับอนุญาตใน Firebase Auth (Authorized domains) กรุณาเพิ่มโดเมนของแอปใน Firebase Console > Authentication > Settings > Authorized domains'
-      );
-    }
-    throw err instanceof Error ? err : new Error('ไม่สามารถลงชื่อเข้าใช้ Google ได้');
-  } finally {
-    isSigningIn = false;
-  }
+  })();
+
+  return inFlightSignInPromise;
 }
 
 export async function signOutGoogleDrive(): Promise<void> {
   cachedAccessToken = null;
   cachedVerifiedEmail = null;
+  cachedProfile = null;
+  notifyAuthStateListeners();
   const auth = getFirebaseAuth();
   await signOut(auth);
+  notifyAuthStateListeners();
 }
 
 /**
@@ -864,6 +1037,33 @@ export async function uploadHtmlAsGoogleDoc(params: {
 }
 
 /**
+ * Uploads a real OOXML `.docx` Blob (with native `word/media/imageN.png` embedded illustrations)
+ * directly to Google Drive and converts it into a native Google Docs file so every generated
+ * illustration renders reliably inside Google Docs.
+ */
+export async function uploadDocxAsGoogleDoc(params: {
+  accessToken: string;
+  title: string;
+  docxBlob: Blob;
+  folderId?: string | null;
+}): Promise<UploadedGoogleDocResult> {
+  const { accessToken, title, docxBlob, folderId } = params;
+  const cleanTitle = title.trim() || 'เอกสารประกอบการสอน';
+  const cleanFolderId = folderId === null ? null : sanitizeDriveId(folderId);
+
+  return uploadBlobViaDriveV3({
+    accessToken,
+    fileName: cleanTitle,
+    blob: docxBlob,
+    sourceMimeType:
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    targetMimeType: 'application/vnd.google-apps.document',
+    folderId: cleanFolderId,
+    errorContext: 'ไม่สามารถส่งเอกสารพร้อมภาพประกอบไปยัง Google Drive ได้',
+  });
+}
+
+/**
  * Deletes (or moves to Trash if permanent delete is restricted in a Shared Drive)
  * a file on Google Drive using the user's OAuth access token.
  * Must only be invoked after explicit user confirmation.
@@ -1095,17 +1295,19 @@ export async function ensureCourseWeekDriveFolder(params: {
 
 /**
  * Ensures the course folder (e.g. `ACB`) and all standard numbered stage subfolders
- * (`01-ตาราง CLO, LO, SLO และ Mapping` .. `08-Storyboard`) exist inside the target SPU Root Folder,
- * then returns the target stage's subfolder ID and display path (`ACB / 01-...`).
+ * (`01-ตาราง CLO, LO, SLO และ Mapping` .. `08-Storyboard`) exist inside the target SPU Root Folder.
+ * For weekly stages (Stages 5–10) when `weekNumber` is provided, also ensures a `week01`..`week15`
+ * subfolder inside that stage folder and returns its ID and display path (`ACB / 03-... / week01`).
  */
 export async function ensureCourseStageDriveFolder(params: {
   accessToken: string;
   rootFolderId?: string | null;
   courseFolderName: string;
   stageNumber: number;
-}): Promise<{ folderId: string; folderPath: string; courseFolderId: string }> {
+  weekNumber?: number | null;
+}): Promise<{ folderId: string; folderPath: string; courseFolderId: string; stageFolderId?: string }> {
   const activeEmail = assertAuthorizedSpuSession();
-  const { accessToken, courseFolderName, stageNumber } = params;
+  const { accessToken, courseFolderName, stageNumber, weekNumber } = params;
   const requestedRootId = sanitizeDriveId(params.rootFolderId);
 
   const rootAccess = await verifyDriveFolderAccess({
@@ -1183,17 +1385,41 @@ export async function ensureCourseStageDriveFolder(params: {
 
   const targetStageSubfolder = getStageDriveSubfolderName(stageNumber);
   if (targetStageSubfolder) {
-    const targetId =
+    const targetStageId =
       existingByName.get(targetStageSubfolder) ||
       (await ensureDriveSubfolder({
         accessToken,
         folderName: targetStageSubfolder,
         parentFolderId: courseFolderId,
       }));
+    const stagePath = `${cleanCourse} / ${targetStageSubfolder}`;
+
+    if (
+      stageNumber >= 5 &&
+      stageNumber <= 10 &&
+      typeof weekNumber === 'number' &&
+      Number.isFinite(weekNumber) &&
+      weekNumber >= 1
+    ) {
+      const weekFolderName = formatDriveWeekFolderName(weekNumber);
+      const weekFolderId = await ensureDriveSubfolder({
+        accessToken,
+        folderName: weekFolderName,
+        parentFolderId: targetStageId,
+      });
+      return {
+        folderId: weekFolderId,
+        folderPath: `${stagePath} / ${weekFolderName}`,
+        courseFolderId,
+        stageFolderId: targetStageId,
+      };
+    }
+
     return {
-      folderId: targetId,
-      folderPath: `${cleanCourse} / ${targetStageSubfolder}`,
+      folderId: targetStageId,
+      folderPath: stagePath,
       courseFolderId,
+      stageFolderId: targetStageId,
     };
   }
 
@@ -1226,6 +1452,32 @@ export async function uploadBinaryFileToGoogleDrive(params: {
     targetMimeType: resolvedTargetMime,
     folderId: cleanFolderId,
     errorContext: `ไม่สามารถอัปโหลดไฟล์ "${fileName}" ไปยัง Google Drive ได้`,
+  });
+}
+
+/**
+ * Uploads UTF-8 CSV content and converts it directly into a native Google Sheet
+ * (`application/vnd.google-apps.spreadsheet`) inside the target Google Drive folder.
+ */
+export async function uploadCsvAsGoogleSheet(params: {
+  accessToken: string;
+  title: string;
+  csvContent: string;
+  folderId?: string | null;
+}): Promise<UploadedGoogleDocResult> {
+  const { accessToken, title, csvContent } = params;
+  const cleanFolderId = sanitizeDriveId(params.folderId);
+  const withBom = csvContent.startsWith('\uFEFF') ? csvContent : `\uFEFF${csvContent}`;
+  const blob = new Blob([withBom], { type: 'text/csv;charset=utf-8' });
+
+  return uploadBlobViaDriveV3({
+    accessToken,
+    fileName: title.replace(/\.csv$/i, '').trim() || 'Stage6_Media_Attribution',
+    blob,
+    sourceMimeType: 'text/csv',
+    targetMimeType: 'application/vnd.google-apps.spreadsheet',
+    folderId: cleanFolderId,
+    errorContext: `ไม่สามารถสร้าง Google Sheet "${title}" บน Google Drive ได้`,
   });
 }
 

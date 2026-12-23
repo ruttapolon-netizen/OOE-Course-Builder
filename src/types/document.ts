@@ -354,6 +354,15 @@ export interface SubtopicTextbookRecord {
   blueprint: TextbookBlueprintData | null;
   sections: TextbookSection[];
   updatedAt: string;
+  documentVersion?: number;
+  documentContentHash?: string;
+  lockedSectionNumbers?: number[];
+  userEditedSectionNumbers?: number[];
+  lastManualEditAt?: string;
+  versionHistory?: import('./instructorReview.ts').InstructorDocVersionEntry[];
+  instructorReviewHistory?: import('./instructorReview.ts').InstructorReviewHistoryEntry[];
+  latestReviewAt?: string;
+  latestReviewDocVersion?: number;
 }
 
 export interface WeekTextbookRecord {
@@ -420,6 +429,15 @@ export interface TextbookGeneratedData {
   restoredFileName?: string;
   restoredAt?: string;
   fullMarkdown: string;
+  documentVersion?: number;
+  documentContentHash?: string;
+  lockedSectionNumbers?: number[];
+  userEditedSectionNumbers?: number[];
+  lastManualEditAt?: string;
+  versionHistory?: import('./instructorReview.ts').InstructorDocVersionEntry[];
+  instructorReviewHistory?: import('./instructorReview.ts').InstructorReviewHistoryEntry[];
+  latestReviewAt?: string;
+  latestReviewDocVersion?: number;
 }
 
 export interface CloLoSloAlignmentRow {

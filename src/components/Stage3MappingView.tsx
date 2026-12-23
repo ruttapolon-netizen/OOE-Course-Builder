@@ -1757,13 +1757,13 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
                 </div>
               </div>
 
-              {/* 5. SECTION 2: ตารางแผนการสอนรายครั้ง (ครบทุก 15 สัปดาห์ · Pages 3–6 of PDF) */}
-              <div className="space-y-3 pt-4 border-t border-slate-200">
+              {/* 5. SECTION 2: ตารางแผนการสอนรายครั้ง (ครบทุก 15 สัปดาห์ · A4 Landscape) */}
+              <div className="stage3-session-plan-landscape space-y-3 pt-4 border-t border-slate-200">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="space-y-0.5">
                     <h3 className="text-lg font-bold text-[#366092]">ตารางแผนการสอนรายครั้ง</h3>
                     <p className="text-xs text-slate-500 no-print">
-                      แสดงครบทุกสัปดาห์ ({templateView.totalSessions} ครั้ง | {templateView.totalSlos} ผลลัพธ์ย่อย) · รองรับ CLO, LO (มีรายข้อได้), SLO (มีรายข้อได้) และ KSEC (มีรายข้อได้)
+                      ตั้งค่าหน้ากระดาษแนวนอน (A4 Landscape) · แสดงครบทุกสัปดาห์ ({templateView.totalSessions} ครั้ง | {templateView.totalSlos} ผลลัพธ์ย่อย) · รองรับ CLO, LO (มีรายข้อได้), SLO (มีรายข้อได้) และ KSEC (มีรายข้อได้)
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 no-print">
@@ -2091,24 +2091,34 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
                   ))}
                 </datalist>
 
-                {/* Exact 7-Column Navy Table matching Pages 3-6 of BUS22667 PDF */}
-                <div className="overflow-x-auto border border-slate-700">
-                  <table className="w-full text-left border-collapse text-xs sm:text-[13px]">
+                {/* Exact 7-Column Navy Table proportioned for A4 Landscape & full workspace fit */}
+                <div className="stage3-plan-scroll overflow-x-auto border border-slate-700 bg-white">
+                  <table className="stage3-plan-table w-full min-w-[920px] xl:min-w-0 table-fixed text-left border-collapse text-xs sm:text-[13px]">
+                    <colgroup>
+                      <col className="stage3-col-week w-[5%]" />
+                      <col className="stage3-col-group w-[14%]" />
+                      <col className="stage3-col-topics w-[21%]" />
+                      <col className="stage3-col-clo w-[7%]" />
+                      <col className="stage3-col-lo w-[18%]" />
+                      <col className="stage3-col-slo w-[23%]" />
+                      <col className="stage3-col-ksec w-[6%]" />
+                      <col className="stage3-col-action w-[6%] no-print" />
+                    </colgroup>
                     <thead>
                       <tr className="bg-[#1b365d] text-white font-semibold">
-                        <th className="py-3 px-2.5 border border-slate-700 text-center w-14">ครั้งที่</th>
-                        <th className="py-3 px-3 border border-slate-700 w-44">
+                        <th className="py-2.5 px-2 border border-slate-700 text-center">ครั้งที่</th>
+                        <th className="py-2.5 px-2.5 border border-slate-700">
                           <div>กลุ่มเนื้อหา</div>
                           <div className="font-normal text-[11px] text-slate-200">(คำอธิบายรายวิชาหลัก)</div>
                         </th>
-                        <th className="py-3 px-3 border border-slate-700 min-w-56">
+                        <th className="py-2.5 px-2.5 border border-slate-700">
                           สิ่งที่ทั้ง 3 วิทยาเขตต้องสอนพร้อมกันในสัปดาห์นี้
                         </th>
-                        <th className="py-3 px-2.5 border border-slate-700 text-center w-20">CLO</th>
-                        <th className="py-3 px-3 border border-slate-700 w-52">LO</th>
-                        <th className="py-3 px-3 border border-slate-700 min-w-64">SLO</th>
-                        <th className="py-3 px-2.5 border border-slate-700 text-center w-20">KSEC</th>
-                        <th className="py-3 px-2.5 border border-slate-700 text-center w-24 no-print">จัดการ</th>
+                        <th className="py-2.5 px-2 border border-slate-700 text-center">CLO</th>
+                        <th className="py-2.5 px-2.5 border border-slate-700">LO</th>
+                        <th className="py-2.5 px-2.5 border border-slate-700">SLO</th>
+                        <th className="py-2.5 px-2 border border-slate-700 text-center">KSEC</th>
+                        <th className="py-2.5 px-2 border border-slate-700 text-center no-print">จัดการ</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -2444,31 +2454,31 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
                               <>
                                 <td
                                   rowSpan={rowSpan}
-                                  className="py-3 px-2.5 border border-slate-700 text-center align-middle text-slate-900 tabular-nums"
+                                  className="py-2.5 px-2 border border-slate-700 text-center align-middle text-slate-900 tabular-nums whitespace-nowrap"
                                 >
                                   {session.weekNumber}
                                 </td>
                                 <td
                                   rowSpan={rowSpan}
-                                  className="py-3 px-3 border border-slate-700 align-middle text-slate-900 leading-relaxed"
+                                  className="py-2.5 px-2.5 border border-slate-700 align-middle text-slate-900 leading-relaxed break-words"
                                 >
                                   {session.contentGroup}
                                 </td>
                                 <td
                                   rowSpan={rowSpan}
-                                  className="py-3 px-3 border border-slate-700 align-middle text-slate-900 leading-relaxed"
+                                  className="py-2.5 px-2.5 border border-slate-700 align-middle text-slate-900 leading-relaxed break-words"
                                 >
                                   {session.commonCampusTopics}
                                 </td>
                                 <td
                                   rowSpan={rowSpan}
-                                  className="py-3 px-2.5 border border-slate-700 text-center align-middle text-slate-900 whitespace-pre-line"
+                                  className="py-2.5 px-2 border border-slate-700 text-center align-middle text-slate-900 whitespace-pre-line break-words"
                                 >
                                   {session.cloCodes.replace(/,\s*/g, ',\n')}
                                 </td>
                                 <td
                                   rowSpan={rowSpan}
-                                  className="py-3 px-3 border border-slate-700 align-middle text-slate-900 leading-relaxed"
+                                  className="py-2.5 px-2.5 border border-slate-700 align-middle text-slate-900 leading-relaxed break-words"
                                 >
                                   {sessionLoList.length <= 1 ? (
                                     <div>
@@ -2487,10 +2497,10 @@ export const Stage3MappingView: React.FC<Stage3MappingViewProps> = ({
                                 </td>
                               </>
                             )}
-                            <td className="py-2.5 px-3 border border-slate-700 align-middle text-slate-900 leading-relaxed">
+                            <td className="py-2.5 px-2.5 border border-slate-700 align-middle text-slate-900 leading-relaxed break-words">
                               {slo.code}: {slo.description}
                             </td>
-                            <td className="py-2.5 px-2.5 border border-slate-700 text-center align-middle text-slate-900 whitespace-nowrap">
+                            <td className="py-2.5 px-2 border border-slate-700 text-center align-middle text-slate-900 whitespace-nowrap">
                               {formatShortKsecCode(slo.ksec)}
                             </td>
                             {sloIdx === 0 && (

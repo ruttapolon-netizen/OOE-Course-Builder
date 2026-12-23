@@ -16,7 +16,7 @@ import {
   generateSyllabusWeeklyAssessments,
   reanalyzeTqfWeeklyPlanFromClos,
 } from './server/extractors.ts';
-import { hasGeminiApiKey } from './server/geminiClient.ts';
+import { formatGeminiErrorMessage, hasGeminiApiKey } from './server/geminiClient.ts';
 import {
   generateSingleIllustration,
   generateTextbookBlueprint,
@@ -24,6 +24,7 @@ import {
   generateWeeklyObeAnalysis,
 } from './server/textbookGenerator.ts';
 import {
+  analyzeAndRefineStage6Readability,
   generateStage3CloLoSloMapping,
   generateStage4CourseOutline,
   generateStage6Outline,
@@ -40,6 +41,23 @@ import {
   generateStage6AiIllustration,
   type Stage6AiImageRequest,
 } from './server/stage6AiImage.ts';
+import {
+  ReviewCancelledError,
+  runInstructorReviewCycle,
+} from './server/instructorReviewer.ts';
+import type { InstructorReviewOptions } from './src/types/instructorReview.ts';
+import {
+  evaluateSingleSlideAndDeckAlignment,
+  evaluateSlidesForAudience,
+  extractSlidesFromPdfForAudienceCheck,
+  reviseSlidesForAudience,
+} from './server/audienceComprehensionService.ts';
+import type {
+  AudienceEvaluateResponse,
+  AudienceSlideDraft,
+  SlideSimulationResult,
+  TargetAudienceProfile,
+} from './src/types/audienceComprehension.ts';
 import {
   STAGE6_MAX_SLIDES,
   STAGE6_MIN_SLIDES,
@@ -163,12 +181,16 @@ interface ExtractionJob {
 }
 
 const jobs = new Map<string, ExtractionJob>();
+const cancelledJobs = new Set<string>();
 
 function cleanupOldJobs() {
-  const cutoff = Date.now() - 30 * 60 * 1000;
+  const finishedCutoff = Date.now() - 30 * 60 * 1000;
+  const activeStuckCutoff = Date.now() - 60 * 60 * 1000;
   for (const [id, job] of jobs.entries()) {
+    const cutoff = job.status === 'processing' ? activeStuckCutoff : finishedCutoff;
     if (job.createdAt < cutoff) {
       jobs.delete(id);
+      cancelledJobs.delete(id);
     }
   }
 }
@@ -195,6 +217,18 @@ app.get('/api/jobs/:jobId', (req, res) => {
     return;
   }
   res.json(job);
+});
+
+app.post('/api/jobs/:jobId/cancel', (req, res) => {
+  const { jobId } = req.params;
+  cancelledJobs.add(jobId);
+  const job = jobs.get(jobId);
+  if (job && job.status === 'processing') {
+    job.status = 'error';
+    job.stage = 'ยกเลิกการประมวลผลแล้ว';
+    job.error = 'ผู้ใช้ยกเลิกการตรวจและปรับปรุงเนื้อหาแล้ว';
+  }
+  res.json({ ok: true, jobId, cancelled: true });
 });
 
 app.post('/api/extract/tqf', optionalSingleFileUpload, (req, res) => {
@@ -1230,6 +1264,8 @@ app.post('/api/generate/textbook/illustration', (req, res) => {
     weekLabel?: string;
     subtopicTitle?: string;
     chapterTitle?: string;
+    previousLayout?: string;
+    avoidLayouts?: string[];
   };
 
   if (!body?.figureId || !body?.title) {
@@ -1249,6 +1285,11 @@ app.post('/api/generate/textbook/illustration', (req, res) => {
   };
   jobs.set(jobId, job);
 
+  const avoidLayouts = [
+    ...(Array.isArray(body.avoidLayouts) ? body.avoidLayouts : []),
+    ...(body.previousLayout ? [body.previousLayout] : []),
+  ].filter(Boolean);
+
   void generateSingleIllustration({
     figureId: body.figureId,
     title: body.title,
@@ -1260,6 +1301,8 @@ app.post('/api/generate/textbook/illustration', (req, res) => {
     weekLabel: body.weekLabel || '',
     subtopicTitle: body.subtopicTitle || '',
     chapterTitle: body.chapterTitle || '',
+    avoidLayouts,
+    figureIndex: Math.floor(Date.now() / 1000) % 6,
     onStage: (stage) => {
       const current = jobs.get(jobId);
       if (current && current.status === 'processing') {
@@ -1413,6 +1456,10 @@ app.post('/api/studio/stage6-parse-source', upload.single('file'), (req, res) =>
         mimeType: req.file?.mimetype,
         fileName: req.file ? originalName : undefined,
         onStage,
+      }).catch((err) => {
+        throw new Error(
+          formatGeminiErrorMessage(err, 'เกิดข้อผิดพลาดระหว่างวิเคราะห์เอกสาร มคอ.3 / Syllabus')
+        );
       }),
     'เกิดข้อผิดพลาดระหว่างวิเคราะห์เอกสาร มคอ.3 / Syllabus'
   );
@@ -1474,10 +1521,10 @@ app.post('/api/studio/stage6-generate-ai-image', async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(500).json({
-      error:
-        err instanceof Error
-          ? err.message
-          : 'ไม่สามารถสร้างภาพประกอบจาก AI ได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง',
+      error: formatGeminiErrorMessage(
+        err,
+        'ไม่สามารถสร้างภาพประกอบจาก AI ได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง'
+      ),
     });
   }
 });
@@ -1495,6 +1542,7 @@ app.post('/api/studio/stage6-outline', (req, res) => {
     customSubtopics?: string[];
     customSourceText?: string;
     audience?: string;
+    audienceCustomRequirements?: string;
     bloomLevels?: string[];
   };
   if (!body?.weekNumber) {
@@ -1523,8 +1571,11 @@ app.post('/api/studio/stage6-outline', (req, res) => {
         customSubtopics: body.customSubtopics,
         customSourceText: body.customSourceText,
         audience: body.audience,
+        audienceCustomRequirements: body.audienceCustomRequirements,
         bloomLevels: body.bloomLevels,
         onStage,
+      }).catch((err) => {
+        throw new Error(formatGeminiErrorMessage(err, 'เกิดข้อผิดพลาดในการร่างโครงร่างสไลด์ (Outline)'));
       }),
     'เกิดข้อผิดพลาดในการร่างโครงร่างสไลด์ (Outline)'
   );
@@ -1573,8 +1624,212 @@ app.post('/api/studio/stage6-slides', (req, res) => {
         customSubtopics: body.customSubtopics,
         customSourceText: body.customSourceText,
         onStage,
+      }).catch((err) => {
+        throw new Error(formatGeminiErrorMessage(err, 'เกิดข้อผิดพลาดในการสร้างสไลด์เนื้อหาประจำสัปดาห์'));
       }),
     'เกิดข้อผิดพลาดในการสร้างสไลด์เนื้อหาประจำสัปดาห์'
+  );
+});
+
+app.post('/api/studio/stage6-analyze-readability', (req, res) => {
+  const body = req.body as {
+    slides?: Stage6SlidesData['slides'];
+    topicTitle?: string;
+    courseTitle?: string;
+    audience?: string;
+    audienceCustomRequirements?: string;
+  };
+  if (!Array.isArray(body?.slides) || body.slides.length === 0) {
+    res.status(400).json({ error: 'ไม่พบข้อมูลสไลด์สำหรับวิเคราะห์และปรับภาษา' });
+    return;
+  }
+  const audienceLabel = (body.audience || 'Gen Z').trim();
+  startStudioAsyncJob(
+    res,
+    `stage6_readability_analysis.json`,
+    `กำลังวิเคราะห์ความเข้าใจง่ายของสไลด์ทั้ง ${body.slides.length} หน้า สำหรับกลุ่มเป้าหมาย "${audienceLabel}"...`,
+    (onStage) =>
+      analyzeAndRefineStage6Readability({
+        slides: body.slides!,
+        topicTitle: (body.topicTitle || body.courseTitle || 'บทเรียนประจำสัปดาห์').trim(),
+        audience: audienceLabel,
+        audienceCustomRequirements: body.audienceCustomRequirements,
+        onStage,
+      }).catch((err) => {
+        throw new Error(formatGeminiErrorMessage(err, 'เกิดข้อผิดพลาดในการวิเคราะห์และปรับภาษาของสไลด์'));
+      }),
+    'เกิดข้อผิดพลาดในการวิเคราะห์และปรับภาษาของสไลด์'
+  );
+});
+
+app.post('/api/studio/stage6-audience/extract-pdf', (req, res) => {
+  const body = req.body as {
+    fileBase64?: unknown;
+    fileName?: unknown;
+  };
+  if (typeof body?.fileBase64 !== 'string' || !body.fileBase64.trim()) {
+    res.status(400).json({ error: 'กรุณาแนบไฟล์ PDF เพื่อแยกข้อความสไลด์' });
+    return;
+  }
+  const rawName = typeof body.fileName === 'string' ? body.fileName.trim() : 'slides.pdf';
+  const safeName = path.basename(rawName.replace(/[\0\r\n]/g, '')).slice(0, 200) || 'slides.pdf';
+  const cleanedBase64 = body.fileBase64.includes(',')
+    ? body.fileBase64.slice(body.fileBase64.indexOf(',') + 1).trim()
+    : body.fileBase64.trim();
+
+  const byteSize = Math.floor((cleanedBase64.length * 3) / 4);
+  if (byteSize <= 0) {
+    res.status(400).json({ error: 'ไฟล์ PDF ไม่มีข้อมูล กรุณาเลือกไฟล์ใหม่' });
+    return;
+  }
+  if (byteSize > 20 * 1024 * 1024) {
+    res.status(413).json({ error: 'ไฟล์ PDF มีขนาดใหญ่เกิน 20 MB กรุณาย่อขนาดไฟล์ก่อนอัปโหลด' });
+    return;
+  }
+
+  startStudioAsyncJob(
+    res,
+    safeName,
+    `กำลังอ่านไฟล์ PDF "${safeName}" และแยกเนื้อหาเป็นรายสไลด์...`,
+    () =>
+      extractSlidesFromPdfForAudienceCheck({
+        pdfBase64: cleanedBase64,
+        fileName: safeName,
+      }).catch((err) => {
+        throw new Error(formatGeminiErrorMessage(err, 'เกิดข้อผิดพลาดในการอ่านไฟล์ PDF'));
+      }),
+    'เกิดข้อผิดพลาดในการอ่านไฟล์ PDF'
+  );
+});
+
+app.post('/api/studio/stage6-audience/evaluate', (req, res) => {
+  const body = req.body as {
+    audience?: TargetAudienceProfile;
+    clos?: string[];
+    los?: string[];
+    slos?: string[];
+    slides?: AudienceSlideDraft[];
+  };
+  if (!body?.audience || !Array.isArray(body?.slides) || body.slides.length === 0) {
+    res.status(400).json({ error: 'ข้อมูลไม่ครบถ้วนสำหรับการจำลองผู้เรียนกลุ่มเป้าหมาย' });
+    return;
+  }
+  const slides = body.slides.slice(0, 60);
+  startStudioAsyncJob(
+    res,
+    'stage6_audience_evaluate.json',
+    `กำลังจำลองผู้เรียน A/B/C และตรวจความสอดคล้อง LO/CLO/SLO (${slides.length} สไลด์)...`,
+    () =>
+      evaluateSlidesForAudience({
+        audience: body.audience!,
+        clos: Array.isArray(body.clos) ? body.clos : [],
+        los: Array.isArray(body.los) ? body.los : [],
+        slos: Array.isArray(body.slos) ? body.slos : [],
+        slides,
+      }).catch((err) => {
+        throw new Error(
+          formatGeminiErrorMessage(err, 'เกิดข้อผิดพลาดระหว่างจำลองผู้เรียนและตรวจความสอดคล้อง')
+        );
+      }),
+    'เกิดข้อผิดพลาดระหว่างจำลองผู้เรียนและตรวจความสอดคล้อง'
+  );
+});
+
+app.post('/api/studio/stage6-audience/evaluate-single', (req, res) => {
+  const body = req.body as {
+    audience?: TargetAudienceProfile;
+    clos?: string[];
+    los?: string[];
+    slos?: string[];
+    slides?: AudienceSlideDraft[];
+    targetSlideNo?: number;
+    existingSimulation?: SlideSimulationResult[];
+  };
+  const targetSlideNo = Number(body?.targetSlideNo);
+  if (
+    !body?.audience ||
+    !Array.isArray(body?.slides) ||
+    body.slides.length === 0 ||
+    !Number.isFinite(targetSlideNo) ||
+    targetSlideNo < 1 ||
+    targetSlideNo > body.slides.length
+  ) {
+    res.status(400).json({ error: 'ข้อมูลไม่ครบถ้วนสำหรับการตรวจซ้ำเฉพาะสไลด์' });
+    return;
+  }
+  startStudioAsyncJob(
+    res,
+    `stage6_audience_eval_slide_${targetSlideNo}.json`,
+    `กำลังตรวจซ้ำสไลด์ที่ ${targetSlideNo} และตรวจ Alignment ทั้งชุดอีกครั้ง...`,
+    () =>
+      evaluateSingleSlideAndDeckAlignment({
+        audience: body.audience!,
+        clos: Array.isArray(body.clos) ? body.clos : [],
+        los: Array.isArray(body.los) ? body.los : [],
+        slos: Array.isArray(body.slos) ? body.slos : [],
+        slides: body.slides!,
+        targetSlideNo,
+        existingSimulation: Array.isArray(body.existingSimulation) ? body.existingSimulation : [],
+      }).catch((err) => {
+        throw new Error(
+          formatGeminiErrorMessage(err, 'เกิดข้อผิดพลาดระหว่างตรวจซ้ำเฉพาะสไลด์')
+        );
+      }),
+    'เกิดข้อผิดพลาดระหว่างตรวจซ้ำเฉพาะสไลด์'
+  );
+});
+
+app.post('/api/studio/stage6-audience/revise', (req, res) => {
+  const body = req.body as {
+    audience?: TargetAudienceProfile;
+    clos?: string[];
+    los?: string[];
+    slos?: string[];
+    slides?: AudienceSlideDraft[];
+    evaluation?: AudienceEvaluateResponse;
+    remainingIssues?: string[];
+    additionalFeedback?: string;
+    alreadyPassed?: boolean;
+    targetSlideNo?: number;
+  };
+  if (
+    !body?.audience ||
+    !Array.isArray(body?.slides) ||
+    body.slides.length === 0 ||
+    !body?.evaluation
+  ) {
+    res.status(400).json({ error: 'ข้อมูลไม่ครบถ้วนสำหรับการปรับแก้เนื้อหาสไลด์' });
+    return;
+  }
+  const targetSlideNo =
+    body.targetSlideNo !== undefined && Number.isFinite(Number(body.targetSlideNo))
+      ? Number(body.targetSlideNo)
+      : undefined;
+  startStudioAsyncJob(
+    res,
+    targetSlideNo
+      ? `stage6_audience_revise_slide_${targetSlideNo}.json`
+      : 'stage6_audience_revise.json',
+    targetSlideNo
+      ? `กำลังปรับแก้เฉพาะสไลด์ที่ ${targetSlideNo} ให้เหมาะกับกลุ่มเป้าหมาย...`
+      : `กำลังปรับแก้เนื้อหาสไลด์ทั้ง ${body.slides.length} หน้าให้กลุ่มเป้าหมายเข้าใจมากที่สุด...`,
+    () =>
+      reviseSlidesForAudience({
+        audience: body.audience!,
+        clos: Array.isArray(body.clos) ? body.clos : [],
+        los: Array.isArray(body.los) ? body.los : [],
+        slos: Array.isArray(body.slos) ? body.slos : [],
+        slides: body.slides!,
+        evaluation: body.evaluation!,
+        remainingIssues: Array.isArray(body.remainingIssues) ? body.remainingIssues : [],
+        additionalFeedback:
+          typeof body.additionalFeedback === 'string' ? body.additionalFeedback : undefined,
+        alreadyPassed: Boolean(body.alreadyPassed),
+        targetSlideNo,
+      }).catch((err) => {
+        throw new Error(formatGeminiErrorMessage(err, 'เกิดข้อผิดพลาดระหว่างปรับแก้เนื้อหาสไลด์'));
+      }),
+    'เกิดข้อผิดพลาดระหว่างปรับแก้เนื้อหาสไลด์'
   );
 });
 
@@ -1741,6 +1996,110 @@ app.post('/api/studio/revise', (req, res) => {
       }),
     `เกิดข้อผิดพลาดระหว่างปรับปรุงข้อมูลขั้นตอนที่ ${body.stageNumber}`
   );
+});
+
+app.post('/api/studio/instructor-review', (req, res) => {
+  const body = req.body as {
+    tqfData?: TqfExtractedData | null;
+    syllabusData?: SyllabusExtractedData | null;
+    stage3Mapping?: Stage3MappingData | null;
+    stage5Textbook?: TextbookGeneratedData | null;
+    stage6Slides?: Stage6SlidesData | null;
+    weekNumber?: number;
+    subtopicIndex?: number;
+    options?: Partial<InstructorReviewOptions>;
+  };
+
+  if (!body?.stage5Textbook && !body?.stage6Slides) {
+    res.status(400).json({
+      error: 'ต้องมีเอกสารจากขั้นตอนที่ 5 หรือสไลด์จากขั้นตอนที่ 6 ก่อนเริ่มการตรวจสอบเนื้อหา',
+    });
+    return;
+  }
+
+  cleanupOldJobs();
+  const jobId = crypto.randomUUID();
+  const weekNumber = Math.max(1, Number(body.weekNumber || 1));
+  const options: InstructorReviewOptions = {
+    scope: body.options?.scope || 'full_document',
+    selectedSectionNumbers: body.options?.selectedSectionNumbers,
+    affectedSlideIds: body.options?.affectedSlideIds,
+    mode: body.options?.mode || 'review_and_fix',
+    maxRounds: Math.min(5, Math.max(1, Number(body.options?.maxRounds || 3))),
+    targetDurationMinutes: Math.max(15, Number(body.options?.targetDurationMinutes || 90)),
+  };
+
+  const fallbackDoc: TextbookGeneratedData = body.stage5Textbook || {
+    title: body.stage6Slides?.topicTitle || `สัปดาห์ที่ ${weekNumber}`,
+    subtitle: body.stage6Slides?.weekLabel || `สัปดาห์ที่ ${weekNumber}`,
+    weekLabel: body.stage6Slides?.weekLabel || `สัปดาห์ที่ ${weekNumber}`,
+    selectedWeekIndex: weekNumber - 1,
+    generatedAt: new Date().toISOString(),
+    sections: [],
+    fullMarkdown: '',
+  };
+
+  const job: ExtractionJob = {
+    jobId,
+    kind: 'alignment',
+    status: 'processing',
+    stage: 'รอบที่ 1: อาจารย์ผู้ตรวจกำลังเตรียม ReviewSnapshot และตรวจสอบความสอดคล้อง...',
+    fileName: `week_${weekNumber}_instructor_review.json`,
+    fileSize: 0,
+    createdAt: Date.now(),
+  };
+  jobs.set(jobId, job);
+
+  void runInstructorReviewCycle({
+    tqfData: body.tqfData ?? null,
+    syllabusData: body.syllabusData ?? null,
+    stage3Mapping: body.stage3Mapping ?? null,
+    stage5Textbook: fallbackDoc,
+    stage6Slides: body.stage6Slides ?? null,
+    weekNumber,
+    subtopicIndex: body.subtopicIndex,
+    options,
+    jobId,
+    isCancelled: () => cancelledJobs.has(jobId),
+    onStage: (stage) => {
+      const current = jobs.get(jobId);
+      if (current && current.status === 'processing' && !cancelledJobs.has(jobId)) {
+        current.stage = stage;
+      }
+    },
+  })
+    .then((report) => {
+      const current = jobs.get(jobId);
+      if (!current || cancelledJobs.has(jobId)) return;
+      current.status = 'completed';
+      current.stage = `ตรวจและปรับปรุงเสร็จสมบูรณ์ (${report.statusLabel})`;
+      current.extractedAt = new Date().toISOString();
+      current.data = report;
+    })
+    .catch((err) => {
+      const current = jobs.get(jobId);
+      if (!current) return;
+      current.status = 'error';
+      if (err instanceof ReviewCancelledError || cancelledJobs.has(jobId)) {
+        current.stage = 'ยกเลิกการประมวลผลแล้ว';
+        current.error = 'ผู้ใช้ยกเลิกการตรวจและปรับปรุงเนื้อหาแล้ว';
+      } else {
+        current.error = formatGeminiErrorMessage(
+          err,
+          'เกิดข้อผิดพลาดระหว่างตรวจสอบและปรับปรุงเนื้อหา (ข้อมูลเอกสารเดิมของคุณยังคงปลอดภัย)'
+        );
+      }
+    })
+    .finally(() => {
+      // Keep cancellation marker briefly so late callbacks cannot overwrite status
+      setTimeout(() => cancelledJobs.delete(jobId), 60_000);
+    });
+
+  res.status(202).json({
+    jobId,
+    status: 'processing',
+    stage: job.stage,
+  });
 });
 
 // Ensure unmatched /api/* routes always return JSON, never fall through to HTML SPA fallback
